@@ -1,0 +1,4 @@
+# The per-user desktop installer should work on a Windows machine without
+# Visual Studio or a separately installed VC++ redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

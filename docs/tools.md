@@ -1,0 +1,61 @@
+# MCP 工具清单
+
+ForgeMCP 4.0 提供 28 个工具。客户端应读取 `tools/list` 的所有页，并以当前连接返回的参数定义为准。[工具契约](../crates/forgemcp-protocol/src/tool-catalog.json)包含完整的输入和返回结构。
+
+## 选择访问级别
+
+| Core 启动参数 | 工具数 | 允许的操作 |
+| --- | ---: | --- |
+| `serve --max-access read-only` | 9 | 列出项目，读取、搜索和检查文件 |
+| `serve --max-access edit` | 19 | 增加文件编辑、历史和回滚 |
+| `serve --max-access sandboxed-exec` | 28 | 增加隔离命令、后台任务和受控 Git |
+
+直接运行 `serve` 时默认使用 `read-only`。面板复制的本地配置和随附的隧道适配器使用 `sandboxed-exec`。Gemini 与通用远程适配器默认使用 `read-only`。此值是连接权限上限，决定 `tools/list` 的内容。命令和 Git 还受每个项目的本机授权、运行环境及仓库状态限制。
+
+在桌面面板打开 **项目管理 → 管理 → 连接访问权限**，可以为本地 MCP（`local`）、ChatGPT 隧道（`gateway`）和 Gemini（`gemini`）分别设置权限。设为 **禁止访问** 时，该连接看不到项目，也无法按项目代号直接调用。已授权的连接按项目授权与启动上限中较低的等级执行。
+
+桌面面板保留的 Gemini 应用注册不授予项目权限。未勾选 30 天时，重启后请在原应用输入新配对码。[自动续连](../adapters/remote/README.md#重连与撤销)只恢复连接身份，项目范围按当前设置检查。修改连接权限上限后需要重新配对。**清除授权记录** 和 **忘记地址** 都会保留项目权限。
+
+本机启动时用 `--client` 指定连接代号，省略时使用 `local`。需要为某个应用单独授权时，可以在 **添加自定义连接权限** 中填写与 `--client` 相同的独立代号。变更前请核对项目和连接。使用同一代号的应用共用权限。
+
+**连接设置 → Gemini** 直接使用 `gemini`。**其他 MCP 客户端** 使用所填的自定义代号。面板显示该代号已获授权的项目数。Gemini 首次添加应用时会用 `tools/list` 获取工具列表。只读上限下有 9 个工具。面板显示已返回工具列表后，在 Gemini 确认保存应用，再在对话中选中应用并发送测试提示。面板显示已响应 `list_projects` 时，请在对话中核对实际返回的数量。两个页面的 **复制测试提示** 都只要求调用 `list_projects` 并报告数量。复制操作不会向模型发送消息。未获项目授权时，已连接的应用仍可成功查到空列表。
+
+桌面面板的 **项目工具** 按实际环境列出程序，支持筛选、按项目置顶、查安装记录、验证版本和管理只读目录权限。共用一条待授权或已禁止规则的程序可以展开查看。筛选和置顶只改变显示，授权仍覆盖整个目录及子目录。验证运行后可在详情中查看输出摘要和退出码。列表和星标仅供本机管理，MCP 的 `tools/list` 不会增加本机程序或返回本机安装清单。
+
+先调用 `list_projects` 确认项目代号，再调用 `get_project_capabilities`。其 `maxAccess` 返回项目和连接两者中较低的上限。只有 `shell` 为真时才发起命令。使用 Git 工具前检查 `git`，单独看到 `gitAvailable` 为真只说明检测到了仓库。管理面板修改权限后应重新查询。
+
+## 只读工具
+
+| 用途 | 工具 |
+| --- | --- |
+| 发现项目和权限 | `list_projects`、`get_project_capabilities` |
+| 列目录与查看路径信息 | `list_project_files`、`inspect_project_path` |
+| 搜索、单文件和批量读取 | `search_project_text`、`read_project_text_file`、`read_project_text_files` |
+| 检查图片信息、读取图片 | `inspect_project_image`、`read_project_image` |
+
+## 文件编辑和历史
+
+| 用途 | 工具 |
+| --- | --- |
+| 写入文本、精确替换、批量变更 | `write_project_text_file`、`patch_project_text_file`、`apply_project_text_changes` |
+| 导入客户端提供的图片 | `write_project_image` |
+| 新建目录、复制、移动、删除 | `create_project_directory`、`copy_project_path`、`move_project_path`、`delete_project_path` |
+| 查看历史、回滚单条变更 | `list_project_changes`、`rollback_project_change` |
+
+修改已有文件时，从最新读取结果复制完整的 `revision`。出现版本冲突时先重新读取和检查差异。回滚使用原操作返回的 `changeId`，只有相关路径仍符合变更后的指纹才允许恢复。连续编辑同一文件时按相反顺序回滚。
+
+图片写入依赖客户端提供的原生文件引用。Core 通过公网 HTTPS 下载并校验文件，限制为 10 MiB、60 秒，禁止重定向。这个请求可使用 Core 的环境或系统代理，与隔离 Shell 的禁网策略分开。客户端缺少文件桥接能力时无法使用这一输入方式。
+
+## 隔离执行和 Git
+
+| 用途 | 工具 |
+| --- | --- |
+| 只读命令、允许写入工作区的命令 | `execute_project_shell`、`execute_project_shell_write` |
+| 查询或取消任务 | `get_project_task_status`、`cancel_project_task` |
+| 查看状态和差异 | `git_status`、`git_diff` |
+| 暂存、取消暂存、本地提交 | `git_stage`、`git_unstage`、`git_commit` |
+
+- 检查命令的 `exitCode`、`stderr`、超时和截断标志。MCP 成功返回结果时，命令本身仍可能失败。
+- `wait` 模式同步等待最多 30 秒。远程 MCP 调用要保留同一 `Mcp-Session-Id`，并在每次请求上携带有效的 Bearer 令牌。收到 `taskId` 后，在同一连接查询原任务，避免重复启动。任务自身仍受 `timeoutSeconds` 限制。已取消的任务可能没有输出。
+- 写入型 Shell 的 `changes` 记录有数量上限，无法通过文件历史回滚。运行构建或测试前，先用版本控制保存重要修改。
+- 使用最新的 HEAD、索引和文件版本进行暂存。提交前立即调用 `git_diff` 并设 `staged=true`，检查完整暂存区。提交包含其全部变更。Git 专用工具只操作本地仓库。

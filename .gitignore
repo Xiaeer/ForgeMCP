@@ -1,0 +1,37 @@
+# Cargo and desktop build products
+target/
+dist/
+*.pdb
+*.exe
+*.msi
+*.zip
+*.7z
+*.log
+.tmp-tunnel-deadline-probe-*/
+
+# Machine-local settings, credentials and signing material
+.env
+.env.*
+!.env.example
+*.local.json
+*.local.toml
+*.pem
+*.key
+*.pfx
+*.p12
+*.snk
+credentials.json
+credentials.toml
+*.bundle
+
+# Developer and agent state
+.agents/
+.codex/
+.idea/
+.vs/
+.vscode/
+*.user
+*.suo
+node_modules/
+Thumbs.db
+.DS_Store

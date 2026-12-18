@@ -1,0 +1,1741 @@
+use crate::config::{WorkspaceMode, assert_safe_authorization_root, parse_mode, validate_client};
+use crate::root_authorization::authorize_real_directory;
+use anyhow::{Context, Result, bail};
+use forgemcp_platform::{
+    FileIdentity, atomic_replace_file, file_identity, file_inspection, open_directory_no_follow,
+    open_exclusive_lock_file, open_read_no_follow,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+use uuid::Uuid;
+
+// A v3 installation must never be interpreted as a set of MXC grants.
+const REGISTRY_FORMAT_VERSION: u32 = 2;
+const BROKER_OPERATION_FILE: &str = "sandbox-broker.operation.json";
+const REGISTRY_FILE: &str = "registry.json";
+const REGISTRY_LOCK_FILE: &str = "registry.lock";
+const PROJECT_LEASE_FILE: &str = "active.lock";
+#[cfg(windows)]
+const RELEASE_REQUEST: &str = "release-idle.request";
+const MAX_REGISTRY_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProjectShellState {
+    Disabled,
+    Pending,
+    Ready,
+    Quarantined,
+}
+
+impl ProjectShellState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Pending => "pending",
+            Self::Ready => "ready",
+            Self::Quarantined => "quarantined",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectRootIdentity {
+    pub device: u64,
+    pub file: u64,
+}
+
+impl From<FileIdentity> for ProjectRootIdentity {
+    fn from(identity: FileIdentity) -> Self {
+        Self {
+            device: identity.device,
+            file: identity.file,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectRecord {
+    pub project_id: Uuid,
+    pub alias: String,
+    pub project_root: PathBuf,
+    pub root_identity: ProjectRootIdentity,
+    pub state_root: PathBuf,
+    pub git_available: bool,
+    pub tool_roots: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_tool_roots: Vec<PathBuf>,
+    // Old v2 registrations keep their original access until explicitly opted in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_user_tools: bool,
+    #[serde(default = "legacy_client_access")]
+    pub client_access: BTreeMap<String, WorkspaceMode>,
+    pub shell_state: ProjectShellState,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RegistryDocument {
+    format_version: u32,
+    generation: u64,
+    projects: Vec<ProjectRecord>,
+}
+
+// Only registrations written before client scoping existed inherit the two
+// original local launch profiles. Never wildcard future client identities.
+fn legacy_client_access() -> BTreeMap<String, WorkspaceMode> {
+    BTreeMap::from([
+        ("local".to_owned(), WorkspaceMode::SandboxedExec),
+        ("gateway".to_owned(), WorkspaceMode::SandboxedExec),
+    ])
+}
+
+impl Default for RegistryDocument {
+    fn default() -> Self {
+        Self {
+            format_version: REGISTRY_FORMAT_VERSION,
+            generation: 0,
+            projects: Vec::new(),
+        }
+    }
+}
+
+pub struct ProjectRegistry {
+    data_root: PathBuf,
+    document: RegistryDocument,
+    _lock: File,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ProjectRegistryMarker {
+    identity: FileIdentity,
+    bytes: u64,
+    modified: SystemTime,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectRegistrySnapshot {
+    data_root: PathBuf,
+    generation: u64,
+    projects: Vec<ProjectRecord>,
+    marker: Option<ProjectRegistryMarker>,
+}
+
+impl ProjectRegistrySnapshot {
+    pub(crate) fn load(configured_data_root: &Path) -> Result<Self> {
+        let data_root = prepare_data_root(configured_data_root)?;
+        let (document, marker) = load_document(&data_root)?;
+        validate_document(&document, &data_root)?;
+        Ok(Self {
+            data_root,
+            generation: document.generation,
+            projects: document.projects,
+            marker,
+        })
+    }
+
+    pub(crate) fn data_root(&self) -> &Path {
+        &self.data_root
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn projects(&self) -> &[ProjectRecord] {
+        &self.projects
+    }
+
+    pub(crate) fn marker(&self) -> Option<&ProjectRegistryMarker> {
+        self.marker.as_ref()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AddProjectResult {
+    pub record: ProjectRecord,
+    pub changed: bool,
+}
+
+impl ProjectRegistry {
+    pub fn open(configured_data_root: &Path) -> Result<Self> {
+        let data_root = prepare_data_root(configured_data_root)?;
+        let lock =
+            open_exclusive_lock_file(&data_root.join(REGISTRY_LOCK_FILE)).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::WouldBlock {
+                    anyhow::anyhow!("Another ForgeMCP project registry operation is active.")
+                } else {
+                    anyhow::anyhow!("ForgeMCP project registry lock could not be acquired: {error}")
+                }
+            })?;
+        let (document, _) = load_document(&data_root)?;
+        validate_document(&document, &data_root)?;
+        Ok(Self {
+            data_root,
+            document,
+            _lock: lock,
+        })
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.document.generation
+    }
+
+    pub fn projects(&self) -> &[ProjectRecord] {
+        &self.document.projects
+    }
+
+    pub(crate) fn data_root(&self) -> &Path {
+        &self.data_root
+    }
+
+    pub fn find(&self, alias: &str) -> Result<&ProjectRecord> {
+        let alias = normalize_project_alias(alias)?;
+        self.document
+            .projects
+            .iter()
+            .find(|project| project.alias == alias)
+            .ok_or_else(|| anyhow::anyhow!("Project alias '{alias}' is not registered."))
+    }
+
+    pub fn add(
+        &mut self,
+        configured_project_root: &Path,
+        alias: Option<&str>,
+        enable_shell: bool,
+        environment: &BTreeMap<String, String>,
+    ) -> Result<AddProjectResult> {
+        self.require_no_broker_operation()?;
+        // Normalize the user's spelling without resolving junctions before
+        // the authorization check has seen the path they actually chose.
+        let project_root = std::path::absolute(configured_project_root)
+            .context("Project root must be an absolute directory")?;
+        let project_root = authorize_real_directory(&project_root, "Project root")?;
+        assert_safe_authorization_root(&project_root, "Project root", environment, cfg!(windows))?;
+        if paths_overlap(&project_root, &self.data_root) {
+            bail!("Project root and ForgeMCP data root must not overlap.");
+        }
+        if let Some(base) = self.data_root.parent()
+            && paths_overlap(&project_root, &base.join("sandbox"))
+        {
+            bail!("Project root must not overlap the reserved ForgeMCP sandbox directory.");
+        }
+        if let Some(adapter_root) = tunnel_adapter_root(environment)
+            && paths_overlap(&project_root, &adapter_root)
+        {
+            bail!("Project root must not overlap ForgeMCP Tunnel adapter state.");
+        }
+
+        let root_handle = open_directory_no_follow(&project_root)
+            .context("Project root could not be opened without following links")?;
+        let identity =
+            file_identity(&root_handle).context("Project root identity could not be inspected")?;
+        if identity.reparse_point {
+            bail!("Project root must not be a reparse point.");
+        }
+        let alias = alias.map_or_else(
+            || default_project_alias(&project_root),
+            normalize_project_alias,
+        )?;
+
+        if let Some(existing) = self
+            .document
+            .projects
+            .iter()
+            .find(|project| project.alias == alias)
+        {
+            if comparable(&existing.project_root) != comparable(&project_root) {
+                bail!("Project alias '{alias}' is already registered for another root.");
+            }
+            bail!("Project root is already registered as alias '{alias}'.");
+        }
+
+        for registered in &self.document.projects {
+            if comparable(&registered.project_root) == comparable(&project_root)
+                || registered.root_identity == ProjectRootIdentity::from(identity)
+            {
+                bail!(
+                    "Project root is already registered as alias '{}'.",
+                    registered.alias
+                );
+            }
+            if paths_overlap(&registered.project_root, &project_root) {
+                bail!(
+                    "Project root overlaps registered project '{}'.",
+                    registered.alias
+                );
+            }
+        }
+
+        let git_available = inspect_git_boundary(&project_root)?;
+        let project_id = Uuid::new_v4();
+        let record = ProjectRecord {
+            project_id,
+            alias,
+            project_root,
+            root_identity: identity.into(),
+            state_root: self.data_root.join(project_id.to_string()).join("state"),
+            git_available,
+            tool_roots: Vec::new(),
+            excluded_tool_roots: Vec::new(),
+            auto_user_tools: true,
+            client_access: BTreeMap::from([("local".to_owned(), WorkspaceMode::SandboxedExec)]),
+            shell_state: if enable_shell {
+                ProjectShellState::Pending
+            } else {
+                ProjectShellState::Disabled
+            },
+        };
+        let mut next = self.document.clone();
+        next.projects.push(record.clone());
+        next.projects
+            .sort_by(|left, right| left.alias.cmp(&right.alias));
+        increment_generation(&mut next)?;
+        validate_document(&next, &self.data_root)?;
+        save_document(&self.data_root, &next)?;
+        self.document = next;
+        Ok(AddProjectResult {
+            record,
+            changed: true,
+        })
+    }
+
+    pub fn remove(&mut self, alias: &str) -> Result<ProjectRecord> {
+        self.require_no_broker_operation()?;
+        let alias = normalize_project_alias(alias)?;
+        let index = self
+            .document
+            .projects
+            .iter()
+            .position(|project| project.alias == alias)
+            .ok_or_else(|| anyhow::anyhow!("Project alias '{alias}' is not registered."))?;
+        let record = self.document.projects[index].clone();
+        if record.shell_state != ProjectShellState::Disabled {
+            bail!(
+                "Project sandbox must be disabled before removing project '{}'.",
+                record.alias
+            );
+        }
+        let private_root = self.data_root.join(record.project_id.to_string());
+        validate_private_removal_target(&private_root, &self.data_root)?;
+        let lease = self.lease_for_update(record.project_id)?;
+
+        let mut next = self.document.clone();
+        next.projects.remove(index);
+        increment_generation(&mut next)?;
+        save_document(&self.data_root, &next)?;
+        self.document = next;
+
+        drop(lease);
+        if private_root.exists() {
+            fs::remove_dir_all(&private_root).with_context(|| {
+                format!(
+                    "Project registration was removed, but private state could not be deleted: {}",
+                    private_root.display()
+                )
+            })?;
+        }
+        Ok(record)
+    }
+
+    pub(crate) fn set_sandbox_state(
+        &mut self,
+        alias: &str,
+        shell_state: ProjectShellState,
+    ) -> Result<ProjectRecord> {
+        self.require_no_broker_operation()?;
+        let alias = normalize_project_alias(alias)?;
+        let index = self
+            .document
+            .projects
+            .iter()
+            .position(|project| project.alias == alias)
+            .ok_or_else(|| anyhow::anyhow!("Project alias '{alias}' is not registered."))?;
+        if self.document.projects[index].shell_state == shell_state {
+            return Ok(self.document.projects[index].clone());
+        }
+        let mut next = self.document.clone();
+        next.projects[index].shell_state = shell_state;
+        // A user may have initialized or removed a repository since adding
+        // the folder. Refresh on successful verification, under the lease.
+        if shell_state == ProjectShellState::Ready {
+            next.projects[index].git_available =
+                inspect_git_boundary(&next.projects[index].project_root)?;
+        }
+        increment_generation(&mut next)?;
+        validate_document(&next, &self.data_root)?;
+        save_document(&self.data_root, &next)?;
+        self.document = next;
+        Ok(self.document.projects[index].clone())
+    }
+
+    pub(crate) fn change_client_access(
+        &mut self,
+        alias: &str,
+        client: &str,
+        access: Option<WorkspaceMode>,
+    ) -> Result<()> {
+        self.require_no_broker_operation()?;
+        validate_client(client)?;
+        let record = self.find(alias)?;
+        if record.client_access.get(client).copied() == access {
+            return Ok(());
+        }
+        let _lease = self.lease_for_update(record.project_id)?;
+        let mut next = self.document.clone();
+        let project = next
+            .projects
+            .iter_mut()
+            .find(|project| project.project_id == record.project_id)
+            .expect("registered project");
+        if let Some(mode) = access {
+            project.client_access.insert(client.to_owned(), mode);
+        } else {
+            project.client_access.remove(client);
+        }
+        increment_generation(&mut next)?;
+        validate_document(&next, &self.data_root)?;
+        save_document(&self.data_root, &next)?;
+        self.document = next;
+        Ok(())
+    }
+
+    fn change_tool_root(
+        &mut self,
+        alias: &str,
+        path: &Path,
+        action: ToolChange,
+        environment: &BTreeMap<String, String>,
+    ) -> Result<ProjectRecord> {
+        self.require_no_broker_operation()?;
+        let record = self.find(alias)?;
+        if matches!(
+            action,
+            ToolChange::Add | ToolChange::Restore | ToolChange::Automatic(true)
+        ) && matches!(
+            record.shell_state,
+            ProjectShellState::Quarantined | ProjectShellState::Pending
+        ) {
+            bail!("Verify or disable the project sandbox before granting tool access.");
+        }
+        let id = record.project_id;
+        let _lease = self.lease_for_update(id)?;
+        let mut next = self.document.clone();
+        let project = next
+            .projects
+            .iter_mut()
+            .find(|item| item.project_id == id)
+            .expect("registered project");
+        let same = |entry: &PathBuf| comparable(entry) == comparable(path);
+        match action {
+            ToolChange::Add => {
+                let root = authorize_real_directory(path, "Tool directory")?;
+                crate::tool_discovery::validate_manual_root(&root, environment)?;
+                project.excluded_tool_roots.retain(|item| !same(item));
+                if project
+                    .excluded_tool_roots
+                    .iter()
+                    .any(|item| paths_overlap(&root, item))
+                {
+                    bail!("Tool directory overlaps a blocked directory.");
+                }
+                assert_safe_authorization_root(
+                    &root,
+                    "Tool directory",
+                    environment,
+                    cfg!(windows),
+                )?;
+                if tunnel_adapter_root(environment)
+                    .is_some_and(|adapter| paths_overlap(&root, &adapter))
+                {
+                    bail!("Tool directory overlaps private state.");
+                }
+                if project
+                    .tool_roots
+                    .iter()
+                    .any(|existing| paths_overlap(existing, &root))
+                {
+                    bail!("Tool directory already granted or overlapping.");
+                }
+                project.tool_roots.push(root);
+            }
+            ToolChange::Remove | ToolChange::Block => {
+                let granted = project.tool_roots.iter().any(same);
+                if action == ToolChange::Remove && !granted {
+                    bail!("Tool directory has no grant.");
+                }
+                if action == ToolChange::Block && !granted {
+                    // An exclusion can only narrow access. Never convert a linked
+                    // or relative path into a different authority.
+                    let root = authorize_real_directory(path, "Tool directory")?;
+                    if root.parent().is_none()
+                        || environment.iter().any(|(key, dir)| {
+                            key.eq_ignore_ascii_case("SystemRoot")
+                                && paths_overlap(&root, Path::new(dir))
+                        })
+                    {
+                        bail!("Cannot block required system directories.");
+                    }
+                }
+                project.tool_roots.retain(|item| !same(item));
+                if project
+                    .tool_roots
+                    .iter()
+                    .any(|entry| paths_overlap(entry, path))
+                {
+                    bail!("Revoke overlapping manual grants first.");
+                }
+                if !project.excluded_tool_roots.iter().any(same) {
+                    project.excluded_tool_roots.push(path.to_owned());
+                }
+            }
+            ToolChange::Restore => {
+                if !project.excluded_tool_roots.iter().any(same) {
+                    bail!("Tool directory is not blocked.");
+                }
+                project.excluded_tool_roots.retain(|item| !same(item));
+            }
+            ToolChange::Automatic(enabled) => project.auto_user_tools = enabled,
+        }
+        let updated = project.clone();
+        increment_generation(&mut next)?;
+        validate_document(&next, &self.data_root)?;
+        save_document(&self.data_root, &next)?;
+        self.document = next;
+        Ok(updated)
+    }
+
+    /// The registry lock serializes local changes. If a gateway only has a
+    /// cached context, ask it to drop that context, then take the same OS
+    /// lease required for every update. A notice alone never grants access.
+    pub(crate) fn lease_for_update(&self, project_id: Uuid) -> Result<File> {
+        lease_after_idle_release(&self.data_root, project_id)
+    }
+
+    fn require_no_broker_operation(&self) -> Result<()> {
+        if fs::symlink_metadata(self.data_root.join(BROKER_OPERATION_FILE)).is_ok() {
+            bail!(
+                "Broker relocation is incomplete; recover it before changing project registrations."
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn idle_release_request(data_root: &Path) -> Option<Uuid> {
+    let mut file =
+        forgemcp_platform::read_transient_request(&data_root.join(RELEASE_REQUEST)).ok()?;
+    let info = file_inspection(&file).ok()?;
+    if !info.is_file || info.identity.reparse_point || info.bytes != 16 {
+        return None;
+    }
+    let mut id = [0; 16];
+    file.read_exact(&mut id).ok()?;
+    Some(Uuid::from_bytes(id))
+}
+
+// A second local client may acquire the lease of an idle process only.
+// Never open two histories or mutation gates for one project concurrently.
+pub(crate) fn lease_after_idle_release(data_root: &Path, project_id: Uuid) -> Result<File> {
+    if let Some(lease) = try_project_lease(data_root, project_id)? {
+        return Ok(lease);
+    }
+    #[cfg(windows)]
+    {
+        let mut request =
+            forgemcp_platform::create_transient_request(&data_root.join(RELEASE_REQUEST))
+                .context("Could not request an idle project release")?;
+        request.write_all(project_id.as_bytes())?;
+        for _ in 0..30 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if let Some(lease) = try_project_lease(data_root, project_id)? {
+                return Ok(lease);
+            }
+        }
+    }
+    bail!("Project is active in a ForgeMCP Core process. Finish any running tasks and retry.")
+}
+
+pub(crate) fn acquire_project_lease(data_root: &Path, project_id: Uuid) -> Result<File> {
+    try_project_lease(data_root, project_id)?
+        .ok_or_else(|| anyhow::anyhow!("Project is active in a ForgeMCP Core process."))
+}
+
+fn try_project_lease(data_root: &Path, project_id: Uuid) -> Result<Option<File>> {
+    let private_root = data_root.join(project_id.to_string());
+    validate_private_removal_target(&private_root, data_root)?;
+    fs::create_dir_all(&private_root).context("Project private root could not be created")?;
+    set_private_directory(&private_root)?;
+    match open_exclusive_lock_file(&private_root.join(PROJECT_LEASE_FILE)) {
+        Ok(lease) => Ok(Some(lease)),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error).context("Project activity lease could not be acquired"),
+    }
+}
+
+pub(crate) fn current_registry_marker(data_root: &Path) -> Result<Option<ProjectRegistryMarker>> {
+    let path = data_root.join(REGISTRY_FILE);
+    let file = match open_read_no_follow(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("Project registry could not be opened"),
+    };
+    registry_marker(&file).map(Some)
+}
+
+fn prepare_data_root(configured_data_root: &Path) -> Result<PathBuf> {
+    if !configured_data_root.is_absolute() {
+        bail!("ForgeMCP data root must be an absolute path.");
+    }
+    fs::create_dir_all(configured_data_root)
+        .context("ForgeMCP project registry root could not be created")?;
+    set_private_directory(configured_data_root)?;
+    let data_root = authorize_real_directory(configured_data_root, "ForgeMCP data root")?;
+    if data_root.parent().is_none() {
+        bail!("ForgeMCP data root must not be a filesystem volume root.");
+    }
+    Ok(data_root)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ToolChange {
+    Add,
+    Remove,
+    Block,
+    Restore,
+    Automatic(bool),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ProjectCliCommand {
+    Add {
+        project_root: PathBuf,
+        alias: Option<String>,
+        enable_shell: bool,
+    },
+    List,
+    ListJson,
+    Shell {
+        alias: String,
+        enabled: bool,
+    },
+    Access {
+        alias: String,
+        client: String,
+        access: Option<WorkspaceMode>,
+    },
+    CheckTools {
+        alias: String,
+        name: Option<String>,
+        probe: Option<String>,
+        include: Vec<String>,
+    },
+    Tools {
+        alias: String,
+        path: PathBuf,
+        action: ToolChange,
+    },
+    Show {
+        alias: String,
+    },
+    Remove {
+        alias: String,
+        confirmed: bool,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ProjectCli {
+    data_root: Option<PathBuf>,
+    command: ProjectCliCommand,
+}
+
+pub fn handles_project_cli(arguments: &[String]) -> bool {
+    arguments.first().is_some_and(|argument| {
+        argument == "project" || argument == "--data-root" || argument.starts_with("--data-root=")
+    })
+}
+
+pub async fn run_project_cli(arguments: &[String]) -> Result<()> {
+    let environment = std::env::vars().collect::<BTreeMap<_, _>>();
+    let cwd = std::env::current_dir()?;
+    let (arguments, expected_id) =
+        if arguments.len() >= 2 && arguments[arguments.len() - 2] == "--project-id" {
+            (
+                &arguments[..arguments.len() - 2],
+                Some(Uuid::parse_str(arguments.last().unwrap())?),
+            )
+        } else {
+            (arguments, None)
+        };
+    let parsed = parse_project_cli(arguments)?;
+    let configured_data_root = parsed
+        .data_root
+        .map_or_else(|| default_data_root(&environment), Ok)?;
+    let data_root = absolute_path(&configured_data_root, &cwd)?;
+    let mut registry = ProjectRegistry::open(&data_root)?;
+
+    if let Some(id) = expected_id {
+        let alias = match &parsed.command {
+            ProjectCliCommand::Tools { alias, .. }
+            | ProjectCliCommand::Shell { alias, .. }
+            | ProjectCliCommand::Remove { alias, .. }
+            | ProjectCliCommand::Access { alias, .. }
+            | ProjectCliCommand::CheckTools { alias, .. } => alias,
+            _ => bail!("--project-id requires a project management command with an alias."),
+        };
+        if registry.find(alias)?.project_id != id {
+            bail!("Project registration changed. Refresh the project list.");
+        }
+    }
+
+    match parsed.command {
+        ProjectCliCommand::Add {
+            project_root,
+            alias,
+            enable_shell,
+        } => {
+            let project_root = if project_root.is_absolute() {
+                project_root
+            } else {
+                cwd.join(project_root)
+            };
+            let result =
+                registry.add(&project_root, alias.as_deref(), enable_shell, &environment)?;
+            let verb = if result.changed {
+                "registered"
+            } else {
+                "already registered"
+            };
+            println!("Project '{}' {verb}.", result.record.alias);
+            if enable_shell {
+                let record =
+                    crate::mxc::change_shell(&mut registry, &result.record.alias, true).await?;
+                print_record(&record);
+            } else {
+                print_record(&result.record);
+            }
+        }
+        ProjectCliCommand::Shell { alias, enabled } => {
+            print_record(&crate::mxc::change_shell(&mut registry, &alias, enabled).await?);
+        }
+        ProjectCliCommand::Access {
+            alias,
+            client,
+            access,
+        } => {
+            registry.change_client_access(&alias, &client, access)?;
+            print_record(registry.find(&alias)?);
+        }
+        ProjectCliCommand::CheckTools {
+            alias,
+            name,
+            probe,
+            include,
+        } => {
+            crate::mxc::check_tools(
+                &registry,
+                &alias,
+                name.as_deref(),
+                probe.as_deref(),
+                &include,
+            )
+            .await?
+        }
+        ProjectCliCommand::Tools {
+            alias,
+            path,
+            action,
+        } => {
+            let path = absolute_path(&path, &cwd)?;
+            print_record(&registry.change_tool_root(&alias, &path, action, &environment)?);
+        }
+        ProjectCliCommand::ListJson => {
+            let projects = registry
+                .projects()
+                .iter()
+                .map(|project| {
+                    let tools = project
+                        .tool_roots
+                        .iter()
+                        .map(|path| crate::mxc::runtime_compatible_path(path))
+                        .collect::<Vec<_>>();
+                    serde_json::json!({
+                        "alias": project.alias,
+                        "projectRoot": crate::mxc::runtime_compatible_path(&project.project_root),
+                        "gitAvailable": project.git_available,
+                        "shellState": project.shell_state,
+                        "projectId": project.project_id,
+                        "toolRoots": tools,
+                        "excludedToolRoots": project.excluded_tool_roots.iter().map(|p| crate::mxc::runtime_compatible_path(p)).collect::<Vec<_>>(),
+                        "clientAccess": project.client_access,
+                        "autoUserTools": project.auto_user_tools
+                    })
+                })
+                .collect::<Vec<_>>();
+            println!("{}", serde_json::to_string(&projects)?);
+        }
+        ProjectCliCommand::List => {
+            println!("Registered projects: {}", registry.projects().len());
+            for project in registry.projects() {
+                println!(
+                    "{}\t{}\tgit={}\tshell={}",
+                    project.alias,
+                    project.project_root.display(),
+                    project.git_available,
+                    project.shell_state.as_str()
+                );
+            }
+        }
+        ProjectCliCommand::Show { alias } => print_record(registry.find(&alias)?),
+        ProjectCliCommand::Remove { alias, confirmed } => {
+            if !confirmed {
+                bail!("project remove requires --confirm.");
+            }
+            let removed = registry.remove(&alias)?;
+            println!("Project '{}' removed from the registry.", removed.alias);
+            println!("ProjectRoot preserved: {}", removed.project_root.display());
+        }
+    }
+    Ok(())
+}
+
+fn parse_project_cli(arguments: &[String]) -> Result<ProjectCli> {
+    let mut index = 0;
+    let mut data_root = None;
+    if let Some(argument) = arguments.get(index)
+        && (argument == "--data-root" || argument.starts_with("--data-root="))
+    {
+        let value = option_value(arguments, &mut index, "--data-root")?;
+        data_root = Some(PathBuf::from(value));
+        index += 1;
+    }
+    if arguments.get(index).map(String::as_str) != Some("project") {
+        bail!("Expected the 'project' command after global options.");
+    }
+    index += 1;
+    let operation = arguments.get(index).map(String::as_str).ok_or_else(|| {
+        anyhow::anyhow!("project requires add, list, show, access, shell, tools, or remove.")
+    })?;
+    index += 1;
+
+    let command = match operation {
+        "add" => {
+            let mut project_root = None;
+            let mut alias = None;
+            let mut enable_shell = false;
+            while index < arguments.len() {
+                let argument = &arguments[index];
+                if argument == "--alias" || argument.starts_with("--alias=") {
+                    if alias.is_some() {
+                        bail!("--alias may only be specified once.");
+                    }
+                    alias = Some(option_value(arguments, &mut index, "--alias")?);
+                } else if argument == "--enable-shell" {
+                    if enable_shell {
+                        bail!("--enable-shell may only be specified once.");
+                    }
+                    enable_shell = true;
+                } else if argument.starts_with('-') {
+                    bail!("Unknown project add argument: {argument}");
+                } else if project_root.replace(PathBuf::from(argument)).is_some() {
+                    bail!("project add accepts exactly one project path.");
+                }
+                index += 1;
+            }
+            ProjectCliCommand::Add {
+                project_root: project_root
+                    .ok_or_else(|| anyhow::anyhow!("project add requires a project path."))?,
+                alias,
+                enable_shell,
+            }
+        }
+        "shell" if arguments.len() == index + 2 => {
+            let enabled = match arguments[index + 1].as_str() {
+                "enable" => true,
+                "disable" => false,
+                _ => bail!("Use project shell <alias> enable|disable."),
+            };
+            ProjectCliCommand::Shell {
+                alias: arguments[index].clone(),
+                enabled,
+            }
+        }
+        "access" => {
+            let [alias, client, mode] = &arguments[index..] else {
+                bail!("Use project access <alias> <client> off|read-only|edit|sandboxed-exec.");
+            };
+            validate_client(client)?;
+            let access = if mode == "off" {
+                None
+            } else {
+                Some(parse_mode(mode)?)
+            };
+            ProjectCliCommand::Access {
+                alias: alias.clone(),
+                client: client.clone(),
+                access,
+            }
+        }
+        "tools" if arguments.len() >= index + 2 => {
+            let alias = arguments[index].clone();
+            let args = &arguments[index + 2..];
+            match (arguments[index + 1].as_str(), args) {
+                ("check", [flag, extra @ ..]) if flag == "--include" && !extra.is_empty() => {
+                    let mut include = Vec::new();
+                    let mut seen = std::collections::BTreeSet::new();
+                    for name in extra {
+                        include.extend(
+                            crate::tool_discovery::names(name)?
+                                .into_iter()
+                                .filter(|file| seen.insert(file.to_lowercase())),
+                        );
+                    }
+                    ProjectCliCommand::CheckTools {
+                        alias,
+                        name: None,
+                        probe: None,
+                        include,
+                    }
+                }
+                ("check", [] | [_]) => ProjectCliCommand::CheckTools {
+                    alias,
+                    name: args.first().cloned(),
+                    probe: None,
+                    include: Vec::new(),
+                },
+                ("probe", [name, path]) => ProjectCliCommand::CheckTools {
+                    alias,
+                    name: Some(name.clone()),
+                    probe: Some(path.clone()),
+                    include: Vec::new(),
+                },
+                (op, [value]) => {
+                    let action = match (op, value.as_str()) {
+                        ("add", _) => ToolChange::Add,
+                        ("remove", _) => ToolChange::Remove,
+                        ("block", _) => ToolChange::Block,
+                        ("restore", _) => ToolChange::Restore,
+                        ("auto", "on") => ToolChange::Automatic(true),
+                        ("auto", "off") => ToolChange::Automatic(false),
+                        _ => bail!(
+                            "Use project tools <alias> add|remove|block|restore <path> or auto on|off."
+                        ),
+                    };
+                    ProjectCliCommand::Tools {
+                        alias,
+                        path: PathBuf::from(value),
+                        action,
+                    }
+                }
+                _ => bail!(
+                    "Use project tools <alias> check [name | --include names...] or probe <name> <path>."
+                ),
+            }
+        }
+        "list" if arguments.len() == index + 1 && arguments[index] == "--json" => {
+            ProjectCliCommand::ListJson
+        }
+        "list" => {
+            if index != arguments.len() {
+                bail!("project list does not accept additional arguments.");
+            }
+            ProjectCliCommand::List
+        }
+        "show" => {
+            let alias = one_positional(arguments, index, "project show requires one alias.")?;
+            ProjectCliCommand::Show { alias }
+        }
+        "remove" => {
+            let mut alias = None;
+            let mut confirmed = false;
+            while index < arguments.len() {
+                let argument = &arguments[index];
+                if argument == "--confirm" {
+                    if confirmed {
+                        bail!("--confirm may only be specified once.");
+                    }
+                    confirmed = true;
+                } else if argument.starts_with('-') {
+                    bail!("Unknown project remove argument: {argument}");
+                } else if alias.replace(argument.to_owned()).is_some() {
+                    bail!("project remove accepts exactly one alias.");
+                }
+                index += 1;
+            }
+            ProjectCliCommand::Remove {
+                alias: alias
+                    .ok_or_else(|| anyhow::anyhow!("project remove requires one alias."))?,
+                confirmed,
+            }
+        }
+        _ => bail!("Unknown project operation: {operation}"),
+    };
+    Ok(ProjectCli { data_root, command })
+}
+
+fn option_value(arguments: &[String], index: &mut usize, option: &str) -> Result<String> {
+    let argument = &arguments[*index];
+    let value = if let Some((_, value)) = argument.split_once('=') {
+        value.trim()
+    } else {
+        *index += 1;
+        arguments.get(*index).map_or("", |value| value.trim())
+    };
+    if value.is_empty() || value.starts_with("--") {
+        bail!("{option} requires a value.");
+    }
+    Ok(value.to_owned())
+}
+
+fn one_positional(arguments: &[String], index: usize, error: &str) -> Result<String> {
+    if arguments.len() != index + 1 || arguments[index].starts_with('-') {
+        bail!("{error}");
+    }
+    Ok(arguments[index].to_owned())
+}
+
+fn print_record(record: &ProjectRecord) {
+    println!("ProjectId:   {}", record.project_id);
+    println!("Alias:       {}", record.alias);
+    println!("ProjectRoot: {}", record.project_root.display());
+    println!("StateRoot:   {}", record.state_root.display());
+    println!("Git:         {}", record.git_available);
+    println!("Shell:       {}", record.shell_state.as_str());
+    for (client, mode) in &record.client_access {
+        println!("Client:      {client} {}", mode.as_str());
+    }
+}
+
+fn load_document(data_root: &Path) -> Result<(RegistryDocument, Option<ProjectRegistryMarker>)> {
+    let path = data_root.join(REGISTRY_FILE);
+    let mut file = match open_read_no_follow(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((RegistryDocument::default(), None));
+        }
+        Err(error) => return Err(error).context("Project registry could not be opened"),
+    };
+    let marker = registry_marker(&file)?;
+    if marker.bytes > MAX_REGISTRY_BYTES {
+        bail!("Project registry is not a bounded regular file.");
+    }
+    let mut encoded = Vec::with_capacity(marker.bytes as usize);
+    file.read_to_end(&mut encoded)
+        .context("Project registry could not be read")?;
+    let document = serde_json::from_slice(&encoded).context("Project registry JSON is invalid")?;
+    Ok((document, Some(marker)))
+}
+
+fn registry_marker(file: &File) -> Result<ProjectRegistryMarker> {
+    let inspection =
+        file_inspection(file).context("Project registry metadata could not be inspected")?;
+    if !inspection.is_file || inspection.identity.reparse_point {
+        bail!("Project registry is not a bounded regular file.");
+    }
+    let modified = file
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .context("Project registry modification time could not be inspected")?;
+    Ok(ProjectRegistryMarker {
+        identity: inspection.identity,
+        bytes: inspection.bytes,
+        modified,
+    })
+}
+
+fn save_document(data_root: &Path, document: &RegistryDocument) -> Result<()> {
+    let mut encoded = serde_json::to_vec_pretty(document)?;
+    encoded.push(b'\n');
+    if encoded.len() as u64 > MAX_REGISTRY_BYTES {
+        bail!("Project registry exceeds its maximum size.");
+    }
+    let temporary = data_root.join(".registry.json.tmp");
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = options
+        .open(&temporary)
+        .context("Temporary project registry could not be created; stop Core and use offline sandbox recovery if an interrupted write remains")?;
+    let persisted = file
+        .write_all(&encoded)
+        .and_then(|()| file.sync_all())
+        .context("Temporary project registry could not be persisted")
+        .and_then(|()| set_private_file(&temporary));
+    drop(file);
+    if let Err(error) = persisted {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    if let Err(error) = atomic_replace_file(&temporary, &data_root.join(REGISTRY_FILE)) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error).context("Project registry could not be atomically replaced");
+    }
+    if let Ok(directory) = open_directory_no_follow(data_root) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
+fn validate_document(document: &RegistryDocument, data_root: &Path) -> Result<()> {
+    if document.format_version != REGISTRY_FORMAT_VERSION {
+        bail!(
+            "Project registry format version {} is unsupported.",
+            document.format_version
+        );
+    }
+    let mut aliases = BTreeSet::new();
+    let mut ids = BTreeSet::new();
+    let mut roots = Vec::new();
+    let mut previous_alias: Option<&str> = None;
+    for project in &document.projects {
+        if normalize_project_alias(&project.alias)? != project.alias {
+            bail!("Project registry contains a non-canonical alias.");
+        }
+        if !aliases.insert(project.alias.clone()) || !ids.insert(project.project_id) {
+            bail!("Project registry contains duplicate project identity.");
+        }
+        if previous_alias.is_some_and(|previous| previous >= project.alias.as_str()) {
+            bail!("Project registry projects are not in canonical alias order.");
+        }
+        previous_alias = Some(&project.alias);
+        if !project.project_root.is_absolute() || !project.state_root.is_absolute() {
+            bail!("Project registry contains a non-absolute path.");
+        }
+        if paths_overlap(&project.project_root, data_root) {
+            bail!("Registered project overlaps ForgeMCP data root.");
+        }
+        if project.client_access.len() > 64 {
+            bail!("Up to 64 client profiles are supported per project.");
+        }
+        for client in project.client_access.keys() {
+            validate_client(client)?;
+        }
+        // Reserve space for revoking every outstanding manual grant.
+        if project.excluded_tool_roots.len() + project.tool_roots.len() > 128
+            || project.excluded_tool_roots.iter().any(|p| {
+                !p.is_absolute()
+                    || p.parent().is_none()
+                    || project.tool_roots.iter().any(|root| paths_overlap(root, p))
+            })
+        {
+            bail!(
+                "Invalid or overlapping tool directories (up to 128 grants and exclusions combined)."
+            );
+        }
+        if project.tool_roots.len() > 64
+            || project.tool_roots.iter().any(|root| {
+                !root.is_absolute()
+                    || root.parent().is_none()
+                    || paths_overlap(root, data_root)
+                    || document
+                        .projects
+                        .iter()
+                        .any(|other| paths_overlap(root, &other.project_root))
+            })
+        {
+            bail!(
+                "Tool roots must be separate from registered projects and private state (up to 64)."
+            );
+        }
+        let expected_state = data_root.join(project.project_id.to_string()).join("state");
+        if comparable(&project.state_root) != comparable(&expected_state) {
+            bail!("Project registry contains an invalid private StateRoot.");
+        }
+        if roots
+            .iter()
+            .any(|registered: &&PathBuf| paths_overlap(registered, &project.project_root))
+        {
+            bail!("Project registry contains overlapping ProjectRoots.");
+        }
+        roots.push(&project.project_root);
+    }
+    Ok(())
+}
+
+fn increment_generation(document: &mut RegistryDocument) -> Result<()> {
+    document.generation = document
+        .generation
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("Project registry generation is exhausted."))?;
+    Ok(())
+}
+
+pub fn normalize_project_alias(value: &str) -> Result<String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    let mut characters = normalized.chars();
+    let valid_first = characters
+        .next()
+        .is_some_and(|character| character.is_ascii_lowercase() || character.is_ascii_digit());
+    let valid_remaining = characters.all(|character| {
+        character.is_ascii_lowercase()
+            || character.is_ascii_digit()
+            || matches!(character, '.' | '_' | '-')
+    });
+    if !valid_first || !valid_remaining || normalized.len() > 64 {
+        bail!(
+            "Project alias must start with a letter or digit, contain only letters, digits, dot, underscore, or hyphen, and be at most 64 characters."
+        );
+    }
+    Ok(normalized)
+}
+
+fn default_project_alias(project_root: &Path) -> Result<String> {
+    let name = project_root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow::anyhow!("Project path requires an explicit --alias."))?;
+    let mut normalized = String::new();
+    let mut pending_separator = false;
+    for character in name.trim().chars() {
+        let character = character.to_ascii_lowercase();
+        if character.is_ascii_lowercase() || character.is_ascii_digit() {
+            if pending_separator && !normalized.is_empty() {
+                normalized.push('-');
+            }
+            normalized.push(character);
+            pending_separator = false;
+        } else if matches!(character, '.' | '_' | '-') {
+            if !normalized.is_empty() {
+                normalized.push(character);
+            }
+            pending_separator = false;
+        } else {
+            pending_separator = true;
+        }
+    }
+    while normalized.ends_with(['.', '_', '-']) {
+        normalized.pop();
+    }
+    normalize_project_alias(&normalized).map_err(|_| {
+        anyhow::anyhow!(
+            "Project directory name cannot form a valid alias; pass --alias explicitly."
+        )
+    })
+}
+
+fn inspect_git_boundary(configured_project_root: &Path) -> Result<bool> {
+    let path = configured_project_root.join(".git");
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.is_dir() && !metadata.file_type().is_symlink()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).context("Project Git boundary could not be inspected"),
+    }
+}
+
+fn validate_private_removal_target(path: &Path, data_root: &Path) -> Result<()> {
+    if path
+        .parent()
+        .is_none_or(|parent| comparable(parent) != comparable(data_root))
+    {
+        bail!("Project private state removal target is outside ForgeMCP data root.");
+    }
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context("Project private state could not be inspected"),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("Project private state is not a real directory; removal stopped.");
+    }
+    let handle = open_directory_no_follow(path)
+        .context("Project private state could not be opened without following links")?;
+    if file_identity(&handle)?.reparse_point {
+        bail!("Project private state is a reparse point; removal stopped.");
+    }
+    Ok(())
+}
+
+pub(crate) fn default_data_root(environment: &BTreeMap<String, String>) -> Result<PathBuf> {
+    let local_app_data =
+        crate::config::environment_directory(environment, "LOCALAPPDATA", cfg!(windows))
+            .ok_or_else(|| {
+                anyhow::anyhow!("LOCALAPPDATA is unavailable; pass --data-root explicitly.")
+            })?;
+    Ok(PathBuf::from(local_app_data)
+        .join("ForgeMCP-v4")
+        .join("projects"))
+}
+
+fn tunnel_adapter_root(environment: &BTreeMap<String, String>) -> Option<PathBuf> {
+    crate::config::environment_directory(environment, "LOCALAPPDATA", cfg!(windows))
+        .map(PathBuf::from)
+        .map(|root| root.join("ForgeMCP-TunnelAdapter-v4"))
+}
+
+fn absolute_path(path: &Path, cwd: &Path) -> Result<PathBuf> {
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    if !path.is_absolute() {
+        bail!("ForgeMCP data root must resolve to an absolute path.");
+    }
+    Ok(path)
+}
+
+pub(crate) fn paths_overlap(first: &Path, second: &Path) -> bool {
+    is_at_or_below(first, second) || is_at_or_below(second, first)
+}
+
+pub(crate) fn is_at_or_below(candidate: &Path, directory: &Path) -> bool {
+    let candidate = comparable(candidate);
+    let directory = comparable(directory);
+    candidate == directory
+        || candidate
+            .strip_prefix(&directory)
+            .is_some_and(|suffix| suffix.starts_with('/') || suffix.starts_with('\\'))
+}
+
+pub(crate) fn comparable(path: &Path) -> String {
+    crate::config::comparable(path, cfg!(windows))
+}
+
+#[cfg(unix)]
+fn set_private_directory(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .context("ForgeMCP data root permissions could not be enforced")
+}
+
+#[cfg(not(unix))]
+fn set_private_directory(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_private_file(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .context("Project registry permissions could not be enforced")
+}
+
+#[cfg(not(unix))]
+fn set_private_file(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestTree {
+        root: PathBuf,
+    }
+
+    impl TestTree {
+        fn new() -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("forgemcp-project-registry-test-{}", Uuid::new_v4()));
+            fs::create_dir_all(&root).unwrap();
+            Self { root }
+        }
+
+        fn project(&self, name: &str) -> PathBuf {
+            let path = self.root.join("workspaces").join(name);
+            fs::create_dir_all(&path).unwrap();
+            path
+        }
+
+        fn data_root(&self) -> PathBuf {
+            self.root.join("private").join("projects")
+        }
+    }
+
+    impl Drop for TestTree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn empty_environment() -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
+    #[test]
+    fn broker_transaction_blocks_registry_mutations_and_reserved_root_registration() {
+        let tree = TestTree::new();
+        let data = tree.data_root();
+        let root = tree.project("example");
+        let other = tree.project("other");
+        let mut registry = ProjectRegistry::open(&data).unwrap();
+        registry
+            .add(&root, Some("example"), false, &empty_environment())
+            .unwrap();
+        let original = fs::read(data.join(REGISTRY_FILE)).unwrap();
+        let journal = data.join(BROKER_OPERATION_FILE);
+        fs::write(&journal, b"pending").unwrap();
+        assert!(
+            registry
+                .add(&other, Some("other"), false, &empty_environment())
+                .is_err()
+        );
+        assert!(registry.remove("example").is_err());
+        assert!(
+            registry
+                .set_sandbox_state("example", ProjectShellState::Ready)
+                .is_err()
+        );
+        assert_eq!(fs::read(data.join(REGISTRY_FILE)).unwrap(), original);
+        fs::remove_file(journal).unwrap();
+        let reserved = data.parent().unwrap().join("sandbox").join("nested");
+        fs::create_dir_all(&reserved).unwrap();
+        assert!(
+            registry
+                .add(&reserved, Some("reserved"), false, &empty_environment())
+                .is_err()
+        );
+        assert_eq!(fs::read(data.join(REGISTRY_FILE)).unwrap(), original);
+    }
+
+    #[test]
+    fn tool_grants_are_read_roots_separate_from_projects_and_private_state() {
+        let tree = TestTree::new();
+        let data = tree.data_root();
+        let root = tree.project("example");
+        let tools = tree.project("tools");
+        let mut registry = ProjectRegistry::open(&data).unwrap();
+        let env = empty_environment();
+        let added = registry.add(&root, Some("example"), false, &env).unwrap();
+        assert_eq!(added.record.shell_state, ProjectShellState::Disabled);
+        assert!(
+            registry
+                .change_tool_root("example", &data, ToolChange::Add, &env)
+                .is_err()
+        );
+        assert!(
+            registry
+                .change_tool_root("example", &root, ToolChange::Add, &env)
+                .is_err()
+        );
+        registry
+            .change_tool_root("example", &tools, ToolChange::Add, &env)
+            .unwrap();
+        assert!(registry.add(&tools, None, true, &env).is_err());
+        registry
+            .change_tool_root("example", &tools, ToolChange::Remove, &env)
+            .unwrap();
+        registry.add(&tools, None, true, &env).unwrap();
+    }
+
+    #[test]
+    fn tool_exclusions_survive_restart_and_affect_only_the_selected_project() {
+        let tree = TestTree::new();
+        let data = tree.data_root();
+        let env = empty_environment();
+        let tools = tree.project("工具 目录");
+        let mut registry = ProjectRegistry::open(&data).unwrap();
+        for name in ["my-app", "my-app-dev"] {
+            registry
+                .add(&tree.project(name), Some(name), false, &env)
+                .unwrap();
+            registry
+                .change_tool_root(name, &tools, ToolChange::Add, &env)
+                .unwrap();
+        }
+        let lease =
+            acquire_project_lease(&data, registry.find("my-app").unwrap().project_id).unwrap();
+        assert!(
+            registry
+                .change_tool_root("my-app", &tools, ToolChange::Remove, &env)
+                .is_err()
+        );
+        drop(lease);
+        registry
+            .change_tool_root("my-app", &tools, ToolChange::Remove, &env)
+            .unwrap();
+        drop(registry);
+        let mut registry = ProjectRegistry::open(&data).unwrap();
+        assert_eq!(
+            registry.find("my-app").unwrap().excluded_tool_roots.len(),
+            1
+        );
+        let other = registry.find("my-app-dev").unwrap();
+        assert_eq!(other.tool_roots.len(), 1);
+        assert!(other.excluded_tool_roots.is_empty());
+        registry
+            .change_tool_root("my-app", &tools, ToolChange::Restore, &env)
+            .unwrap();
+        let record = registry.find("my-app").unwrap();
+        assert!(record.tool_roots.is_empty() && record.excluded_tool_roots.is_empty());
+        let mut old = serde_json::to_value(record).unwrap();
+        old.as_object_mut().unwrap().remove("autoUserTools");
+        assert!(
+            !serde_json::from_value::<ProjectRecord>(old)
+                .unwrap()
+                .auto_user_tools
+        );
+    }
+
+    #[test]
+    fn legacy_client_defaults_never_include_new_identities_or_override_explicit_denials() {
+        let tree = TestTree::new();
+        let data = tree.data_root();
+        let mut registry = ProjectRegistry::open(&data).unwrap();
+        let root = tree.project("alpha");
+        let original = registry
+            .add(&root, None, false, &empty_environment())
+            .unwrap()
+            .record;
+        assert_eq!(original.client_access.keys().collect::<Vec<_>>(), ["local"]);
+        let mut old = serde_json::to_value(&original).unwrap();
+        old.as_object_mut().unwrap().remove("clientAccess");
+        old.as_object_mut().unwrap().remove("autoUserTools");
+        let legacy: ProjectRecord = serde_json::from_value(old).unwrap();
+        assert_eq!(legacy.client_access, legacy_client_access());
+        assert!(!legacy.auto_user_tools);
+        registry
+            .change_client_access("alpha", "local", None)
+            .unwrap();
+        drop(registry);
+        let mut registry = ProjectRegistry::open(&data).unwrap();
+        assert!(registry.find("alpha").unwrap().client_access.is_empty());
+        registry
+            .change_client_access("alpha", "remote", Some(WorkspaceMode::Edit))
+            .unwrap();
+        registry.remove("alpha").unwrap();
+        let new = registry
+            .add(&root, None, false, &empty_environment())
+            .unwrap()
+            .record;
+        assert_ne!(original.project_id, new.project_id);
+        assert_eq!(new.client_access, original.client_access);
+    }
+
+    #[test]
+    fn registers_fifty_projects_without_creating_project_state() {
+        let tree = TestTree::new();
+        let data_root = tree.data_root();
+        let mut registry = ProjectRegistry::open(&data_root).unwrap();
+        for index in 0..50 {
+            let root = tree.project(&format!("project-{index:02}"));
+            fs::write(root.join("marker.txt"), index.to_string()).unwrap();
+            let result = registry
+                .add(&root, None, false, &empty_environment())
+                .unwrap();
+            assert!(result.changed);
+            assert!(
+                !data_root
+                    .join(result.record.project_id.to_string())
+                    .exists()
+            );
+        }
+        assert_eq!(registry.projects().len(), 50);
+        assert_eq!(registry.generation(), 50);
+        drop(registry);
+
+        let reopened = ProjectRegistry::open(&data_root).unwrap();
+        assert_eq!(reopened.projects().len(), 50);
+        assert_eq!(reopened.generation(), 50);
+    }
+
+    #[test]
+    fn repeated_registration_is_rejected_and_cannot_enable_shell() {
+        let tree = TestTree::new();
+        let root = tree.project("Example Project");
+        let mut registry = ProjectRegistry::open(&tree.data_root()).unwrap();
+        let first = registry
+            .add(&root, None, false, &empty_environment())
+            .unwrap();
+        assert_eq!(first.record.alias, "example-project");
+        assert_eq!(first.record.shell_state, ProjectShellState::Disabled);
+        let generation = registry.generation();
+
+        assert!(
+            registry
+                .add(&root, None, false, &empty_environment())
+                .is_err()
+        );
+        assert_eq!(registry.generation(), generation);
+
+        assert!(
+            registry
+                .add(&root, None, true, &empty_environment())
+                .is_err()
+        );
+        assert_eq!(registry.generation(), generation);
+        assert_eq!(
+            registry.find("example-project").unwrap().shell_state,
+            ProjectShellState::Disabled
+        );
+    }
+
+    #[test]
+    fn rejects_alias_root_and_data_boundary_conflicts() {
+        let tree = TestTree::new();
+        let first = tree.project("first");
+        let second = tree.project("second");
+        let nested = first.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let mut registry = ProjectRegistry::open(&tree.data_root()).unwrap();
+        registry
+            .add(&first, Some("alpha"), false, &empty_environment())
+            .unwrap();
+        assert!(
+            registry
+                .add(&second, Some("alpha"), false, &empty_environment())
+                .is_err()
+        );
+        assert!(
+            registry
+                .add(&first, Some("other"), false, &empty_environment())
+                .is_err()
+        );
+        assert!(
+            registry
+                .add(&nested, None, false, &empty_environment())
+                .is_err()
+        );
+        assert!(
+            registry
+                .add(
+                    first.parent().unwrap(),
+                    Some("parent"),
+                    false,
+                    &empty_environment(),
+                )
+                .is_err()
+        );
+        assert!(
+            registry
+                .add(&tree.data_root(), None, false, &empty_environment())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn remove_preserves_project_and_deletes_only_private_state() {
+        let tree = TestTree::new();
+        let root = tree.project("removable");
+        let marker = root.join("marker.txt");
+        fs::write(&marker, "preserve").unwrap();
+        let data_root = tree.data_root();
+        let mut registry = ProjectRegistry::open(&data_root).unwrap();
+        let added = registry
+            .add(&root, None, true, &empty_environment())
+            .unwrap();
+        let private_root = data_root.join(added.record.project_id.to_string());
+        fs::create_dir_all(private_root.join("state")).unwrap();
+        fs::write(private_root.join("state").join("private.txt"), "private").unwrap();
+
+        assert!(registry.remove("removable").is_err());
+        registry
+            .set_sandbox_state("removable", ProjectShellState::Disabled)
+            .unwrap();
+        registry.remove("removable").unwrap();
+        assert!(marker.exists());
+        assert!(!private_root.exists());
+        assert!(registry.projects().is_empty());
+    }
+
+    #[test]
+    fn atomic_registry_replacement_preserves_interrupted_temporary_file() {
+        let tree = TestTree::new();
+        let data_root = tree.data_root();
+        let first = tree.project("first");
+        let second = tree.project("second");
+        let mut registry = ProjectRegistry::open(&data_root).unwrap();
+        registry
+            .add(&first, None, false, &empty_environment())
+            .unwrap();
+        let temporary = data_root.join(".registry.json.tmp");
+        fs::write(&temporary, b"{").unwrap();
+        assert!(
+            registry
+                .add(&second, None, false, &empty_environment())
+                .is_err()
+        );
+        assert_eq!(fs::read(&temporary).unwrap(), b"{");
+        assert_eq!(registry.projects().len(), 1);
+        // Offline removal discards only the uncommitted write, not registry.json.
+        fs::remove_file(&temporary).unwrap();
+        registry
+            .add(&second, None, false, &empty_environment())
+            .unwrap();
+        drop(registry);
+
+        let reopened = ProjectRegistry::open(&data_root).unwrap();
+        assert_eq!(reopened.projects().len(), 2);
+        let encoded = fs::read(data_root.join(REGISTRY_FILE)).unwrap();
+        let document: RegistryDocument = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(document.generation, 2);
+    }
+
+    #[test]
+    fn inventory_accepts_only_literal_supplementary_names() {
+        let query = |name: &str| {
+            let input = [
+                "project",
+                "tools",
+                "alpha",
+                "check",
+                "--include",
+                "node.exe",
+                name,
+            ];
+            parse_project_cli(&input.map(str::to_owned))
+        };
+        let duplicate = query("NODE").unwrap();
+        assert!(
+            matches!(duplicate.command, ProjectCliCommand::CheckTools { include, .. }
+            if include.len() == 4 && include[0] == "node.exe")
+        );
+        let parsed = query("helper").unwrap();
+        assert!(matches!(parsed.command, ProjectCliCommand::CheckTools {
+            name: None, probe: None, include, ..
+        } if include.len() == 5 && include.contains(&"helper.cmd".to_owned())));
+        for name in [
+            "",
+            "*",
+            "--project-id",
+            r"C:\folder\program.exe",
+            "../fixture.exe",
+            "a;exit",
+        ] {
+            assert!(query(name).is_err());
+        }
+    }
+
+    #[test]
+    fn project_cli_parser_keeps_data_root_global_and_requires_confirmation() {
+        let parsed = parse_project_cli(&[
+            "--data-root=D:/private".to_owned(),
+            "project".to_owned(),
+            "add".to_owned(),
+            "D:/workspace/Example".to_owned(),
+            "--alias".to_owned(),
+            "example".to_owned(),
+            "--enable-shell".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.data_root, Some(PathBuf::from("D:/private")));
+        assert!(matches!(
+            parsed.command,
+            ProjectCliCommand::Add {
+                enable_shell: true,
+                ..
+            }
+        ));
+
+        let parsed = parse_project_cli(&[
+            "project".to_owned(),
+            "remove".to_owned(),
+            "example".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.command,
+            ProjectCliCommand::Remove {
+                alias: "example".to_owned(),
+                confirmed: false
+            }
+        );
+    }
+}

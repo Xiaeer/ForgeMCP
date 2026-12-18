@@ -1,0 +1,19 @@
+[package]
+name = "forgemcp-native-sandbox"
+version.workspace = true
+edition = "2021"
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+forgemcp-platform.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+windows-sys.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+find-msvc-tools = "0.1.10"
+mxc-sdk = "=1.2.0"

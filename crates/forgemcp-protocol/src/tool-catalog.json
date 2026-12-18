@@ -1,0 +1,3538 @@
+{
+  "formatVersion": 3,
+  "tools": {
+    "apply_project_text_changes": {
+      "title": "Apply project text changes",
+      "description": "Prevalidate and apply 1 through 50 revision-checked UTF-8 write, patch, edit, or delete file operations as one guarded batch. Each path appears once. An edit contains 1 through 100 sequential old/new replacements against an existing file, with one original expectedRevision. At most 100 replacement steps per batch (each patch counts once). Each intermediate file and all final write/patch/edit content together are limited to 2097152 bytes. Return one changeId when content changes and per-path final results. Commit uses individual guarded writes with compensating restore, not a cross-file atomic transaction.",
+      "inputSchema": {
+        "$defs": {
+          "0": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "content": {
+                    "description": "UTF-8 text; each resulting file and the batch's total resulting content are limited to 2097152 bytes.",
+                    "type": "string"
+                  },
+                  "expectedRevision": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "path": {
+                    "maxLength": 1000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": {
+                    "const": "write"
+                  }
+                },
+                "required": [
+                  "type",
+                  "path",
+                  "content"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "expectedOccurrences": {
+                    "format": "uint",
+                    "maximum": 100,
+                    "minimum": 1,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "expectedRevision": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "new": {
+                    "description": "UTF-8 replacement text; each resulting file and the batch's total resulting content are limited to 2097152 bytes.",
+                    "type": "string"
+                  },
+                  "old": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "maxLength": 1000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": {
+                    "const": "patch"
+                  }
+                },
+                "required": [
+                  "type",
+                  "path",
+                  "old",
+                  "new",
+                  "expectedRevision"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "edits": {
+                    "description": "Apply in array order to the preceding edit's in-memory result. The outer expectedRevision identifies the original file. Each intermediate result is limited to 2097152 UTF-8 bytes.",
+                    "items": {
+                      "$ref": "#/$defs/1"
+                    },
+                    "maxItems": 100,
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "expectedRevision": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "path": {
+                    "maxLength": 1000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": {
+                    "const": "edit"
+                  }
+                },
+                "required": [
+                  "type",
+                  "path",
+                  "expectedRevision",
+                  "edits"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "expectedRevision": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "path": {
+                    "maxLength": 1000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": {
+                    "const": "delete"
+                  }
+                },
+                "required": [
+                  "type",
+                  "path",
+                  "expectedRevision"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "1": {
+            "additionalProperties": false,
+            "properties": {
+              "expectedOccurrences": {
+                "description": "Expected exact-text matches in the preceding result; omitted or null means 1.",
+                "format": "uint",
+                "maximum": 100,
+                "minimum": 1,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "new": {
+                "type": "string"
+              },
+              "old": {
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "old",
+              "new"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "operations": {
+            "items": {
+              "$ref": "#/$defs/0"
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "reason": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "operations"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "0": {
+            "additionalProperties": false,
+            "properties": {
+              "bytes": {
+                "format": "uint",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "path": {
+                "type": "string"
+              },
+              "revision": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "path"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "changeId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "results": {
+            "items": {
+              "$ref": "#/$defs/0"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "results"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "openWorldHint": false
+      }
+    },
+    "cancel_project_task": {
+      "title": "Cancel project task",
+      "description": "Request cancellation of one queued or running isolated task and attempt cleanup of its process tree or task container.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "taskId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "0": {
+            "additionalProperties": false,
+            "properties": {
+              "changes": {
+                "items": {
+                  "$ref": "#/$defs/3"
+                },
+                "type": "array"
+              },
+              "changesTruncated": {
+                "type": "boolean"
+              },
+              "durationMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "exitCode": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "outputLimitExceeded": {
+                "type": "boolean"
+              },
+              "signal": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "stderr": {
+                "description": "Standard error. An empty string means the command produced no standard error.\nStandard output and standard error are jointly limited to 1048576 UTF-8 bytes.",
+                "type": "string"
+              },
+              "stdout": {
+                "description": "Standard output. An empty string means the command produced no standard output.\nStandard output and standard error are jointly limited to 1048576 UTF-8 bytes.",
+                "type": "string"
+              },
+              "terminationReason": {
+                "enum": [
+                  "timeout",
+                  "output-limit",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "terminationRequestedByServer": {
+                "type": "boolean"
+              },
+              "timedOut": {
+                "type": "boolean"
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "timedOut",
+              "truncated",
+              "outputLimitExceeded",
+              "terminationRequestedByServer",
+              "durationMs",
+              "stdout",
+              "stderr",
+              "changes",
+              "changesTruncated"
+            ],
+            "type": "object"
+          },
+          "1": {
+            "enum": [
+              "shell"
+            ]
+          },
+          "2": {
+            "enum": [
+              "queued",
+              "running",
+              "succeeded",
+              "failed",
+              "timed-out",
+              "cancelled",
+              "cleanup-failed"
+            ]
+          },
+          "3": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/$defs/4"
+              }
+            },
+            "required": [
+              "path",
+              "status"
+            ],
+            "type": "object"
+          },
+          "4": {
+            "enum": [
+              "created",
+              "modified",
+              "deleted"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finishedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/$defs/1"
+          },
+          "output": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/0"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "startedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/$defs/2"
+          },
+          "taskId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId",
+          "kind",
+          "status",
+          "createdAt"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "openWorldHint": false
+      }
+    },
+    "copy_project_path": {
+      "title": "Copy project path",
+      "description": "Copy a revision-checked project file or directory. Supplying expectedTargetRevision authorizes replacement; omission requires the target to be absent. Return the copied path metadata, resulting revision, and recorded changeId.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedSourceRevision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "expectedTargetRevision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recursive": {
+            "default": false,
+            "type": "boolean"
+          },
+          "to": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "expectedSourceRevision"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "0": {
+            "enum": [
+              "file",
+              "directory"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "changeId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from": {
+            "type": "string"
+          },
+          "overwritten": {
+            "type": "boolean"
+          },
+          "recursive": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "type": {
+            "$ref": "#/$defs/0"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "type",
+          "overwritten",
+          "recursive",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "openWorldHint": false
+      }
+    },
+    "create_project_directory": {
+      "title": "Create project directory",
+      "description": "Create a project directory and return its path, creation status, revision, and recorded changeId when a change was required.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "changeId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created": {
+            "type": "boolean"
+          },
+          "path": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "created",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    "delete_project_path": {
+      "title": "Delete project path",
+      "description": "Delete a revision-checked project file or directory and return its path, type, recursive flag, and recorded changeId.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedRevision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "path": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recursive": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "path",
+          "expectedRevision"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "0": {
+            "enum": [
+              "file",
+              "directory"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "changeId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "recursive": {
+            "type": "boolean"
+          },
+          "type": {
+            "$ref": "#/$defs/0"
+          }
+        },
+        "required": [
+          "path",
+          "type",
+          "recursive"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "openWorldHint": false
+      }
+    },
+    "execute_project_shell": {
+      "title": "Execute read-only isolated project shell",
+      "description": "Run one PowerShell command in the selected project's read-only Microsoft MXC role with private scratch, bounded output, and process-tree cleanup on cancellation or forced termination. Wait mode returns the command result if it finishes within 30 seconds; otherwise it returns a cancellable task ID without restarting the command. Background mode returns a task ID immediately. Poll get_project_task_status for the final output; timeoutSeconds still limits command execution, independently of the wait window. Shell networking is disabled.",
+      "inputSchema": {
+        "$defs": {
+          "0": {
+            "enum": [
+              "wait",
+              "background"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "maxLength": 16384,
+            "minLength": 1,
+            "type": "string"
+          },
+          "cwd": {
+            "default": ".",
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "executionMode": {
+            "$ref": "#/$defs/0",
+            "default": "wait",
+            "description": "Wait up to 30 seconds, then return a task ID; background returns a task ID immediately.",
+            "enum": [
+              "wait",
+              "background"
+            ]
+          },
+          "timeoutSeconds": {
+            "default": 120,
+            "description": "Command execution limit, independent of the 30-second synchronous wait window.",
+            "format": "uint64",
+            "maximum": 300,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "0": {
+            "additionalProperties": false,
+            "properties": {
+              "changes": {
+                "items": {
+                  "$ref": "#/$defs/5"
+                },
+                "type": "array"
+              },
+              "changesTruncated": {
+                "type": "boolean"
+              },
+              "durationMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "exitCode": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "outputLimitExceeded": {
+                "type": "boolean"
+              },
+              "signal": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "stderr": {
+                "description": "Standard error. An empty string means the command produced no standard error.\nStandard output and standard error are jointly limited to 1048576 UTF-8 bytes.",
+                "type": "string"
+              },
+              "stdout": {
+                "description": "Standard output. An empty string means the command produced no standard output.\nStandard output and standard error are jointly limited to 1048576 UTF-8 bytes.",
+                "type": "string"
+              },
+              "terminationReason": {
+                "enum": [
+                  "timeout",
+                  "output-limit",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "terminationRequestedByServer": {
+                "type": "boolean"
+              },
+              "timedOut": {
+                "type": "boolean"
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "changes",
+              "changesTruncated",
+              "timedOut",
+              "truncated",
+              "outputLimitExceeded",
+              "terminationRequestedByServer",
+              "durationMs",
+              "stdout",
+              "stderr"
+            ],
+            "type": "object"
+          },
+          "1": {
+            "additionalProperties": false,
+            "properties": {
+              "changes": {
+                "items": {
+                  "$ref": "#/$defs/5"
+                },
+                "type": "array"
+              },
+              "changesTruncated": {
+                "type": "boolean"
+              },
+              "durationMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "exitCode": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "outputLimitExceeded": {
+                "type": "boolean"
+              },
+              "signal": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "stderr": {
+                "description": "Standard error. An empty string means the command produced no standard error.\nStandard output and standard error are jointly limited to 1048576 UTF-8 bytes.",
+                "type": "string"
+              },
+              "stdout": {
+                "description": "Standard output. An empty string means the command produced no standard output.\nStandard output and standard error are jointly limited to 1048576 UTF-8 bytes.",
+                "type": "string"
+              },
+              "terminationReason": {
+                "enum": [
+                  "timeout",
+                  "output-limit",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "terminationRequestedByServer": {
+                "type": "boolean"
+              },
+              "timedOut": {
+                "type": "boolean"
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "timedOut",
+              "truncated",
+              "outputLimitExceeded",
+              "terminationRequestedByServer",
+              "durationMs",
+              "stdout",
+              "stderr",
+              "changes",
+              "changesTruncated"
+            ],
+            "type": "object"
+          },
+          "2": {
+            "enum": [
+              "shell"
+            ]
+          },
+          "3": {
+            "additionalProperties": false,
+            "properties": {
+              "createdAt": {
+                "type": "string"
+              },
+              "error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "finishedAt": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/2"
+              },
+              "output": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/1"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "startedAt": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/4"
+              },
+              "taskId": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "taskId",
+              "kind",
+              "status",
+              "createdAt"
+            ],
+            "type": "object"
+          },
+          "4": {
+            "enum": [
+              "queued",
+              "running",
+              "succeeded",
+              "failed",
+              "timed-out",
+              "cancelled",
+              "cleanup-failed"
+            ]
+          },
+          "5": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/$defs/6"
+              }
+            },
+            "required": [
+              "path",
+              "status"
+            ],
+            "type": "object"
+          },
+          "6": {
+            "enum": [
+              "created",
+              "modified",
+              "deleted"
+            ]
+          }
+        },
+        "anyOf": [
+          {
+            "$ref": "#/$defs/0"
+          },
+          {
+            "$ref": "#/$defs/3"
+          }
+        ]
+      },
+      "annotations": {}
+    },
+    "execute_project_shell_write": {
+      "title": "Execute writable isolated project shell",
+      "description": "Run one PowerShell command in the selected project's workspace-write Microsoft MXC role. The command can modify the worktree but cannot write registered Git metadata, and it does not provide file-history rollback. Wait mode returns the command result if it finishes within 30 seconds; otherwise it returns a cancellable task ID without restarting the command. Background mode returns a task ID immediately. Poll get_project_task_status for the final output; timeoutSeconds still limits command execution, independently of the wait window. Shell networking is disabled.",
+      "inputSchema": {
+        "$defs": {
+          "0": {
+            "enum": [
+              "wait",
+              "background"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "maxLength": 16384,
+            "minLength": 1,
+            "type": "string"
+          },
+          "cwd": {
+            "default": ".",
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "executionMode": {
+            "$ref": "#/$defs/0",
+            "default": "wait",
+            "description": "Wait up to 30 seconds, then return a task ID; background returns a task ID immediately.",
+            "enum": [
+              "wait",
+              "background"
+            ]
+          },
+          "timeoutSeconds": {
+            "default": 120,
+            "description": "Command execution limit, independent of the 30-second synchronous wait window.",
+            "format": "uint64",
+            "maximum": 300,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "0": {
+            "additionalProperties": false,
+            "properties": {
+              "changes": {
+                "items": {
+                  "$ref": "#/$defs/5"
+                },
+                "type": "array"
+              },
+              "changesTruncated": {
+                "type": "boolean"
+              },
+              "durationMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "exitCode": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "outputLimitExceeded": {
+                "type": "boolean"
+              },
+              "signal": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "stderr": {
+                "description": "Standard error. An empty string means the command produced no standard error.\nStandard output and standard error are jointly limited to 1048576 UTF-8 bytes.",
+                "type": "string"
+              },
+              "stdout": {
+                "description": "Standard output. An empty string means the command produced no standard output.\nStandard output and standard error are jointly limited to 1048576 UTF-8 bytes.",
+                "type": "string"
+              },
+              "terminationReason": {
+                "enum": [
+                  "timeout",
+                  "output-limit",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "terminationRequestedByServer": {
+                "type": "boolean"
+              },
+              "timedOut": {
+                "type": "boolean"
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "changes",
+              "changesTruncated",
+              "timedOut",
+              "truncated",
+              "outputLimitExceeded",
+              "terminationRequestedByServer",
+              "durationMs",
+              "stdout",
+              "stderr"
+            ],
+            "type": "object"
+          },
+          "1": {
+            "additionalProperties": false,
+            "properties": {
+              "changes": {
+                "items": {
+                  "$ref": "#/$defs/5"
+                },
+                "type": "array"
+              },
+              "changesTruncated": {
+                "type": "boolean"
+              },
+              "durationMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "exitCode": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "outputLimitExceeded": {
+                "type": "boolean"
+              },
+              "signal": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "stderr": {
+                "description": "Standard error. An empty string means the command produced no standard error.\nStandard output and standard error are jointly limited to 1048576 UTF-8 bytes.",
+                "type": "string"
+              },
+              "stdout": {
+                "description": "Standard output. An empty string means the command produced no standard output.\nStandard output and standard error are jointly limited to 1048576 UTF-8 bytes.",
+                "type": "string"
+              },
+              "terminationReason": {
+                "enum": [
+                  "timeout",
+                  "output-limit",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "terminationRequestedByServer": {
+                "type": "boolean"
+              },
+              "timedOut": {
+                "type": "boolean"
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "timedOut",
+              "truncated",
+              "outputLimitExceeded",
+              "terminationRequestedByServer",
+              "durationMs",
+              "stdout",
+              "stderr",
+              "changes",
+              "changesTruncated"
+            ],
+            "type": "object"
+          },
+          "2": {
+            "enum": [
+              "shell"
+            ]
+          },
+          "3": {
+            "additionalProperties": false,
+            "properties": {
+              "createdAt": {
+                "type": "string"
+              },
+              "error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "finishedAt": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "kind": {
+                "$ref": "#/$defs/2"
+              },
+              "output": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/1"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "startedAt": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/4"
+              },
+              "taskId": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "taskId",
+              "kind",
+              "status",
+              "createdAt"
+            ],
+            "type": "object"
+          },
+          "4": {
+            "enum": [
+              "queued",
+              "running",
+              "succeeded",
+              "failed",
+              "timed-out",
+              "cancelled",
+              "cleanup-failed"
+            ]
+          },
+          "5": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/$defs/6"
+              }
+            },
+            "required": [
+              "path",
+              "status"
+            ],
+            "type": "object"
+          },
+          "6": {
+            "enum": [
+              "created",
+              "modified",
+              "deleted"
+            ]
+          }
+        },
+        "anyOf": [
+          {
+            "$ref": "#/$defs/0"
+          },
+          {
+            "$ref": "#/$defs/3"
+          }
+        ]
+      },
+      "annotations": {}
+    },
+    "get_project_capabilities": {
+      "title": "Get project capabilities",
+      "description": "Return the effective read, edit, Shell, and Git capabilities for one registered project alias without exposing its host path.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "project": {
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "edit": {
+            "type": "boolean"
+          },
+          "git": {
+            "type": "boolean"
+          },
+          "gitAvailable": {
+            "type": "boolean"
+          },
+          "maxAccess": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          },
+          "read": {
+            "type": "boolean"
+          },
+          "runnerState": {
+            "type": "string"
+          },
+          "shell": {
+            "type": "boolean"
+          },
+          "shellState": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project",
+          "maxAccess",
+          "read",
+          "edit",
+          "shell",
+          "git",
+          "gitAvailable",
+          "shellState",
+          "runnerState"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      }
+    },
+    "get_project_task_status": {
+      "title": "Get project task status",
+      "description": "Return a retained background task and its bounded result when complete.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "taskId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "0": {
+            "additionalProperties": false,
+            "properties": {
+              "changes": {
+                "items": {
+                  "$ref": "#/$defs/3"
+                },
+                "type": "array"
+              },
+              "changesTruncated": {
+                "type": "boolean"
+              },
+              "durationMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "exitCode": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "outputLimitExceeded": {
+                "type": "boolean"
+              },
+              "signal": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "stderr": {
+                "description": "Standard error. An empty string means the command produced no standard error.\nStandard output and standard error are jointly limited to 1048576 UTF-8 bytes.",
+                "type": "string"
+              },
+              "stdout": {
+                "description": "Standard output. An empty string means the command produced no standard output.\nStandard output and standard error are jointly limited to 1048576 UTF-8 bytes.",
+                "type": "string"
+              },
+              "terminationReason": {
+                "enum": [
+                  "timeout",
+                  "output-limit",
+                  null
+                ],
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "terminationRequestedByServer": {
+                "type": "boolean"
+              },
+              "timedOut": {
+                "type": "boolean"
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "timedOut",
+              "truncated",
+              "outputLimitExceeded",
+              "terminationRequestedByServer",
+              "durationMs",
+              "stdout",
+              "stderr",
+              "changes",
+              "changesTruncated"
+            ],
+            "type": "object"
+          },
+          "1": {
+            "enum": [
+              "shell"
+            ]
+          },
+          "2": {
+            "enum": [
+              "queued",
+              "running",
+              "succeeded",
+              "failed",
+              "timed-out",
+              "cancelled",
+              "cleanup-failed"
+            ]
+          },
+          "3": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "status": {
+                "$ref": "#/$defs/4"
+              }
+            },
+            "required": [
+              "path",
+              "status"
+            ],
+            "type": "object"
+          },
+          "4": {
+            "enum": [
+              "created",
+              "modified",
+              "deleted"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finishedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/$defs/1"
+          },
+          "output": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/0"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "startedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/$defs/2"
+          },
+          "taskId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId",
+          "kind",
+          "status",
+          "createdAt"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      }
+    },
+    "git_commit": {
+      "title": "Commit the reviewed staged tree",
+      "description": "Commit the current staged tree after matching HEAD and logical staged-tree revisions. Call git_diff with staged=true immediately before this tool. An unchanged staged tree is rejected.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedHeadRevision": {
+            "pattern": "^(?:unborn|[0-9a-f]{40}|[0-9a-f]{64})$",
+            "type": "string"
+          },
+          "expectedIndexRevision": {
+            "description": "Latest logical staged-tree token returned by a Git status or mutation tool.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "message": {
+            "maxLength": 10000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "message",
+          "expectedHeadRevision",
+          "expectedIndexRevision"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "headRevision": {
+            "type": "string"
+          },
+          "indexRevision": {
+            "type": "string"
+          },
+          "previousHeadRevision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "previousHeadRevision",
+          "headRevision",
+          "indexRevision"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "openWorldHint": false
+      }
+    },
+    "git_diff": {
+      "title": "Get isolated Git diff",
+      "description": "Read a bounded staged or unstaged diff through the isolated Git runner with hooks, filters, textconv, and external diff disabled.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "staged": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "diff": {
+            "description": "Git diff text. An empty string means there were no matching changes.\nThe diff and standard error are jointly limited to 1048576 UTF-8 bytes.",
+            "type": "string"
+          },
+          "durationMs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "exitCode": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "outputLimitExceeded": {
+            "type": "boolean"
+          },
+          "signal": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stderr": {
+            "description": "Git standard error. An empty string means Git produced no standard error.\nThe diff and standard error are jointly limited to 1048576 UTF-8 bytes.",
+            "type": "string"
+          },
+          "terminationReason": {
+            "enum": [
+              "timeout",
+              "output-limit",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "terminationRequestedByServer": {
+            "type": "boolean"
+          },
+          "timedOut": {
+            "type": "boolean"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "timedOut",
+          "truncated",
+          "outputLimitExceeded",
+          "terminationRequestedByServer",
+          "durationMs",
+          "diff",
+          "stderr"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      }
+    },
+    "git_stage": {
+      "title": "Stage revision-pinned project paths",
+      "description": "Stage at most 100 revision-pinned project files after matching HEAD and logical index revisions. Built-in Git text, line-ending, and working-tree-encoding normalization is applied; repository-controlled clean and process filters are rejected before any object is written.",
+      "inputSchema": {
+        "$defs": {
+          "0": {
+            "additionalProperties": false,
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "path": {
+                      "const": "."
+                    }
+                  },
+                  "required": [
+                    "path"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "expectedRevision": {
+                      "type": "null"
+                    }
+                  }
+                }
+              }
+            ],
+            "properties": {
+              "expectedRevision": {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "path": {
+                "maxLength": 1000,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "expectedHeadRevision": {
+            "pattern": "^(?:unborn|[0-9a-f]{40}|[0-9a-f]{64})$",
+            "type": "string"
+          },
+          "expectedIndexRevision": {
+            "description": "Latest logical staged-tree token returned by a Git status or mutation tool.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "paths": {
+            "items": {
+              "$ref": "#/$defs/0"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "paths",
+          "expectedHeadRevision",
+          "expectedIndexRevision"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "headRevision": {
+            "type": "string"
+          },
+          "indexRevision": {
+            "description": "SHA-256 capability token for the logical staged tree after the mutation.",
+            "type": "string"
+          },
+          "paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "headRevision",
+          "indexRevision",
+          "paths"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "openWorldHint": false
+      }
+    },
+    "git_status": {
+      "title": "Get isolated Git status",
+      "description": "Read bounded Git status through the isolated Git runner with unsafe repository features disabled.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "0": {
+            "additionalProperties": false,
+            "properties": {
+              "indexStatus": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              },
+              "workTreeRevision": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workTreeStatus": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "indexStatus",
+              "workTreeStatus",
+              "path"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "clean": {
+            "type": "boolean"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/$defs/0"
+            },
+            "type": "array"
+          },
+          "headRevision": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "indexRevision": {
+            "description": "SHA-256 capability token for the logical staged tree, excluding volatile index metadata.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "isRepository": {
+            "type": "boolean"
+          },
+          "stderr": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "isRepository",
+          "clean",
+          "entries"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      }
+    },
+    "git_unstage": {
+      "title": "Unstage explicit project paths",
+      "description": "Restore explicit index paths from current HEAD after matching HEAD and index revisions.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedHeadRevision": {
+            "pattern": "^(?:unborn|[0-9a-f]{40}|[0-9a-f]{64})$",
+            "type": "string"
+          },
+          "expectedIndexRevision": {
+            "description": "Latest logical staged-tree token returned by a Git status or mutation tool.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "paths": {
+            "items": {
+              "maxLength": 1000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "paths",
+          "expectedHeadRevision",
+          "expectedIndexRevision"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "headRevision": {
+            "type": "string"
+          },
+          "indexRevision": {
+            "description": "SHA-256 capability token for the logical staged tree after the mutation.",
+            "type": "string"
+          },
+          "paths": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "headRevision",
+          "indexRevision",
+          "paths"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "openWorldHint": false
+      }
+    },
+    "inspect_project_image": {
+      "title": "Inspect project image",
+      "description": "Validate a PNG, JPEG, WebP, or GIF and return dimensions, bytes, MIME type, and its SHA-256 revision.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "bytes": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "height": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mimeType": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "width": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "mimeType",
+          "width",
+          "height",
+          "bytes",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      }
+    },
+    "inspect_project_path": {
+      "title": "Inspect project path",
+      "description": "Return a SHA-256 revision for a file or a bounded, stable tree revision for a directory.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "0": {
+            "enum": [
+              "file",
+              "directory"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "bytes": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "entries": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "type": {
+            "$ref": "#/$defs/0"
+          }
+        },
+        "required": [
+          "path",
+          "type",
+          "bytes",
+          "entries",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      }
+    },
+    "list_project_changes": {
+      "title": "List recorded project changes",
+      "description": "List bounded authenticated audit summaries without file contents or backup paths.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 20,
+            "format": "uint",
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "0": {
+            "enum": [
+              "applied",
+              "rolled-back",
+              "rollback-expired",
+              "legacy-unverified"
+            ]
+          },
+          "1": {
+            "additionalProperties": false,
+            "properties": {
+              "changeId": {
+                "type": "string"
+              },
+              "createdAt": {
+                "type": "string"
+              },
+              "operation": {
+                "type": "string"
+              },
+              "paths": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "rollbackExpiredAt": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "rolledBackAt": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/0"
+              }
+            },
+            "required": [
+              "changeId",
+              "operation",
+              "paths",
+              "createdAt",
+              "status"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "changes": {
+            "items": {
+              "$ref": "#/$defs/1"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "changes"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      }
+    },
+    "list_project_files": {
+      "title": "Glob and list project files",
+      "description": "List project paths with cursor pagination, include/exclude globs, and a per-page limit.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "excludeGlobs": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 100,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "includeGlobs": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 100,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "includeIgnored": {
+            "default": false,
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 500,
+            "format": "uint",
+            "maximum": 2000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "default": ".",
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "recursive": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "0": {
+            "enum": [
+              "file",
+              "directory",
+              "blocked-link",
+              "other"
+            ]
+          },
+          "1": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "size": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "type": {
+                "$ref": "#/$defs/0"
+              }
+            },
+            "required": [
+              "path",
+              "type"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/$defs/1"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scannedEntries": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "entries",
+          "truncated",
+          "scannedEntries"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      }
+    },
+    "list_projects": {
+      "title": "List projects",
+      "description": "List registered project aliases and their current project-level states without opening or scanning their ProjectRoots.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "0": {
+            "additionalProperties": false,
+            "properties": {
+              "gitAvailable": {
+                "type": "boolean"
+              },
+              "project": {
+                "type": "string"
+              },
+              "shellState": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "project",
+              "gitAvailable",
+              "shellState"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "projects": {
+            "items": {
+              "$ref": "#/$defs/0"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "generation",
+          "projects"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      }
+    },
+    "move_project_path": {
+      "title": "Move project path",
+      "description": "Move a revision-checked project file or directory. Supplying expectedTargetRevision authorizes replacement; omission requires the target to be absent. Return the moved path metadata, resulting revision, and recorded changeId.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "expectedSourceRevision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "expectedTargetRevision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "expectedSourceRevision"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "0": {
+            "enum": [
+              "file",
+              "directory"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "changeId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from": {
+            "type": "string"
+          },
+          "overwritten": {
+            "type": "boolean"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "type": {
+            "$ref": "#/$defs/0"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "type",
+          "overwritten",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "openWorldHint": false
+      }
+    },
+    "patch_project_text_file": {
+      "title": "Patch project text file",
+      "description": "Apply exactly one revision-checked UTF-8 patch mode: old/new replacement or a startLine/endLine/content range. Return the path, mode, replacement count, bytes, revision, and recorded changeId.",
+      "inputSchema": {
+        "oneOf": [
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "startLine"
+                  ]
+                },
+                {
+                  "required": [
+                    "endLine"
+                  ]
+                },
+                {
+                  "required": [
+                    "content"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "old",
+              "new"
+            ]
+          },
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "old"
+                  ]
+                },
+                {
+                  "required": [
+                    "new"
+                  ]
+                },
+                {
+                  "required": [
+                    "expectedOccurrences"
+                  ]
+                }
+              ]
+            },
+            "required": [
+              "startLine",
+              "endLine",
+              "content"
+            ]
+          }
+        ],
+        "properties": {
+          "content": {
+            "description": "UTF-8 replacement text; the resulting file must not exceed 2097152 bytes.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "endLine": {
+            "format": "uint",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "expectedOccurrences": {
+            "default": 1,
+            "format": "uint",
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "expectedRevision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "new": {
+            "description": "UTF-8 replacement text; the resulting file must not exceed 2097152 bytes.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "old": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "startLine": {
+            "format": "uint",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "path",
+          "expectedRevision"
+        ],
+        "type": "object",
+        "unevaluatedProperties": false
+      },
+      "outputSchema": {
+        "$defs": {
+          "0": {
+            "enum": [
+              "replace",
+              "lines"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "bytes": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "changeId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "$ref": "#/$defs/0"
+          },
+          "path": {
+            "type": "string"
+          },
+          "replacements": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "mode",
+          "replacements",
+          "bytes",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "openWorldHint": false
+      }
+    },
+    "read_project_image": {
+      "title": "Read project image",
+      "description": "Return validated image metadata and one native MCP image content block without duplicating base64 in structuredContent.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "bytes": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "height": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mimeType": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "width": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "mimeType",
+          "width",
+          "height",
+          "bytes",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      }
+    },
+    "read_project_text_file": {
+      "title": "Read project text file",
+      "description": "Read all or a 1-based inclusive line range from one UTF-8 project file and return its complete-content SHA-256 revision.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "dependentRequired": {
+          "endLine": [
+            "startLine"
+          ],
+          "startLine": [
+            "endLine"
+          ]
+        },
+        "properties": {
+          "endLine": {
+            "format": "uint",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "path": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "startLine": {
+            "format": "uint",
+            "maximum": 9007199254740991,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "bytes": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "content": {
+            "description": "Returned UTF-8 text. Read limits are measured in encoded UTF-8 bytes.",
+            "type": "string"
+          },
+          "endLine": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "startLine": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "revision",
+          "bytes",
+          "startLine",
+          "endLine",
+          "content"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      }
+    },
+    "read_project_text_files": {
+      "title": "Read project text files",
+      "description": "Read up to 50 UTF-8 project files. Each body is returned once in structuredContent with its path and revision metadata.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "maxTotalBytes": {
+            "default": 4194304,
+            "format": "uint",
+            "maximum": 10485760,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "paths": {
+            "items": {
+              "maxLength": 1000,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "paths"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "0": {
+            "additionalProperties": false,
+            "properties": {
+              "bytes": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "content": {
+                "description": "Returned UTF-8 text. Read limits are measured in encoded UTF-8 bytes.",
+                "type": "string"
+              },
+              "endLine": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              },
+              "revision": {
+                "type": "string"
+              },
+              "startLine": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "path",
+              "revision",
+              "bytes",
+              "startLine",
+              "endLine",
+              "content"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/$defs/0"
+            },
+            "type": "array"
+          },
+          "totalBytes": {
+            "description": "Sum of returned UTF-8 content bytes across all files.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "files",
+          "totalBytes"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      }
+    },
+    "rollback_project_change": {
+      "title": "Rollback a recorded project change",
+      "description": "Restore an authenticated change only when every affected path still matches its recorded post-change fingerprint.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "changeId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "changeId"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "changeId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "annotations": {
+        "openWorldHint": false
+      }
+    },
+    "search_project_text": {
+      "title": "Grep project text",
+      "description": "Search project text with cursor pagination and include/exclude globs. Content results are grouped by file and files mode returns paths directly.",
+      "inputSchema": {
+        "$defs": {
+          "0": {
+            "enum": [
+              "literal",
+              "regex"
+            ]
+          },
+          "1": {
+            "enum": [
+              "content",
+              "files",
+              "count"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "contextLines": {
+                  "minimum": 1
+                }
+              },
+              "required": [
+                "contextLines"
+              ]
+            },
+            "then": {
+              "properties": {
+                "outputMode": {
+                  "const": "content"
+                }
+              }
+            }
+          }
+        ],
+        "properties": {
+          "caseSensitive": {
+            "default": false,
+            "type": "boolean"
+          },
+          "contextLines": {
+            "default": 0,
+            "format": "uint",
+            "maximum": 5,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cursor": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "excludeGlobs": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 100,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "includeGlobs": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 100,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "includeIgnored": {
+            "default": false,
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 50,
+            "format": "uint",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "matchMode": {
+            "$ref": "#/$defs/0",
+            "default": "literal"
+          },
+          "outputMode": {
+            "$ref": "#/$defs/1",
+            "default": "content"
+          },
+          "path": {
+            "default": ".",
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "query": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "0": {
+            "additionalProperties": false,
+            "properties": {
+              "matches": {
+                "items": {
+                  "$ref": "#/$defs/1"
+                },
+                "type": "array"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "matches"
+            ],
+            "type": "object"
+          },
+          "1": {
+            "additionalProperties": false,
+            "properties": {
+              "after": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "before": {
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "line": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "suggestedRead": {
+                "$ref": "#/$defs/7"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "line",
+              "text",
+              "suggestedRead"
+            ],
+            "type": "object"
+          },
+          "2": {
+            "additionalProperties": false,
+            "properties": {
+              "files": {
+                "items": {
+                  "$ref": "#/$defs/0"
+                },
+                "type": "array"
+              },
+              "nextCursor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "outputMode": {
+                "$ref": "#/$defs/6"
+              },
+              "scannedEntries": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "scannedFiles": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "outputMode",
+              "files",
+              "truncated",
+              "scannedFiles",
+              "scannedEntries"
+            ],
+            "type": "object"
+          },
+          "3": {
+            "additionalProperties": false,
+            "properties": {
+              "matchingLines": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "matchingLines"
+            ],
+            "type": "object"
+          },
+          "4": {
+            "additionalProperties": false,
+            "properties": {
+              "files": {
+                "items": {
+                  "$ref": "#/$defs/3"
+                },
+                "type": "array"
+              },
+              "nextCursor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "outputMode": {
+                "$ref": "#/$defs/6"
+              },
+              "scannedEntries": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "scannedFiles": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "outputMode",
+              "files",
+              "truncated",
+              "scannedFiles",
+              "scannedEntries"
+            ],
+            "type": "object"
+          },
+          "5": {
+            "additionalProperties": false,
+            "properties": {
+              "nextCursor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "outputMode": {
+                "$ref": "#/$defs/6"
+              },
+              "paths": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "scannedEntries": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "scannedFiles": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "truncated": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "outputMode",
+              "paths",
+              "truncated",
+              "scannedFiles",
+              "scannedEntries"
+            ],
+            "type": "object"
+          },
+          "6": {
+            "enum": [
+              "content",
+              "files",
+              "count"
+            ]
+          },
+          "7": {
+            "additionalProperties": false,
+            "properties": {
+              "endLine": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "startLine": {
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "startLine",
+              "endLine"
+            ],
+            "type": "object"
+          }
+        },
+        "anyOf": [
+          {
+            "$ref": "#/$defs/2"
+          },
+          {
+            "$ref": "#/$defs/5"
+          },
+          {
+            "$ref": "#/$defs/4"
+          }
+        ]
+      },
+      "annotations": {
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true
+      }
+    },
+    "write_project_image": {
+      "title": "Write project image",
+      "description": "Download the native file input over public HTTPS (10 MiB, 60-second transfer limit), validate and save it at the project-relative path. expectedRevision authorizes replacement. Return path, bytes, creation status, revision, changeId and timings. Inline image data and Base64 are not accepted. Uses Core environment or system proxy settings by default, independently of Shell sandbox networking. Redirects are disabled.",
+      "inputSchema": {
+        "$defs": {
+          "0": {
+            "additionalProperties": false,
+            "properties": {
+              "download_url": {
+                "maxLength": 16384,
+                "minLength": 1,
+                "type": "string"
+              },
+              "file_id": {
+                "maxLength": 1024,
+                "minLength": 1,
+                "type": "string"
+              },
+              "file_name": {
+                "default": "",
+                "maxLength": 1000,
+                "type": "string"
+              },
+              "mime_type": {
+                "default": "",
+                "maxLength": 256,
+                "type": "string"
+              }
+            },
+            "required": [
+              "download_url",
+              "file_id"
+            ],
+            "type": "object"
+          }
+        },
+        "additionalProperties": false,
+        "properties": {
+          "expectedRevision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "file": {
+            "$ref": "#/$defs/0"
+          },
+          "path": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "path",
+          "file"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "bytes": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "changeId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created": {
+            "type": "boolean"
+          },
+          "path": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "timings": {
+            "additionalProperties": false,
+            "properties": {
+              "downloadMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "lockWaitMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "mutationMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "preflightMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "totalMs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "preflightMs",
+              "downloadMs",
+              "lockWaitMs",
+              "mutationMs",
+              "totalMs"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "path",
+          "bytes",
+          "created",
+          "revision",
+          "timings"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "_meta": {
+        "openai/fileParams": [
+          "file"
+        ]
+      }
+    },
+    "write_project_text_file": {
+      "title": "Write project text file",
+      "description": "Create a UTF-8 file when expectedRevision is absent, or replace the exact previously read revision when it is present. Return the path, bytes, creation status, revision, and recorded changeId.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "description": "UTF-8 text whose encoded size must not exceed 2097152 bytes.",
+            "type": "string"
+          },
+          "expectedRevision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "path",
+          "content"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "bytes": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "changeId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created": {
+            "type": "boolean"
+          },
+          "path": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "bytes",
+          "created",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "annotations": {
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    }
+  },
+  "modes": {
+    "gateway-edit": [
+      "apply_project_text_changes",
+      "copy_project_path",
+      "create_project_directory",
+      "delete_project_path",
+      "get_project_capabilities",
+      "inspect_project_image",
+      "inspect_project_path",
+      "list_project_changes",
+      "list_project_files",
+      "list_projects",
+      "move_project_path",
+      "patch_project_text_file",
+      "read_project_image",
+      "read_project_text_file",
+      "read_project_text_files",
+      "rollback_project_change",
+      "search_project_text",
+      "write_project_image",
+      "write_project_text_file"
+    ],
+    "gateway-read-only": [
+      "get_project_capabilities",
+      "inspect_project_image",
+      "inspect_project_path",
+      "list_project_files",
+      "list_projects",
+      "read_project_image",
+      "read_project_text_file",
+      "read_project_text_files",
+      "search_project_text"
+    ],
+    "gateway-sandboxed-exec": [
+      "apply_project_text_changes",
+      "cancel_project_task",
+      "copy_project_path",
+      "create_project_directory",
+      "delete_project_path",
+      "execute_project_shell",
+      "execute_project_shell_write",
+      "get_project_capabilities",
+      "get_project_task_status",
+      "git_commit",
+      "git_diff",
+      "git_stage",
+      "git_status",
+      "git_unstage",
+      "inspect_project_image",
+      "inspect_project_path",
+      "list_project_changes",
+      "list_project_files",
+      "list_projects",
+      "move_project_path",
+      "patch_project_text_file",
+      "read_project_image",
+      "read_project_text_file",
+      "read_project_text_files",
+      "rollback_project_change",
+      "search_project_text",
+      "write_project_image",
+      "write_project_text_file"
+    ]
+  }
+}

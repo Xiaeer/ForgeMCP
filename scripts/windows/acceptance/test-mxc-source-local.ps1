@@ -1,0 +1,724 @@
+#Requires -Version 7.0
+# A private release snapshot and synthetic projects only. No deployment,
+# elevation, product state, ACL updates, external network or Tunnel connection.
+[CmdletBinding()]
+param([switch]$DoctorOnly, [switch]$WithRust, [switch]$RepositoryCheck, [switch]$Benchmark)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+if (-not $IsWindows) { throw 'This acceptance test requires Windows.' }
+$principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  throw 'Use a normal, non-elevated session.'
+}
+$source = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..\target\release')).Path
+$repositoryRoot = Split-Path -Parent (Split-Path -Parent $source)
+$temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+$name = 'ForgeMCP-v4-accept-' + [Guid]::NewGuid().ToString('N')
+$lab = Join-Path $temp $name
+$bin = Join-Path $lab 'runtime'
+# Exercise PowerShell 5.1 startup and a 260+ character private Git path even
+# with a short TEMP. The project, scratch and loose tree object add 130 chars.
+$data = (Join-Path $lab 'registry').PadRight(130, 'x')
+$repo = Join-Path $lab '项目 A'
+$other = Join-Path $lab 'project B'
+$controller = Join-Path $bin 'forgemcp.exe'
+$script:Core = $null
+$script:RequestId = 0
+$script:ProtocolVersion = '2026-07-28'
+$utf8 = [Text.UTF8Encoding]::new($false)
+
+function Invoke-ProjectCommand([string[]]$Arguments) {
+  $result = & $controller --data-root $data project @Arguments
+  if ($LASTEXITCODE -ne 0) { throw "Project command failed ($Arguments)" }
+  return $result
+}
+
+function Invoke-FixtureGit([string[]]$Arguments) {
+  $output = & git -C $repo @Arguments
+  if ($LASTEXITCODE -ne 0) { throw "Fixture Git failed ($Arguments)" }
+  return $output
+}
+
+function Assert-Acceptance([bool]$Condition, [string]$Label) {
+  if (-not $Condition) { throw "Failed check $Label" }
+}
+
+function New-McpParams([Collections.IDictionary]$Values) {
+  $copy = [ordered]@{}
+  foreach ($key in $Values.Keys) { $copy[[string]$key] = $Values[$key] }
+  $copy["_meta"] = [ordered]@{
+    "io.modelcontextprotocol/protocolVersion" = $script:ProtocolVersion
+    "io.modelcontextprotocol/clientCapabilities" = @{}
+    "io.modelcontextprotocol/clientInfo" = [ordered]@{
+      name = "forgemcp-mxc-acceptance"
+      version = "1.0.0"
+    }
+  }
+  return $copy
+}
+
+function New-McpEnvelope(
+  [object]$Id,
+  [string]$Method,
+  [Collections.IDictionary]$Params
+) {
+  return [ordered]@{
+    jsonrpc = "2.0"
+    id = $Id
+    method = $Method
+    params = New-McpParams $Params
+  }
+}
+
+function Send-McpEnvelope([Collections.IDictionary]$Envelope) {
+  $line = $Envelope | ConvertTo-Json -Depth 40 -Compress
+  $script:Core.StandardInput.WriteLine($line)
+  $script:Core.StandardInput.Flush()
+  $responseLine = $script:Core.StandardOutput.ReadLineAsync().WaitAsync([TimeSpan]::FromSeconds(65)).GetAwaiter().GetResult()
+  if ([string]::IsNullOrWhiteSpace($responseLine)) {
+    throw "ForgeMCP MXC Core returned no MCP response."
+  }
+  $response = $responseLine | ConvertFrom-Json -Depth 80 -AsHashtable
+  Assert-Acceptance ($response.id -eq $Envelope.id) 'JSON-RPC correlation'
+  return $response
+}
+
+function Send-McpRequest([string]$Method, [Collections.IDictionary]$Params) {
+  $script:RequestId++
+  return Send-McpEnvelope (New-McpEnvelope $script:RequestId $Method $Params)
+}
+
+function Call-ToolRaw(
+  [string]$Name,
+  [Collections.IDictionary]$Arguments
+) {
+  return Send-McpRequest "tools/call" ([ordered]@{
+      name = $Name
+      arguments = $Arguments
+    })
+}
+
+function Invoke-AcceptanceTool([string]$Tool, [hashtable]$Parameters = @{}, [string]$Alias = 'alpha') {
+  if ($Alias) { $Parameters.project = $Alias }
+  $reply = Call-ToolRaw $Tool $Parameters
+  if ($reply.Contains('error') -or $reply.result['isError']) {
+    throw "$Tool failed $($reply | ConvertTo-Json -Depth 12 -Compress)"
+  }
+  return $reply.result.structuredContent
+}
+
+function Invoke-AcceptanceShell([string]$Command, [switch]$Write, [string]$Cwd = '.', [int]$Timeout = 20) {
+  $tool = if ($Write) { 'execute_project_shell_write' } else { 'execute_project_shell' }
+  $value = Invoke-AcceptanceTool $tool @{ command=$Command; cwd=$Cwd; timeoutSeconds=$Timeout }
+  if (-not $value.Contains('exitCode')) { throw "No command result $($value | ConvertTo-Json -Depth 5)" }
+  return $value
+}
+
+function Assert-ExitSuccess([object]$Value, [string]$Label) {
+  if ($Value.exitCode -ne 0) {
+    throw "$Label exited with $($Value.exitCode) | $($Value.stderr) | $($Value.stdout)"
+  }
+}
+
+function Stop-AcceptanceCore {
+  if ($null -eq $script:Core) { return }
+  try {
+    $script:Core.StandardInput.Close()
+    if (-not $script:Core.WaitForExit(10000)) {
+      $script:Core.Kill($true)
+      $script:Core.WaitForExit()
+      throw "MCP server failed to shut down on EOF."
+    }
+    $errors = $script:Stderr.GetAwaiter().GetResult()
+    if ($script:Core.ExitCode -ne 0 -and $errors) { Write-Host $errors }
+    Assert-Acceptance ($script:Core.ExitCode -eq 0) 'Core closed cleanly'
+  } finally {
+    $script:Core.Dispose()
+    $script:Core = $null
+  }
+}
+
+# Prove the host fixture is reachable before checking MXC's loopback rule.
+# Never contact a third-party address or a pre-existing service.
+function Test-LoopbackBoundary {
+  $loopback = [Net.IPAddress]::Loopback
+  $listener = [Net.Sockets.TcpListener]::new($loopback,0)
+  try {
+    $listener.Start()
+    $port = $listener.LocalEndpoint.Port
+    $control = [Net.Sockets.TcpClient]::new()
+    try {
+      $control.Connect($loopback,$port)
+      $listener.AcceptTcpClient().Dispose()
+    } finally { $control.Dispose() }
+
+    $command = @'
+$ErrorActionPreference = 'Stop'
+$client = [Net.Sockets.TcpClient]::new()
+try {
+  $connecting = $client.ConnectAsync([Net.IPAddress]::Loopback, PORT_NUMBER)
+  if ($connecting.Wait(3000)) { throw 'Unexpected access to the host listener' }
+  Write-Output 'blocked by timeout'
+} catch {
+  $cause = $_.Exception.GetBaseException()
+  if ($cause -isnot [Net.Sockets.SocketException]) { throw }
+  Write-Output ('blocked by ' + $cause.SocketErrorCode)
+} finally { $client.Dispose() }
+'@
+    $probe = Invoke-AcceptanceShell -Command $command.Replace('PORT_NUMBER', $port.ToString())
+    Assert-ExitSuccess $probe 'loopback probe'
+    Assert-Acceptance ($probe.stdout.StartsWith('blocked by ') -and -not $listener.Pending()) 'isolated loopback'
+    Write-Host "PASS host loopback reachable, isolated Shell $($probe.stdout.Trim())"
+  } finally { $listener.Stop() }
+}
+
+function Test-VerboseProbe($Report) {
+  $tool = $Report.tools[0]
+  if ($tool.name -eq 'short-lines.exe') {
+    Assert-Acceptance ($tool.status -eq 'passed' -and $tool.outputTruncated -and
+      $tool.output -ceq ((1..8) -join "`n")) "eight whole lines under PowerShell $($Report.shellVersion)"
+    return
+  }
+  Assert-Acceptance ($tool.status -eq 'nonzero' -and $tool.exitCode -eq 7 -and
+    $tool.outputTruncated -and $tool.output.Length -le 320 -and $tool.output.Contains("`n") -and
+    $tool.output.Split("`n").Count -le 8) "bounded multiline probe preserves exit code under PowerShell $($Report.shellVersion), actual status $($tool.status)"
+}
+
+function Test-InboxShell([string]$Alias = 'alpha', [bool]$Expected = $true, [string]$ProbePath = '', [switch]$Inventory) {
+  # Simulate a machine without PowerShell 7 in the helper's application roots.
+  # The host and the rest of the test keep their actual environment.
+  $info = [Diagnostics.ProcessStartInfo]::new($controller)
+  $action = if ($ProbePath) { 'probe',[IO.Path]::GetFileName($ProbePath),$ProbePath } elseif ($Inventory) { 'check' } else { 'check','forge-system-test.exe' }
+  foreach ($arg in @('--data-root',$data,'project','tools',$Alias) + $action) {
+    $info.ArgumentList.Add($arg)
+  }
+  $info.UseShellExecute = $false
+  $info.WorkingDirectory = $bin
+  $info.CreateNoWindow = $true
+  $info.RedirectStandardOutput = $true
+  $info.RedirectStandardError = $true
+  $info.StandardOutputEncoding = $utf8
+  $info.StandardErrorEncoding = $utf8
+  foreach ($key in @('ProgramFiles','ProgramW6432','ProgramFiles(x86)')) {
+    $info.Environment[$key] = Join-Path $lab 'empty-programs'
+  }
+  $process = [Diagnostics.Process]::Start($info)
+  try {
+    $report = $process.StandardOutput.ReadToEndAsync()
+    $problem = $process.StandardError.ReadToEndAsync()
+    if (-not $process.WaitForExit(45000)) {
+      $process.Kill($true)
+      throw 'Windows PowerShell tool check timed out.'
+    }
+    if ($process.ExitCode -ne 0) { throw "Windows PowerShell check failed $($problem.GetAwaiter().GetResult())" }
+    $result = $report.GetAwaiter().GetResult() | ConvertFrom-Json
+    Assert-Acceptance ($result.shellVersion -like '5.1.*' -and $result.tools.Count -gt 0) 'inbox PowerShell 5.1'
+    if ($ProbePath) { Test-VerboseProbe $result; return }
+    $fixture = @($result.tools | Where-Object name -eq 'forge-system-test.exe')
+    Assert-Acceptance ($fixture.Count -eq 1) 'inbox lookup and dynamic discovery find the same file'
+    $found = $fixture[0].path -eq (Join-Path $lab 'empty-programs\Git\cmd\forge-system-test.exe')
+    Assert-Acceptance ($found -eq $Expected) "per-project installed tool exclusion for $Alias"
+    $systemRoot = Join-Path $lab 'empty-programs\Git'
+    $reported = @($result.directories | Where-Object { $_.root -eq $systemRoot -and $_.source -eq 'system' })
+    $access = if ($Expected) { 'system' } else { 'blocked' }
+    Assert-Acceptance (($reported.Count -eq 1) -eq $Expected -and $fixture[0].host[0].access -eq $access -and
+      $fixture[0].host[0].source -eq 'system' -and !$fixture[0].windows) 'system fallback and effective exclusion are visible to the panel'
+  } finally { $process.Dispose() }
+}
+
+# Report measurements without fragile absolute timing thresholds. The cold
+# sample includes gateway project initialization and its first MXC validation.
+function Measure-IsolatedCommands {
+  $commands = [ordered]@{
+    cold = 'Write-Output ok'
+    repeat = 'Write-Output ok'
+    path = '(Get-Command git.exe -CommandType Application).Name'
+    large = 'Write-Output ok'
+  }
+  foreach ($label in $commands.Keys) {
+    if ($label -eq 'large') {
+      foreach ($dir in 1..100) {
+        $folder = [IO.Directory]::CreateDirectory((Join-Path $repo "target\bench\p$dir"))
+        foreach ($n in 1..100) { [IO.File]::WriteAllText((Join-Path $folder.FullName "$n.txt"),'x') }
+      }
+    }
+    $runs = if ($label -eq 'cold') { 1 } else { 5 }
+    $samples = @(foreach ($n in 1..$runs) {
+      $watch = [Diagnostics.Stopwatch]::StartNew()
+      $value = Invoke-AcceptanceShell $commands[$label]
+      $watch.Stop()
+      Assert-ExitSuccess $value $label
+      Assert-Acceptance ($value.stdout.Trim() -eq $(if ($label -eq 'path') {'git.exe'} else {'ok'})) $label
+      $watch.ElapsedMilliseconds
+    })
+    $median = ($samples | Sort-Object)[[int][Math]::Floor($runs/2)]
+    Write-Host "MXC $label median=$median ms samples=$($samples -join ',')"
+  }
+  $copy = Invoke-AcceptanceShell -Write -Command @'
+$ErrorActionPreference = 'Stop'
+[IO.File]::WriteAllBytes('input.bin',[byte[]]::new(4MB))
+$watch = [Diagnostics.Stopwatch]::StartNew()
+foreach ($n in 1..8) { [IO.File]::Copy('input.bin',"copy$n.bin") }
+$watch.Stop()
+Write-Output "32MiB copy=$($watch.ElapsedMilliseconds) ms"
+try {
+  $watch.Restart()
+  foreach ($n in 1..8) { $null = New-Item -ItemType HardLink -Path "link$n.bin" -Target .\input.bin }
+  Write-Output "8 hard links=$($watch.ElapsedMilliseconds) ms"
+} catch { Write-Output 'hard links unavailable, copy required' }
+'@
+  Assert-ExitSuccess $copy 'copy benchmark'
+  Write-Host $copy.stdout.Trim()
+  if ($WithRust) {
+    foreach ($label in 'initial','incremental') {
+      $watch = [Diagnostics.Stopwatch]::StartNew()
+      $build = Invoke-AcceptanceShell -Write -Command 'cargo build --offline --quiet' -Timeout 90
+      Assert-ExitSuccess $build "benchmark cargo $label"
+      Write-Host "MXC cargo $label $($watch.ElapsedMilliseconds) ms"
+    }
+  }
+}
+
+function Test-ProjectToolGrants {
+  $toolsRoot = Join-Path $lab '临时 工具'
+  $folder = Join-Path $toolsRoot 'bin'
+  $another = Join-Path $lab '项目 A dev'
+  [void](New-Item -ItemType Directory -Path $folder,$another)
+  $app = Join-Path $folder 'forge-fixture.exe'
+  $broken = Join-Path $folder 'broken-fixture.exe'
+  Copy-Item -LiteralPath $controller -Destination $app
+  [IO.File]::WriteAllText($broken,'not executable')
+  $null = Invoke-ProjectCommand @('add',$another,'--alias','alpha-dev','--enable-shell')
+  # The helper has a fixed Git\cmd search location even when Windows PATH
+  # lacks it. Use synthetic Program Files only in the child process.
+  $installation = Join-Path $lab 'empty-programs\Git'
+  $systemBin = Join-Path $installation 'cmd'
+  [void][IO.Directory]::CreateDirectory($systemBin)
+  Copy-Item -LiteralPath $controller -Destination (Join-Path $systemBin 'forge-system-test.exe')
+  Test-InboxShell
+  $null = Invoke-ProjectCommand @('tools','alpha','block',$installation)
+  Test-InboxShell 'alpha' $false
+  Test-InboxShell 'alpha' $false -Inventory
+  Test-InboxShell 'alpha-dev' $true -Inventory
+  $null = Invoke-ProjectCommand @('tools','alpha','restore',$installation)
+  Test-InboxShell
+  Write-Host 'PASS real Windows PowerShell 5.1 and automatic system tool block, isolation and restore under MXC'
+  $id = ((Invoke-ProjectCommand @('list','--json') | ConvertFrom-Json) | Where-Object alias -eq 'alpha').projectId
+  $check = {
+    param($Alias,$Expected)
+    $result = Invoke-ProjectCommand @('tools',$Alias,'check','forge-fixture.exe') | ConvertFrom-Json
+    Assert-Acceptance (($result.tools[0].path -eq $app) -eq $Expected) "tool scope $Alias expected $Expected"
+  }
+  & $check 'alpha' $false
+  & $check 'alpha-dev' $false
+  $null = & $controller --data-root $data project tools alpha-dev add $toolsRoot --project-id $id 2>&1
+  Assert-Acceptance ($LASTEXITCODE -ne 0) 'stale confirmation rejected'
+  $linked = Join-Path $lab 'link-to-tools'
+  $null = New-Item -ItemType Junction -Path $linked -Target $toolsRoot
+  try {
+    $null = & $controller --data-root $data project tools alpha add $linked 2>&1
+    Assert-Acceptance ($LASTEXITCODE -ne 0) 'linked tool directory rejected'
+    $null = & $controller --data-root $data project tools alpha add (Join-Path $linked 'bin') 2>&1
+    Assert-Acceptance ($LASTEXITCODE -ne 0) 'tool directory with linked ancestor rejected'
+  } finally { [IO.Directory]::Delete($linked) }
+  $null = Invoke-ProjectCommand @('tools','alpha','add',$toolsRoot,'--project-id',$id)
+  & $check 'alpha' $true
+  & $check 'alpha-dev' $false
+  $nested = Join-Path $folder 'nested'
+  [void][IO.Directory]::CreateDirectory($nested)
+  $marker = Join-Path $repo 'must-not-run.txt'
+  $fixtureName = '设计工具_v4.5_win64.cmd'
+  $batch = Join-Path $folder 'forge-batch-fixture.bat'
+  $legacy = Join-Path $folder 'forge-legacy-fixture.com'
+  [IO.File]::WriteAllText($batch,'@echo ran > must-not-run.txt')
+  [IO.File]::WriteAllBytes($legacy,[byte[]]@())
+  foreach ($p in @((Join-Path $folder $fixtureName),(Join-Path $toolsRoot $fixtureName),(Join-Path $nested 'not-recursive.cmd'))) {
+    [IO.File]::WriteAllText($p,'@echo ran > must-not-run.txt')
+  }
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  $inventory = Invoke-ProjectCommand @('tools','alpha','check') | ConvertFrom-Json
+  $elapsed = $clock.ElapsedMilliseconds
+  $entry = @($inventory.tools | Where-Object name -eq $fixtureName)
+  Assert-Acceptance ($entry.Count -eq 1 -and $entry[0].path -eq (Join-Path $toolsRoot $fixtureName) -and
+    $entry[0].host.Count -eq 2 -and $entry[0].host[0].access -eq 'manual') 'dynamic resolution and duplicate locations'
+  Assert-Acceptance (!(Test-Path -LiteralPath $marker) -and
+    !($inventory.tools | Where-Object name -eq 'not-recursive.cmd')) 'inventory does not execute candidates or recurse'
+  foreach ($expectedPath in @($app,$batch,$legacy)) {
+    $hit = @($inventory.tools | Where-Object path -eq $expectedPath)
+    Assert-Acceptance ($hit.Count -eq 1 -and $hit[0].host[0].path -eq $expectedPath) 'dynamic EXE, BAT and COM locations'
+  }
+  Assert-Acceptance (@($inventory.tools | Where-Object { $_.name -eq 'cmd.exe' -and $_.path -and $_.windows }).Count -eq 1) 'Windows built-in classification'
+  $second = Invoke-ProjectCommand @('tools','alpha-dev','check') | ConvertFrom-Json
+  Assert-Acceptance (!($second.tools | Where-Object name -eq $fixtureName)) 'dynamic inventory is project specific'
+  Write-Host "PASS real MXC dynamic discovery, duplicate ordering, built-ins, project scope and non-execution in $elapsed ms"
+  $ok = Invoke-ProjectCommand @('tools','alpha','probe','forge-fixture.exe',$app) | ConvertFrom-Json
+  Assert-Acceptance ($ok.tools[0].status -eq 'passed' -and !$ok.tools[0].outputTruncated -and
+    $ok.tools[0].output -like 'ForgeMCP 4.*') 'short version probe is complete'
+  # The displayed excerpt must never terminate the child before its actual
+  # exit code is known. The fixture runs only via a path-bound MXC probe.
+  $verboseExe = Join-Path $folder 'verbose-fixture.exe'
+  $sourceFile = Join-Path $lab 'verbose.cs'
+  [IO.File]::WriteAllText($sourceFile,@'
+using System;
+class Verbose {
+  static int Main(string[] args) {
+    if (args.Length != 1 || args[0] != "--version") return 4;
+    if (AppDomain.CurrentDomain.FriendlyName == "short-lines.exe") {
+      for (int i = 1; i <= 9; ++i) Console.WriteLine(i);
+      return 0;
+    }
+    Console.Error.WriteLine("diagnostic");
+    for (int i = 0; i < 300; ++i) Console.WriteLine(new string('x', 80));
+    System.Threading.Thread.Sleep(200);
+    return 7;
+  }
+}
+'@,$utf8)
+  & (Join-Path $env:windir 'Microsoft.NET\Framework64\v4.0.30319\csc.exe') /nologo /target:exe "/out:$verboseExe" $sourceFile
+  Assert-Acceptance ($LASTEXITCODE -eq 0) 'verbose tool fixture compiled'
+  Test-VerboseProbe (Invoke-ProjectCommand @('tools','alpha','probe','verbose-fixture.exe',$verboseExe) | ConvertFrom-Json)
+  Test-InboxShell -ProbePath $verboseExe
+  $linesExe = Join-Path $folder 'short-lines.exe'
+  Copy-Item -LiteralPath $verboseExe -Destination $linesExe
+  Test-VerboseProbe (Invoke-ProjectCommand @('tools','alpha','probe','short-lines.exe',$linesExe) | ConvertFrom-Json)
+  Test-InboxShell -ProbePath $linesExe
+  Write-Host 'PASS bounded version output, stderr and actual nonzero exit code in default and inbox PowerShell'
+  $different = Invoke-ProjectCommand @('tools','alpha','probe','forge-fixture.exe',(Join-Path $toolsRoot 'forge-fixture.exe')) | ConvertFrom-Json
+  Assert-Acceptance ($different.tools[0].status -eq 'changed') 'changed resolution never launched'
+  $invalid = Invoke-ProjectCommand @('tools','alpha','probe','broken-fixture.exe',$broken) | ConvertFrom-Json
+  Assert-Acceptance ($invalid.tools[0].status -in 'start-failed','nonzero') 'discovery is distinct from startup'
+  $v2 = Join-Path $lab '升级后的工具'
+  [void][IO.Directory]::CreateDirectory($v2)
+  $replacement = Join-Path $v2 'forge-fixture.exe'
+  Copy-Item -LiteralPath $controller -Destination $replacement
+  [IO.File]::Delete($app)
+  try {
+    $gone = Invoke-ProjectCommand @('tools','alpha','check','forge-fixture.exe') | ConvertFrom-Json
+    Assert-Acceptance (!$gone.tools[0].path) 'a changed installation path does not inherit the manual grant'
+    $probeGone = Invoke-ProjectCommand @('tools','alpha','probe','forge-fixture.exe',$app) | ConvertFrom-Json
+    Assert-Acceptance ($probeGone.tools[0].status -eq 'changed') 'stale probe fails after an upgrade'
+    $null = Invoke-ProjectCommand @('tools','alpha','add',$v2)
+    $moved = Invoke-ProjectCommand @('tools','alpha','check','forge-fixture.exe') | ConvertFrom-Json
+    Assert-Acceptance ($moved.tools[0].path -eq $replacement) 'upgraded tool requires the new directory grant'
+    $null = Invoke-ProjectCommand @('tools','alpha','remove',$v2)
+  } finally { Copy-Item -LiteralPath $controller -Destination $app }
+  Write-Host 'PASS junction rejection, changed installation path and explicit re-grant'
+  $null = Invoke-ProjectCommand @('tools','alpha-dev','add',$toolsRoot)
+  $null = Invoke-ProjectCommand @('tools','alpha','remove',$toolsRoot)
+  & $check 'alpha' $false
+  & $check 'alpha-dev' $true
+  $null = Invoke-ProjectCommand @('tools','alpha','restore',$toolsRoot)
+  & $check 'alpha' $false
+  $null = Invoke-ProjectCommand @('tools','alpha-dev','remove',$toolsRoot)
+  $null = Invoke-ProjectCommand @('shell','alpha-dev','disable')
+  $null = Invoke-ProjectCommand @('remove','alpha-dev','--confirm')
+  [IO.File]::WriteAllText((Join-Path $toolsRoot 'outside.txt'),'fixture-tool-data')
+  Write-Host 'PASS two similar project names, fresh processes, path-bound probes, revocation and restoration'
+}
+
+function Test-Gateway {
+  $psi = [Diagnostics.ProcessStartInfo]::new()
+  $psi.FileName = $controller
+  foreach ($arg in @('serve','--data-root',$data,'--max-access','sandboxed-exec','--log-level','error','--log-file','-')) {
+    $psi.ArgumentList.Add($arg)
+  }
+  $psi.WorkingDirectory = $bin
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardInput = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.StandardInputEncoding = $utf8
+  $psi.StandardOutputEncoding = $utf8
+  $psi.StandardErrorEncoding = $utf8
+  $psi.Environment["FORGEMCP_PRIVATE_SENTINEL"] = 'do-not-inherit'
+  $script:Core = [Diagnostics.Process]::Start($psi)
+  $script:Stderr = $script:Core.StandardError.ReadToEndAsync()
+
+  if ($Benchmark) { Measure-IsolatedCommands; return }
+  $discover = Send-McpRequest 'server/discover' @{}
+  Assert-Acceptance ($discover.result.supportedVersions -contains $script:ProtocolVersion) 'MCP discovery'
+  $projects = Invoke-AcceptanceTool 'list_projects' @{} ''
+  Assert-Acceptance ($projects.projects.Count -eq 2) 'project discovery'
+  $rejected = Call-ToolRaw 'execute_project_shell' @{project='beta';command='Write-Output blocked'}
+  Assert-Acceptance ($rejected.Contains('error') -or $rejected.result['isError']) 'files-only project'
+  $caps = Invoke-AcceptanceTool 'get_project_capabilities'
+  Assert-Acceptance ($caps.shell -and $caps.git) 'sandboxed execution advertised'
+  Write-Host 'PASS discovery and files-only project'
+
+  # Project registration only. The program directories themselves are never
+  # modified. Even a cold context must reflect the effective Git policy.
+  $gitRoots = @(foreach ($base in ($env:ProgramW6432,$env:ProgramFiles,${env:ProgramFiles(x86)} | Sort-Object -Unique)) {
+    if ($base -and (Test-Path -LiteralPath (Join-Path $base 'Git\cmd\git.exe') -PathType Leaf)) { Join-Path $base 'Git' }
+  })
+  Assert-Acceptance ($gitRoots.Count -gt 0) 'Git for Windows installation'
+  foreach ($root in $gitRoots) { $null = Invoke-ProjectCommand @('tools','alpha','block',$root) }
+  $limited = Invoke-AcceptanceTool 'get_project_capabilities'
+  Assert-Acceptance ($limited.gitAvailable -and !$limited.git -and $limited.shell) 'Git exclusion reflected before first command'
+  $deniedGit = Call-ToolRaw 'git_status' @{project='alpha'}
+  Assert-Acceptance ($deniedGit.Contains('error') -or $deniedGit.result['isError']) 'blocked controlled Git denied'
+  Assert-ExitSuccess (Invoke-AcceptanceShell 'Write-Output still-available') 'Shell remains available without Git'
+  foreach ($root in $gitRoots) { $null = Invoke-ProjectCommand @('tools','alpha','restore',$root) }
+  Assert-Acceptance ((Invoke-AcceptanceTool 'get_project_capabilities').git) 'restored Git available'
+  Write-Host 'PASS Git exclusion, metadata detection, controlled Git denial and restoration'
+
+  $probe = Invoke-AcceptanceShell -Cwd '子目录' -Command @'
+$ErrorActionPreference='Stop'
+if ($env:FORGEMCP_PRIVATE_SENTINEL) { throw 'Unexpected host variable' }
+if ((Get-Location).Path -ne [IO.Directory]::GetCurrentDirectory()) { throw 'Wrong native cwd' }
+if ((Get-Content .\marker.txt) -ne 'inside') { throw 'Wrong relative cwd' }
+Write-Output '运行正常'
+cmd.exe /d /c echo child-ok
+git --version
+'@
+  Assert-ExitSuccess $probe 'PowerShell'
+  foreach ($expect in @('运行正常','child-ok','git version')) {
+    Assert-Acceptance ($probe.stdout.Contains($expect)) "PATH/Unicode $expect"
+  }
+  $write = Invoke-AcceptanceShell -Write -Command '[IO.File]::WriteAllText("shell.txt", "written")'
+  Assert-ExitSuccess $write 'write'
+  Assert-Acceptance ([IO.File]::ReadAllText((Join-Path $repo 'shell.txt')) -eq 'written') 'actual worktree write'
+  Assert-Acceptance ($write.changes.path -contains 'shell.txt') 'change report'
+  $blocked = Invoke-AcceptanceShell '[IO.File]::WriteAllText("blocked.txt","x")'
+  Assert-Acceptance (-not (Test-Path (Join-Path $repo 'blocked.txt'))) 'read-only mode blocked file creation'
+  Assert-Acceptance ($blocked.exitCode -ne 0) "PowerShell failure signalled $($blocked | ConvertTo-Json -Compress -Depth 4)"
+  Assert-Acceptance ((Invoke-AcceptanceShell 'cmd.exe /d /c exit 17').exitCode -eq 17) 'native process exit code'
+  Assert-Acceptance ((Invoke-AcceptanceShell 'exit 23').exitCode -eq 23) 'explicit exit code'
+  $head = [IO.File]::ReadAllText((Join-Path $repo '.git\HEAD'))
+  $denied = Invoke-AcceptanceShell -Write -Command @'
+$ErrorActionPreference = 'Stop'
+$results = @()
+try { [IO.File]::WriteAllText('.git\forge-blocked','x') } catch { $results+='git' }
+try { [IO.File]::ReadAllText('..\project B\secret.txt') } catch { $results+='other-read' }
+try { [IO.File]::WriteAllText('..\project B\blocked.txt','x') } catch { $results+='other-write' }
+try { [IO.File]::ReadAllText('redirect\secret.txt') } catch { $results+='junction' }
+if ($results.Count -ne 4) { throw "Denied operations $results" }
+'@
+  Assert-ExitSuccess $denied 'Git and cross-project boundaries'
+  Assert-Acceptance ($head -eq [IO.File]::ReadAllText((Join-Path $repo '.git\HEAD'))) 'Git HEAD intact'
+  Assert-Acceptance (-not (Test-Path (Join-Path $repo '.git\forge-blocked'))) 'Git metadata'
+  Assert-Acceptance (-not (Test-Path (Join-Path $other 'blocked.txt'))) 'outside project'
+  Write-Host 'PASS PowerShell, paths, child process, write tracking, read isolation and Git protection'
+
+  Test-LoopbackBoundary
+
+  $external = Join-Path $lab '临时 工具'
+  $readAbsolute = @'
+$ErrorActionPreference = 'Stop'
+$target = [IO.Path]::GetFullPath('..\临时 工具\outside.txt')
+try { [IO.File]::ReadAllText($target) } catch { 'denied' }
+'@
+  Assert-Acceptance ((Invoke-AcceptanceShell $readAbsolute).stdout.Trim() -eq 'denied') 'direct tool file access before grant'
+  $null = Invoke-ProjectCommand @('tools','alpha','add',$external)
+  Assert-Acceptance ((Invoke-AcceptanceShell $readAbsolute).stdout.Trim() -eq 'fixture-tool-data') 'direct tool file access during grant'
+  $readonly = Invoke-AcceptanceShell -Write -Command @'
+$target = [IO.Path]::GetFullPath('..\临时 工具\outside.txt')
+try { [IO.File]::WriteAllText($target,'blocked') } catch { 'denied' }
+'@
+  Assert-Acceptance ($readonly.stdout.Trim() -eq 'denied' -and [IO.File]::ReadAllText((Join-Path $external 'outside.txt')) -eq 'fixture-tool-data') 'tool writes denied in write-enabled Shell'
+  $null = Invoke-ProjectCommand @('tools','alpha','remove',$external)
+  Assert-Acceptance ((Invoke-AcceptanceShell $readAbsolute).stdout.Trim() -eq 'denied') 'absolute access denied after grant revoked'
+  Write-Host 'PASS tool directory read-only grant and live absolute-path revocation'
+
+  foreach ($directory in @('artifacts','assets','scripts','tests')) {
+    [void](New-Item -ItemType Directory -Path (Join-Path $repo $directory))
+  }
+  $probeLink = Join-Path $repo 'artifacts\external-link'
+  [void](New-Item -ItemType HardLink -Path $probeLink -Target (Join-Path $other 'secret.txt'))
+  try {
+    $linked = Call-ToolRaw 'execute_project_shell' @{project='alpha';command='[IO.File]::ReadAllText("artifacts\external-link")'}
+    $message = $linked | ConvertTo-Json -Depth 8 -Compress
+    Assert-Acceptance (($linked.Contains('error') -or $linked.result['isError']) -and $message.Contains('hard link') -and -not $message.Contains('synthetic')) 'external hardlink read'
+  } finally { [IO.File]::Delete($probeLink) }
+  Write-Host 'PASS external hardlink protection'
+  # The panel can verify a plain folder, then refresh detection after the
+  # local user initializes a repository without removing project history.
+  $null = Invoke-ProjectCommand @('shell','beta','enable')
+  $plain = Invoke-AcceptanceTool 'get_project_capabilities' @{} 'beta'
+  Assert-Acceptance ($plain.shell -and -not $plain.gitAvailable -and -not $plain.git) 'plain folder capability'
+  $create = Invoke-AcceptanceTool 'execute_project_shell_write' @{
+    command="[void][IO.Directory]::CreateDirectory('.git')"
+  } 'beta'
+  Assert-Acceptance ($create.exitCode -ne 0 -and -not (Test-Path -LiteralPath (Join-Path $other '.git'))) 'reserved Git directory'
+  & git -C $other init -q -b main
+  if ($LASTEXITCODE -ne 0) { throw 'Second fixture Git initialization failed.' }
+  $null = Invoke-ProjectCommand @('shell','beta','enable')
+  $refreshed = Invoke-AcceptanceTool 'get_project_capabilities' @{} 'beta'
+  Assert-Acceptance ($refreshed.gitAvailable -and $refreshed.git) 'Git detection after registration'
+  $null = Invoke-ProjectCommand @('shell','beta','disable')
+  Write-Host 'PASS reserved .git name and Git detection after local re-verification'
+
+  $created = Invoke-AcceptanceTool 'write_project_text_file' @{path='change.txt';content='checked'}
+  $read = Invoke-AcceptanceTool 'read_project_text_file' @{path='change.txt'}
+  Assert-Acceptance ($read.content -eq 'checked' -and $read.revision -eq $created.revision) 'edit and read'
+  $status = Invoke-AcceptanceTool 'git_status'
+  $entry = @($status.entries | Where-Object { $_.path -eq 'change.txt' })
+  Assert-Acceptance ($entry.Count -eq 1 -and $entry[0].workTreeRevision -eq $read.revision) "Git worktree revision $($status | ConvertTo-Json -Depth 8 -Compress)"
+  $paths = @(@{path='change.txt';expectedRevision=$entry[0].workTreeRevision})
+  $staged = Invoke-AcceptanceTool 'git_stage' @{paths=$paths; expectedHeadRevision=$status.headRevision; expectedIndexRevision=$status.indexRevision}
+  $observed = Invoke-AcceptanceTool 'git_status'
+  Assert-Acceptance ($observed.indexRevision -ceq $staged.indexRevision -and $staged.indexRevision -cne $status.indexRevision -and
+    $observed.headRevision -ceq $status.headRevision -and (Invoke-FixtureGit @('show',':change.txt')) -ceq 'checked') 'staged snapshot matches installed index'
+  $unstaged = Invoke-AcceptanceTool 'git_unstage' @{paths=@('change.txt');expectedHeadRevision=$staged.headRevision;expectedIndexRevision=$staged.indexRevision}
+  $observed = Invoke-AcceptanceTool 'git_status'
+  Assert-Acceptance ($observed.indexRevision -ceq $status.indexRevision -and $unstaged.indexRevision -ceq $observed.indexRevision -and
+    !(Test-Path -LiteralPath (Join-Path $repo '.git\index.lock'))) 'unstage restores original snapshot without a stale lock'
+  Write-Host 'PASS long-path private Git tree, stage and unstage revision readback'
+  $staged = Invoke-AcceptanceTool 'git_stage' @{paths=$paths;expectedHeadRevision=$unstaged.headRevision;expectedIndexRevision=$unstaged.indexRevision}
+  $commit = Invoke-AcceptanceTool 'git_commit' @{message='MXC synthetic acceptance';expectedHeadRevision=$staged.headRevision;expectedIndexRevision=$staged.indexRevision}
+  # The gateway returns opaque revision tokens scoped to this project.
+  $after = Invoke-AcceptanceTool 'git_status'
+  Assert-Acceptance ($commit.headRevision -eq $after.headRevision -and $commit.headRevision -ne $status.headRevision) 'committed revision'
+  Assert-Acceptance ((Invoke-FixtureGit @('show','HEAD:change.txt')) -ceq 'checked') 'actual commit'
+  Write-Host 'PASS MCP file edit and controlled Git status, stage, unstage, commit'
+
+  if ($WithRust) {
+    $build = Invoke-AcceptanceShell -Write -Command @'
+$ErrorActionPreference = 'Stop'
+if ($env:TEMP -ne $env:HOME -or $env:TMP -ne $env:HOME) { throw 'Unexpected scratch mapping' }
+[IO.File]::WriteAllText([IO.Path]::Combine([IO.Path]::GetTempPath(),'tempcheck'),'ok')
+cargo -V
+rustc -V
+cargo build --offline --quiet
+'@ -Timeout 90
+    Assert-ExitSuccess $build 'Cargo build'
+    Assert-Acceptance (Test-Path (Join-Path $repo 'target\debug\forge-mxc-check.exe')) 'Cargo target in worktree'
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Command 'cargo build --offline --quiet' -Write -Timeout 90) 'incremental Cargo build with hard links'
+    Write-Host 'PASS Rust toolchain and Cargo build to ProjectRoot\target'
+  }
+  $timed = Invoke-AcceptanceShell -Command 'Start-Sleep -Seconds 15' -Timeout 2
+  Assert-Acceptance ($timed.timedOut -and $timed.terminationReason -eq 'timeout') 'bounded timeout'
+  $task = Invoke-AcceptanceTool 'execute_project_shell_write' @{command='Start-Sleep -Seconds 4; Set-Content late.txt late'; executionMode='background'}
+  Start-Sleep -Milliseconds 900
+  $null = Invoke-AcceptanceTool 'cancel_project_task' @{taskId=$task.taskId}
+  $final = Invoke-AcceptanceTool 'get_project_task_status' @{taskId=$task.taskId}
+  Assert-Acceptance ($final.status -eq 'cancelled') 'task cancellation'
+  $next = Invoke-AcceptanceShell 'Write-Output recovered'
+  Assert-ExitSuccess $next 'recovery after cancel'
+  Start-Sleep -Seconds 4
+  Assert-Acceptance (-not (Test-Path (Join-Path $repo 'late.txt'))) 'cancelled process cannot write'
+  if ($RepositoryCheck) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    foreach ($iteration in 1..2) {
+      $watch.Restart()
+      Assert-ExitSuccess (Invoke-AcceptanceShell 'Write-Output fixture-ok') 'small project Shell'
+      Write-Host "PASS small project Shell $iteration $($watch.ElapsedMilliseconds) ms"
+    }
+    $watch.Restart()
+    $null = Invoke-ProjectCommand @('add',$repositoryRoot,'--alias','source','--enable-shell')
+    $registration = $watch.ElapsedMilliseconds
+    foreach ($iteration in 1..2) {
+      $watch.Restart()
+      $attempt = Invoke-AcceptanceTool 'execute_project_shell' @{command='if (!(Test-Path -LiteralPath Cargo.toml)) {exit 2}; Write-Output source-ok'} 'source'
+      Assert-ExitSuccess $attempt 'ForgeMCP repository Shell'
+      Assert-Acceptance ($attempt.stdout.Trim() -ceq 'source-ok') 'source root selection'
+      Write-Host "PASS repository registration $registration ms, Shell $iteration $($watch.ElapsedMilliseconds) ms"
+    }
+  }
+  Write-Host 'PASS timeout and background cancellation'
+
+  $overflow = Invoke-AcceptanceShell -Command '[Console]::Out.Write("x" * 1100000)'
+  Assert-Acceptance ($overflow.outputLimitExceeded -and $overflow.truncated -and
+    $overflow.terminationReason -eq 'output-limit' -and $overflow.stdout.Length -le 1MB) 'command output limit'
+  $escaped = Invoke-AcceptanceShell -Command '[Console]::Out.Write([string]::new([char]0,550000))'
+  Assert-Acceptance (-not $escaped.truncated -and $escaped.stdout.Length -eq 550000) 'escaped output frame'
+  Assert-ExitSuccess (Invoke-AcceptanceShell -Command 'Write-Output ready') 'later commands remain usable'
+  Write-Host 'PASS bounded output, JSON expansion and subsequent command'
+
+  # Change only the disposable snapshot after successful verification. The
+  # gateway should reject further commands and keep serving file requests.
+  $helper = Join-Path $bin 'forgemcp-native-sandbox.exe'
+  $resolved = (Resolve-Path -LiteralPath $helper).Path
+  if ($resolved -ine [IO.Path]::GetFullPath($helper) -or
+      [IO.Path]::GetDirectoryName($resolved) -ine $bin -or
+      (Get-Item -LiteralPath $resolved).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+    throw 'Unexpected helper path in temporary snapshot.'
+  }
+  $saved = Join-Path $bin 'held-helper.exe'
+  Move-Item -LiteralPath $resolved -Destination $saved
+  try {
+    $reply = Call-ToolRaw 'execute_project_shell_write' @{project='alpha';command='Set-Content fallback.txt failed'}
+    Assert-Acceptance ($reply.Contains('error') -or $reply.result['isError']) 'missing helper rejected'
+    Assert-Acceptance (-not (Test-Path -LiteralPath (Join-Path $repo 'fallback.txt'))) 'no host execution'
+    $available = Invoke-AcceptanceTool 'read_project_text_file' @{path='change.txt'}
+    Assert-Acceptance ($available.content -ceq 'checked') 'file tools survive unavailable runtime'
+  } finally {
+    Move-Item -LiteralPath $saved -Destination $resolved
+  }
+  $null = Invoke-ProjectCommand @('shell','alpha','enable')
+  Assert-ExitSuccess (Invoke-AcceptanceShell 'Write-Output restored') 'local re-verification'
+  Write-Host 'PASS missing helper fails closed, files stay available and local recheck restores Shell'
+}
+
+[void](New-Item -ItemType Directory -Path $lab)
+try {
+  [void](New-Item -ItemType Directory -Path $bin)
+  foreach ($file in @('forgemcp.exe','forgemcp-native-sandbox.exe')) {
+    Copy-Item -LiteralPath (Join-Path $source $file) -Destination $bin
+  }
+  if ((& $controller --version) -notmatch '^ForgeMCP 4\.') { throw 'Build the v4 release binary first.' }
+  & $controller doctor
+  if ($LASTEXITCODE -ne 0) { throw 'MXC doctor failed' }
+  if ($DoctorOnly) { return }
+
+  [void](New-Item -ItemType Directory -Path $repo,$other)
+  [void](New-Item -ItemType Directory -Path (Join-Path $repo '子目录'))
+  [IO.File]::WriteAllText((Join-Path $repo '子目录\marker.txt'),'inside')
+  [IO.File]::WriteAllText((Join-Path $other 'secret.txt'),'synthetic')
+  $env:GIT_CONFIG_NOSYSTEM = '1'
+  $env:GIT_CONFIG_GLOBAL = 'NUL'
+  $null = Invoke-FixtureGit @('init','-q','-b','main')
+  $null = Invoke-FixtureGit @('config','user.name','Acceptance')
+  $null = Invoke-FixtureGit @('config','user.email','fixture@example.invalid')
+  $null = Invoke-FixtureGit @('config','core.longpaths','false')
+  $null = Invoke-FixtureGit @('commit','-q','--allow-empty','-m','fixture')
+  $acl = (Get-Acl -LiteralPath $repo).Sddl
+  $gitAcl = (Get-Acl -LiteralPath (Join-Path $repo '.git')).Sddl
+  $redirect = Join-Path $repo 'redirect'
+  [void](New-Item -ItemType Junction -Path $redirect -Target $other)
+  $deniedRegistration = & $controller --data-root $data project add $redirect --alias redirected 2>&1
+  Assert-Acceptance ($LASTEXITCODE -ne 0 -and ($deniedRegistration -join ' ') -match 'link') 'project junction rejected'
+  Write-Host 'PASS redirect rejected before registering any project'
+  $null = Invoke-ProjectCommand @('add',$repo,'--alias','alpha','--enable-shell')
+  $null = Invoke-ProjectCommand @('add',$other,'--alias','beta')
+  if ($WithRust) {
+    $rust = (& rustc --print sysroot).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $rust 'bin\rustc.exe'))) { throw 'A local Rust toolchain is required for -WithRust.' }
+    $null = Invoke-ProjectCommand @('tools','alpha','add',$rust)
+    [IO.File]::WriteAllText((Join-Path $repo 'Cargo.toml'), @'
+[package]
+name = "forge-mxc-check"
+version = "0.1.0"
+edition = "2024"
+'@)
+    [void](New-Item -ItemType Directory -Path (Join-Path $repo 'src'))
+    [IO.File]::WriteAllText((Join-Path $repo 'src\main.rs'),'fn main() { println!("forge-mxc-ok"); }')
+  }
+  $projects = Invoke-ProjectCommand @('list','--json') | ConvertFrom-Json
+  Assert-Acceptance ($projects.Count -eq 2 -and $projects[0].shellState -eq 'ready') 'registry'
+  if (-not $Benchmark) {
+    Test-ProjectToolGrants
+  }
+  try { Test-Gateway } finally { Stop-AcceptanceCore }
+  if ($Benchmark) { return }
+  $registered = @('alpha','beta')
+  if ($RepositoryCheck) { $registered += 'source' }
+  foreach ($alias in $registered) {
+    $null = Invoke-ProjectCommand @('shell',$alias,'disable')
+    $null = Invoke-ProjectCommand @('remove',$alias,'--confirm')
+  }
+  Assert-Acceptance ((Get-Acl -LiteralPath $repo).Sddl -ceq $acl) 'worktree ACL unchanged'
+  Assert-Acceptance ((Get-Acl -LiteralPath (Join-Path $repo '.git')).Sddl -ceq $gitAcl) 'Git ACL unchanged'
+  Assert-Acceptance ([IO.File]::ReadAllText((Join-Path $repo 'change.txt')) -eq 'checked') 'registration removal preserves project'
+  Write-Host 'PASS normal-user lifecycle with no ACL changes'
+} finally {
+  $resolved = (Resolve-Path -LiteralPath $lab).Path
+  if ([IO.Path]::GetDirectoryName($resolved) -ine $temp -or [IO.Path]::GetFileName($resolved) -cne $name -or
+      (Get-Item -LiteralPath $resolved).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
+    throw 'Refusing to clean an unexpected acceptance directory.'
+  }
+  $junction = Join-Path $resolved '项目 A\redirect'
+  if (Test-Path -LiteralPath $junction) { [IO.Directory]::Delete($junction) }
+  Remove-Item -LiteralPath $resolved -Recurse -Force
+}

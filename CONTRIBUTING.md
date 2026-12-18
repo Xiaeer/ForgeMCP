@@ -1,0 +1,62 @@
+# 参与 ForgeMCP 开发
+
+先阅读[架构与执行边界](docs/forgemcp-4.0-architecture.md)和[工具清单](docs/tools.md)。小幅修复请说明复现方式和预期行为。涉及项目授权、文件回滚、隔离策略或工具契约的修改，请附上对应的拒绝场景和恢复测试。
+
+## 开发环境
+
+使用 Windows x64 普通用户、PowerShell 7、Git for Windows、Visual Studio C++ 构建工具、Windows SDK 和 .NET Framework 4.8。仓库通过 [rust-toolchain.toml](rust-toolchain.toml) 固定 Rust 版本，需要 MSVC 工具链。首次构建前准备好 Rust 依赖。真实隔离测试需要系统支持 MXC ProcessContainer。
+
+| 位置 | 用途 |
+| --- | --- |
+| `crates/forgemcp-server`、`crates/forgemcp-protocol` | MCP 网关、项目登记、权限和工具契约 |
+| `crates/forgemcp-workspace`、`crates/forgemcp-history` | 文件访问、版本校验和变更历史 |
+| `crates/forgemcp-runner`、`crates/forgemcp-native-sandbox` | 进程执行和 Windows MXC 隔离 |
+| `crates/forgemcp-platform`、`crates/forgemcp-runner-service` | 平台能力和独立执行服务 |
+| `desktop/windows`、`scripts/windows` | 桌面面板、安装和本机验收 |
+| `adapters/tunnel` | 可选的 OpenAI 隧道适配器、兼容清单与升级回退 |
+| `adapters/remote` | 独立的 Gemini 与通用远程 MCP 服务、OAuth 和回环验收 |
+
+## 本地检查
+
+在仓库根目录运行。保留 `Cargo.lock`，依赖已缓存时可以给 Cargo 命令添加 `--offline`。格式检查使用仓库指定的 rustfmt。
+
+```powershell
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --locked
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+
+修改工具定义后重新生成契约，检查差异并更新文档。
+
+```powershell
+cargo run --locked -p forgemcp-server --bin generate-tool-catalog
+git diff -- crates/forgemcp-protocol/src/tool-catalog.json
+```
+
+桌面构建会编译工作区发布程序、检查构建路径并生成安装包。以下测试使用临时运行目录、临时项目和本机源码副本。使用 `-RepositoryCheck` 时会把当前仓库作为项目登记到临时数据目录，并在其中执行只读检查。
+
+```powershell
+pwsh -NoProfile -File scripts/windows/build-desktop.ps1 -TestOnly -TestPanel
+pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -WithRust -RepositoryCheck
+pwsh -NoProfile -File scripts/architecture/test-core-tunnel-decoupling.ps1
+pwsh -NoProfile -File adapters/tunnel/test-tunnel-adapter.ps1
+pwsh -NoProfile -File adapters/tunnel/test-client-updates.ps1
+pwsh -NoProfile -File adapters/remote/test-remote-local.ps1 -WithMxc
+```
+
+`-TestOnly` 仅在 `target/desktop` 生成测试构建及对应的 `.sha256` 校验文件，保留已有 `dist` 文件。实际 MXC 测试需要普通用户和支持该后端的 Windows，不能用宿主命令代替。使用 `-Benchmark -WithRust` 复测启动、PATH、大仓库和增量构建时，请与完整功能验收分开运行。
+
+需要检查完整的桌面连接流程时，按[本地验收说明](docs/forgemcp-4.0-architecture.md#本地验收)提供官方客户端与便携 PowerShell 的测试包。回环代理测试不会验证云端账号、工作区权限和实际平台可用性。
+
+跨版本验收需要一份可信的 ForgeMCP 4.0 旧版安装包。请选择尚不支持按客户端分配项目权限的版本。先在当前仓库用 `-TestOnly` 构建新版，再通过 `-PreviousSetup` 指定旧版安装包的路径。以下脚本从两份安装包加载安装逻辑，只在临时目录模拟升级、快捷方式冲突和历史回滚。可选的 `-TestClient` 指向与内置基线匹配的官方 EXE，用于核对旧连接和模拟凭据。
+
+```powershell
+pwsh -NoProfile -File scripts/windows/acceptance/test-v4-upgrade-local.ps1 -PreviousSetup 'D:\Temp\old-build\dist\ForgeMCP-Setup.exe'
+```
+
+## 提交前
+
+- 说明哪些测试已在本机通过，哪些依赖尚未满足。项目以本地测试和真实 Windows 验收为准。
+- 检查 `git status --short`、`git diff --cached --stat` 和 `git diff --cached --check`。仅暂存与本次改动相关的文件。
+- 使用虚构路径、示例项目和临时生成的测试凭据。不要提交安装包、日志、项目历史、个人信息或生产设置。报告敏感问题请参阅[安全说明](SECURITY.md)。

@@ -1,0 +1,426 @@
+//! Translate a local project grant into one typed MXC request. No policy
+//! values, user environment or extra host paths come from the model.
+use super::*;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Launch {
+    project_root: Boundary,
+    scratch_root: PathBuf,
+    tool_roots: Vec<PathBuf>,
+    excluded_tool_roots: Vec<PathBuf>,
+    request: Request,
+}
+
+pub(super) struct RuntimeConfig {
+    pub(super) project_root: Boundary,
+    pub(super) scratch_root: PathBuf,
+    pub(super) git_metadata: GitBoundary,
+    pub(super) shell: Tool,
+    pub(super) git: Option<Tool>,
+    read_roots: Vec<PathBuf>,
+    path: Vec<PathBuf>,
+    compiler_environment: BTreeMap<String, Vec<PathBuf>>,
+    _locks: Vec<File>,
+}
+
+fn pin_directory(path: &Path) -> Result<File, String> {
+    let file = open_directory_no_follow(path).map_err(|_| "MXC directory is unavailable")?;
+    let inspected = file_inspection(&file).map_err(|_| "MXC cannot inspect directory")?;
+    if !inspected.is_directory
+        || inspected.identity.reparse_point
+        || comparable(&fs::canonicalize(path).map_err(|_| "MXC path cannot be resolved")?)
+            != comparable(path)
+    {
+        return Err("MXC requires a stable directory without redirects".into());
+    }
+    Ok(file)
+}
+
+fn inspect_git(root: &Path) -> Result<GitBoundary, String> {
+    let path = root.join(".git");
+    let kind = match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
+            return Err("MXC refuses a redirected .git".into())
+        }
+        Ok(m) if m.is_dir() => GitMetadataKind::Directory,
+        Ok(m) if m.is_file() => GitMetadataKind::IndirectionFile,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => GitMetadataKind::Missing,
+        _ => return Err("MXC cannot inspect Git metadata".into()),
+    };
+    let identity = match kind {
+        GitMetadataKind::Missing => None,
+        _ => {
+            let handle = if kind == GitMetadataKind::Directory {
+                open_directory_no_follow(&path)
+            } else {
+                open_read_no_follow(&path)
+            }
+            .map_err(|_| "MXC cannot open Git metadata")?;
+            let id = file_identity(&handle).map_err(|_| "MXC cannot verify Git metadata")?;
+            Some(Identity {
+                device: id.device,
+                file: id.file,
+            })
+        }
+    };
+    Ok(GitBoundary {
+        path,
+        kind,
+        identity,
+    })
+}
+
+pub(super) fn validate_git_boundary(boundary: &GitBoundary) -> Result<(), String> {
+    if let Some(identity) = &boundary.identity {
+        return validate_boundary(
+            &Boundary {
+                path: boundary.path.clone(),
+                identity: identity.clone(),
+            },
+            boundary.kind == GitMetadataKind::Directory,
+        );
+    }
+    match fs::symlink_metadata(&boundary.path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err("Git metadata changed during MXC execution".into()),
+    }
+}
+
+fn tool(path: PathBuf) -> Result<Tool, String> {
+    let mut file = open_read_no_follow(&path).map_err(|_| "MXC cannot open launcher")?;
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file, &mut digest).map_err(|_| "MXC cannot inspect launcher")?;
+    Ok(Tool {
+        path,
+        sha256: hex::encode(digest.finalize()),
+    })
+}
+
+// An entry in PATH is a search hint, never a recursive read grant on its
+// own. Respect live system installation directories and local user grants.
+fn system_tool_root(entry: &Path, programs: &[PathBuf]) -> Option<PathBuf> {
+    for base in programs {
+        if !is_at_or_below(entry, base) {
+            continue;
+        }
+        let relative = entry.components().nth(base.components().count())?;
+        if let Component::Normal(name) = relative {
+            return Some(base.join(name));
+        }
+    }
+    None
+}
+
+fn push_unique(entries: &mut Vec<PathBuf>, path: PathBuf) {
+    if !entries.iter().any(|p| comparable(p) == comparable(&path)) {
+        entries.push(path)
+    }
+}
+
+// Visual Studio keeps link.exe and the Windows SDK out of the normal
+// Windows PATH. Use the same discovery library as the Rust build tools,
+// importing only existing tool, library, and include directories.
+fn msvc_environment(
+    programs: &[PathBuf],
+    explicit: &[PathBuf],
+    excluded: &[PathBuf],
+) -> BTreeMap<String, Vec<PathBuf>> {
+    let mut result = BTreeMap::new();
+    let Some(linker) = find_msvc_tools::find_tool(std::env::consts::ARCH, "link.exe") else {
+        return result;
+    };
+    for (name, value) in linker.env() {
+        let Some(name) = name.to_str() else { continue };
+        if !matches!(name, "LIB" | "INCLUDE" | "PATH") {
+            continue;
+        }
+        let paths = std::env::split_paths(value)
+            .filter(|entry| {
+                entry.is_absolute()
+                    && !excluded.iter().any(|root| paths_overlap(entry, root))
+                    && !entry
+                        .components()
+                        .any(|part| matches!(part, Component::ParentDir))
+                    && (system_tool_root(entry, programs).is_some_and(|product| {
+                        !excluded.iter().any(|root| paths_overlap(&product, root))
+                    }) || explicit.iter().any(|root| is_at_or_below(entry, root)))
+                    && real_directory(entry)
+            })
+            .collect::<Vec<_>>();
+        if !paths.is_empty() {
+            result.insert(name.to_string(), paths);
+        }
+    }
+    result
+}
+
+impl RuntimeConfig {
+    pub(super) fn prepare(launch: Launch) -> Result<(Self, Request), String> {
+        let Launch {
+            project_root,
+            scratch_root,
+            tool_roots,
+            excluded_tool_roots,
+            request,
+        } = launch;
+        if !project_root.path.is_absolute()
+            || !scratch_root.is_absolute()
+            || paths_overlap(&project_root.path, &scratch_root)
+            || tool_roots.len() > MAX_TOOL_ROOTS
+            || excluded_tool_roots.len() > MAX_TOOL_ROOTS
+            || excluded_tool_roots.iter().any(|p| !p.is_absolute())
+        {
+            return Err("MXC local launch policy is invalid".into());
+        }
+        let mut locks = vec![
+            pin_directory(&project_root.path)?,
+            pin_directory(&scratch_root)?,
+        ];
+        validate_boundary(&project_root, true)?;
+        let git_metadata = inspect_git(&project_root.path)?;
+        links::validate_project_links(&project_root.path, &locks[0])?;
+        let system =
+            PathBuf::from(std::env::var_os("SystemRoot").ok_or("MXC SystemRoot unavailable")?);
+        let programs = forgemcp_platform::windows_program_roots();
+        let mut path = Vec::new();
+        let mut roots = Vec::new();
+        // A recursive read grant on an ancestor would also re-grant a
+        // blocked child. Apply exclusions to every source of an optional root.
+        let blocked = |root: &Path| excluded_tool_roots.iter().any(|p| paths_overlap(root, p));
+        for root in tool_roots {
+            if blocked(&root) {
+                continue;
+            }
+            if !root.is_absolute()
+                || root.parent().is_none()
+                || paths_overlap(&root, &project_root.path)
+                || paths_overlap(&root, &scratch_root)
+            {
+                return Err("MXC tool access overlaps protected storage".into());
+            }
+            // Uninstalling an optional application must not break Shell.
+            if let Ok(lock) = pin_directory(&root) {
+                locks.push(lock);
+                push_unique(&mut roots, root);
+            }
+        }
+        let explicit = roots.clone();
+        let mut compiler_environment = if matches!(request, Request::Shell { .. }) {
+            msvc_environment(&programs, &explicit, &excluded_tool_roots)
+        } else {
+            BTreeMap::new()
+        };
+        let mut candidates = forgemcp_platform::current_user_path()
+            .ok()
+            .map(|v| std::env::split_paths(&v).collect::<Vec<_>>())
+            .unwrap_or_default();
+        candidates.push(system.join("System32"));
+        candidates.push(system.clone());
+        candidates.extend(forgemcp_platform::windows_program_search_paths(&programs));
+        for root in &explicit {
+            candidates.push(root.clone());
+            candidates.push(root.join("bin"));
+            candidates.push(root.join("cmd"));
+        }
+        let mut compiler_paths = compiler_environment.remove("PATH").unwrap_or_default();
+        for directory in compiler_environment
+            .values()
+            .flatten()
+            .chain(&compiler_paths)
+        {
+            if let Ok(pin) = pin_directory(directory) {
+                locks.push(pin);
+                push_unique(&mut roots, directory.clone());
+            }
+        }
+        compiler_paths.retain(|dir| roots.contains(dir));
+        for directory in compiler_paths {
+            push_unique(&mut path, directory);
+        }
+        for entry in candidates {
+            if !entry.is_absolute()
+                || entry
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+                || entry.to_string_lossy().contains([';', '"', '\r', '\n'])
+            {
+                continue;
+            }
+            let builtin = is_at_or_below(&entry, &system);
+            let approved = explicit.iter().any(|p| is_at_or_below(&entry, p));
+            let installed = system_tool_root(&entry, &programs);
+            if !(builtin || approved || installed.is_some()) || !real_directory(&entry) {
+                continue;
+            }
+            if let Some(root) = installed {
+                if blocked(&root)
+                    || paths_overlap(&root, &project_root.path)
+                    || paths_overlap(&root, &scratch_root)
+                    || !real_directory(&root)
+                {
+                    continue;
+                }
+                if !roots.contains(&root) {
+                    let Ok(lock) = pin_directory(&root) else {
+                        continue;
+                    };
+                    locks.push(lock);
+                    push_unique(&mut roots, root);
+                }
+            }
+            if path.len() < MAX_PATH_ENTRIES {
+                push_unique(&mut path, entry)
+            }
+        }
+        // Require a pinned read grant for the whole installation. Blocking a
+        // child also suppresses the recursive product grant, including
+        // fallback launchers that would otherwise outlive their dependencies.
+        let permitted = |root: &Path| roots.iter().any(|p| comparable(p) == comparable(root));
+        let pwsh = programs
+            .iter()
+            .map(|p| p.join("PowerShell"))
+            .filter(|product| permitted(product))
+            .map(|product| product.join(r"7\pwsh.exe"))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+        let shell = tool(pwsh)?;
+        let git = forgemcp_platform::windows_git_executable(&programs, permitted)
+            .and_then(|p| tool(p).ok());
+        Ok((
+            Self {
+                project_root,
+                scratch_root,
+                git_metadata,
+                shell,
+                git,
+                path,
+                compiler_environment,
+                read_roots: roots,
+                _locks: locks,
+            },
+            request,
+        ))
+    }
+}
+
+pub(super) fn environment(
+    config: &RuntimeConfig,
+    extra: &HashMap<String, String>,
+) -> Result<Vec<(String, String)>, String> {
+    let scratch = &config.scratch_root;
+    let mut values = BTreeMap::<String, String>::new();
+    for (name, dirs) in &config.compiler_environment {
+        if let Ok(joined) = std::env::join_paths(dirs) {
+            values.insert(name.clone(), joined.to_string_lossy().into_owned());
+        }
+    }
+    values.insert(
+        "PATH".into(),
+        std::env::join_paths(&config.path)
+            .map_err(|_| "MXC cannot encode PATH")?
+            .to_string_lossy()
+            .into_owned(),
+    );
+    values.insert("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into());
+    for key in [
+        "SystemRoot",
+        "WINDIR",
+        "ComSpec",
+        "SystemDrive",
+        "ProgramData",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "PROCESSOR_ARCHITECTURE",
+        "NUMBER_OF_PROCESSORS",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            values.insert(key.into(), value);
+        }
+    }
+    let scratch = scratch
+        .to_str()
+        .ok_or("sandbox scratch root is not Unicode")?
+        .to_owned();
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "TEMP",
+        "TMP",
+        "APPDATA",
+        "LOCALAPPDATA",
+    ] {
+        values.insert(key.into(), scratch.clone());
+    }
+    values.insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
+    values.insert("GIT_CONFIG_SYSTEM".into(), "NUL".into());
+    values.insert("GIT_CONFIG_GLOBAL".into(), "NUL".into());
+    values.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    values.insert("GCM_INTERACTIVE".into(), "Never".into());
+    values.insert("GIT_OPTIONAL_LOCKS".into(), "0".into());
+    for (name, value) in extra {
+        values.insert(name.clone(), value.clone());
+    }
+    values.insert("POWERSHELL_TELEMETRY_OPTOUT".into(), "1".into());
+    values.insert("DOTNET_CLI_TELEMETRY_OPTOUT".into(), "1".into());
+    Ok(values.into_iter().collect())
+}
+
+pub(super) fn container_request(
+    config: &RuntimeConfig,
+    access: &str,
+    command: String,
+    cwd: &Path,
+    timeout_seconds: u64,
+    environment: Vec<(String, String)>,
+) -> Result<ContainerRequest, String> {
+    let mut filesystem = FilesystemPolicy::default();
+    let root = config.project_root.path.display().to_string();
+    let git = config.git_metadata.path.display().to_string();
+    filesystem
+        .readwrite_paths
+        .push(config.scratch_root.display().to_string());
+    for tool in &config.read_roots {
+        filesystem.readonly_paths.push(tool.display().to_string());
+    }
+    match access {
+        "read-only" => filesystem.readonly_paths.push(root),
+        "workspace-write" => {
+            filesystem.readwrite_paths.push(root);
+            // Reserve the metadata name even in a plain, non-Git folder.
+            filesystem.readonly_paths.push(git);
+        }
+        "git" if config.git_metadata.kind == GitMetadataKind::Directory => {
+            filesystem.readonly_paths.push(root);
+            filesystem.readwrite_paths.push(git);
+        }
+        _ => return Err("MXC access role is unavailable".into()),
+    }
+    Ok(ContainerRequest {
+        filesystem: Some(filesystem),
+        containment: Containment::ProcessContainer(ProcessContainerConfig::default()),
+        network: Some(NetworkPolicy {
+            egress: Some(NetworkEgressPolicy {
+                default: Some(NetworkAction::Deny),
+                ..Default::default()
+            }),
+            ingress: Some(NetworkIngressPolicy {
+                default: Some(NetworkAction::Deny),
+                host_loopback: Some(NetworkAction::Deny),
+            }),
+            ..Default::default()
+        }),
+        // Disabling all Win32k calls prevents even the noninteractive
+        // PowerShell startup check on Windows. Keep MXC's clipboard and
+        // input injection restrictions while allowing Win32k calls.
+        ui: Some(UiPolicy {
+            disable: false,
+            ..Default::default()
+        }),
+        timeout_ms: Some((timeout_seconds * 1000) as u32),
+        working_directory: Some(cwd.display().to_string()),
+        environment: Some(environment),
+        ..ContainerRequest::new(command)
+    })
+}

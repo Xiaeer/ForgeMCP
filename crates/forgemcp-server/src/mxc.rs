@@ -1,0 +1,309 @@
+//! Local, user-selected project policy. The helper is a sibling binary,
+//! never resolved through PATH or the registered project's working tree.
+use crate::project_registry::{
+    ProjectRecord, ProjectRegistry, ProjectShellState, acquire_project_lease,
+};
+use anyhow::{Context, Result, bail};
+use forgemcp_runner::{
+    IsolatedRunner, MxcRunner, MxcRunnerConfiguration, NativeShellAccess, RunnerLimits,
+    ShellRequest,
+};
+use forgemcp_workspace::SafeFs;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+pub(crate) fn runtime_compatible_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let rendered = path.to_string_lossy();
+        if let Some(value) = rendered.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{value}"));
+        }
+        PathBuf::from(rendered.strip_prefix(r"\\?\").unwrap_or(&rendered))
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// A cold project has no helper result yet. Respect the same product-wide
+/// exclusions as the launcher without starting a sandbox for a capability query.
+pub(crate) fn controlled_git_available(project: &ProjectRecord) -> bool {
+    project.git_available
+        && (!cfg!(windows)
+            || forgemcp_platform::windows_git_executable(
+                &forgemcp_platform::windows_program_roots(),
+                |root| {
+                    !project
+                        .excluded_tool_roots
+                        .iter()
+                        .any(|blocked| crate::project_registry::paths_overlap(root, blocked))
+                },
+            )
+            .is_some())
+}
+
+pub(crate) fn configuration(
+    data_root: &Path,
+    record: &ProjectRecord,
+    helper_path: &Path,
+) -> Result<MxcRunnerConfiguration> {
+    if !cfg!(windows) {
+        bail!("MXC execution requires Windows.");
+    }
+    if forgemcp_platform::is_process_elevated()? {
+        bail!("Run ForgeMCP as a standard user.");
+    }
+    let mut helper = forgemcp_platform::open_read_no_follow(helper_path)
+        .context("MXC helper missing. Reinstall the ForgeMCP package.")?;
+    let mut digest = Sha256::new();
+    std::io::copy(&mut helper, &mut digest)?;
+    Ok(MxcRunnerConfiguration {
+        helper_path: helper_path.to_path_buf(),
+        helper_sha256: format!("{:x}", digest.finalize()),
+        project_root: runtime_compatible_path(&record.project_root),
+        project_device: record.root_identity.device,
+        project_file: record.root_identity.file,
+        private_root: runtime_compatible_path(&data_root.join(record.project_id.to_string())),
+        tool_roots: {
+            let project = record.clone();
+            let data_root = data_root.to_owned();
+            Arc::new(move || crate::tool_discovery::read_roots(&data_root, &project))
+        },
+        excluded_tool_roots: record
+            .excluded_tool_roots
+            .iter()
+            .map(|root| runtime_compatible_path(root))
+            .collect(),
+        git_available: controlled_git_available(record),
+        network: "none".into(),
+        limits: RunnerLimits { workspace_bytes: 0 },
+        revision_salt: format!("{:x}", Sha256::digest(serde_json::to_vec(record)?)),
+    })
+}
+
+/// Exercise the installed helper and PowerShell, without opening a user's
+/// registry, running project code, or requiring a configured project.
+pub async fn doctor() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("forgemcp-doctor-{}", Uuid::new_v4()));
+    fs::create_dir(&root)?;
+    let result = check_temporary_project(&root).await;
+    let cleanup = fs::remove_dir_all(&root);
+    result?;
+    cleanup?;
+    println!(
+        "{}",
+        serde_json::json!({"ready":true,"version":env!("CARGO_PKG_VERSION"),"backend":"mxc-process-v1","network":"none"})
+    );
+    Ok(())
+}
+
+async fn check_temporary_project(root: &Path) -> Result<()> {
+    let project = root.join("project");
+    fs::create_dir(&project)?;
+    let registry_dir = root.join("registry");
+    let mut registry = ProjectRegistry::open(&registry_dir)?;
+    let record = registry
+        .add(&project, Some("check"), true, &std::env::vars().collect())?
+        .record;
+    let _lease = acquire_project_lease(&registry_dir, record.project_id)?;
+    check_runner(&registry_dir, &record).await
+}
+
+fn open_runner(data_root: &Path, record: &ProjectRecord) -> Result<MxcRunner> {
+    let helper = std::env::current_exe()?.with_file_name("forgemcp-native-sandbox.exe");
+    let runner = MxcRunner::open(
+        configuration(data_root, record, &helper)?,
+        Arc::new(Semaphore::new(1)),
+    )?;
+    Ok(runner)
+}
+
+async fn check_runner(data_root: &Path, record: &ProjectRecord) -> Result<()> {
+    open_runner(data_root, record)?
+        .verify_available(CancellationToken::new())
+        .await?;
+    Ok(())
+}
+
+// One read-only query, even with thousands of programs. Never interpolate
+// host filenames into a command or assume that the host's PATH works here.
+// Group by the actual isolated PATH in search order to keep the result below
+// the runner's frame limit. The budget allows for JSON's six-character escapes.
+const TOOL_INVENTORY: &str = r#"
+$folders = [ordered]@{}
+$remaining = 150000
+$partial = $false
+foreach ($folder in $env:PATH.Split(';')) {
+    if (!$folder) { continue }
+    $key = [IO.Path]::GetFullPath($folder).TrimEnd('\')
+    if ($folders.Contains($key)) { continue }
+    $remaining -= $key.Length + 32
+    if ($remaining -lt 0) { $partial = $true; break }
+    $folders[$key] = [Collections.Generic.List[string]]::new()
+}
+foreach ($app in (Get-Command -Name '*' -CommandType Application -All -ErrorAction SilentlyContinue)) {
+    $path = $app.Source
+    if (!$path -or $path -notmatch '\.(exe|cmd|bat|com)$') { continue }
+    $dir = [IO.Path]::GetDirectoryName($path)
+    if (!$folders.Contains($dir)) { continue }
+    $name = [IO.Path]::GetFileName($path)
+    $remaining -= $name.Length + 4
+    if ($remaining -lt 0) { $partial = $true; break }
+    $folders[$dir].Add($name)
+}
+$inventory = foreach ($folder in $folders.Keys) {
+    if ($folders[$folder].Count) {
+        [ordered]@{ dir=$folder; names=$folders[$folder].ToArray() }
+    }
+}
+[ordered]@{ shellVersion=$PSVersionTable.PSVersion.ToString(); inventory=@($inventory); partial=$partial } |
+    ConvertTo-Json -Depth 4 -Compress
+"#;
+
+// No dynamic PowerShell fragments. Even filenames with Unicode quotes
+// travel as data, not PowerShell syntax. Only an explicit, path-bound probe
+// can launch an application, never an ordinary discovery request.
+const TOOL_CHECK: &str = r#"
+$query = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('QUERY_BASE64')) | ConvertFrom-Json
+$tools = foreach ($name in $query.names) {
+    $applications = @(Get-Command -Name $name -CommandType Application -ErrorAction SilentlyContinue)
+    $path = if ($applications.Count) { $applications[0].Source } else { $null }
+    $entry = [ordered]@{ name=$name; path=$path }
+    if ($query.probe) {
+        if (!$path -or ![String]::Equals($path,$query.probe,[StringComparison]::OrdinalIgnoreCase)) {
+            $entry['status'] = 'changed'
+        } else {
+            try {
+                $global:LASTEXITCODE = $null
+                # On Windows PowerShell, native stderr can stop a pipeline.
+                # Drain the pipe even after the excerpt is complete.
+                $previousPreference = $ErrorActionPreference
+                try {
+                    $ErrorActionPreference = 'Continue'
+                    # One lookahead line distinguishes a full excerpt from a short reply.
+                    $messages = @(& $path --version 2>&1 | Select-Object -First 9 -Wait)
+                } finally {
+                    $ErrorActionPreference = $previousPreference
+                }
+                $entry['exitCode'] = $LASTEXITCODE
+                $entry['status'] = if ($LASTEXITCODE -eq 0) { 'passed' } elseif ($null -eq $LASTEXITCODE) { 'start-failed' } else { 'nonzero' }
+                $text = (($messages | Select-Object -First 8) -join [char]10).Trim()
+                $end = [Math]::Min(320,$text.Length)
+                if ($end -gt 0 -and [char]::IsHighSurrogate($text[$end-1])) { $end-- }
+                $entry['output'] = $text.Substring(0,$end)
+                $entry['outputTruncated'] = ($messages.Count -gt 8 -or $text.Length -gt $end)
+            } catch {
+                $entry['status'] = 'start-failed'
+            }
+            $global:LASTEXITCODE = 0
+        }
+    }
+    $entry
+}
+[ordered]@{ shellVersion=$PSVersionTable.PSVersion.ToString(); tools=@($tools) } |
+    ConvertTo-Json -Depth 4 -Compress
+"#;
+
+fn discovery_command(name: Option<&str>, probe: Option<&str>) -> Result<String> {
+    use base64::Engine;
+    let Some(name) = name else {
+        if probe.is_some() {
+            bail!("A version probe requires an application name.");
+        }
+        return Ok(TOOL_INVENTORY.to_owned());
+    };
+    let names = crate::tool_discovery::names(name)?;
+    if let Some(path) = probe {
+        let expected = Path::new(path);
+        if names.len() != 1
+            || !names[0].to_ascii_lowercase().ends_with(".exe")
+            || !expected.is_absolute()
+            || path.len() > 32768
+            || !expected
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case(&names[0]))
+        {
+            bail!(
+                "A version probe requires the exact discovered application name and absolute EXE path."
+            );
+        }
+    }
+    let query = serde_json::to_vec(&serde_json::json!({"names":names,"probe":probe}))?;
+    Ok(TOOL_CHECK.replace(
+        "QUERY_BASE64",
+        &base64::engine::general_purpose::STANDARD.encode(query),
+    ))
+}
+
+pub(crate) async fn check_tools(
+    registry: &ProjectRegistry,
+    alias: &str,
+    name: Option<&str>,
+    probe: Option<&str>,
+    include: &[String],
+) -> Result<()> {
+    let script = discovery_command(name, probe)?;
+    let project = registry.find(alias)?;
+    if project.shell_state != ProjectShellState::Ready {
+        bail!("Enable Shell for this project before checking tools.");
+    }
+    let _lease = registry.lease_for_update(project.project_id)?;
+    let workspace = Arc::new(SafeFs::open(&project.project_root)?);
+    if workspace.root_identity() != (project.root_identity.device, project.root_identity.file) {
+        bail!("Project root identity changed after registration.");
+    }
+    let runner = open_runner(registry.data_root(), project)?;
+    let command = runner
+        .execute_shell(
+            workspace,
+            ShellRequest {
+                command: script,
+                cwd: ".".to_owned(),
+                access: NativeShellAccess::ReadOnly,
+                timeout_seconds: 20,
+            },
+            CancellationToken::new(),
+        )
+        .await?
+        .result;
+    if command.exit_code != Some(0) || command.truncated || command.timed_out {
+        bail!("MXC tool discovery failed. {}", command.stderr);
+    }
+    let mut report: serde_json::Value = serde_json::from_str(&command.stdout)
+        .context("MXC tool discovery returned invalid JSON")?;
+    if probe.is_none() {
+        crate::tool_discovery::describe(&mut report, registry, project, name.is_none(), include)?;
+    }
+    println!("{report}");
+    Ok(())
+}
+
+/// The registry is exclusively locked for this transaction. Take a lease too:
+/// no grant may change under a running project. Persist Pending *first* so a
+/// crash or failed check cannot leave an unchecked project ready to execute.
+pub(crate) async fn change_shell(
+    registry: &mut ProjectRegistry,
+    alias: &str,
+    enable: bool,
+) -> Result<ProjectRecord> {
+    let project = registry.find(alias)?;
+    let _lease = registry.lease_for_update(project.project_id)?;
+    if !enable {
+        return registry.set_sandbox_state(alias, ProjectShellState::Disabled);
+    }
+    let pending = registry.set_sandbox_state(alias, ProjectShellState::Pending)?;
+    if let Err(error) = check_runner(registry.data_root(), &pending).await {
+        registry.set_sandbox_state(alias, ProjectShellState::Quarantined)?;
+        return Err(
+            error.context("Shell verification failed. Project registered for file tools only.")
+        );
+    }
+    registry.set_sandbox_state(alias, ProjectShellState::Ready)
+}
