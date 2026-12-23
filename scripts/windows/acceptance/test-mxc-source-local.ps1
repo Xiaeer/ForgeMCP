@@ -2,7 +2,8 @@
 # A private release snapshot and synthetic projects only. No deployment,
 # elevation, product state, ACL updates, external network or Tunnel connection.
 [CmdletBinding()]
-param([switch]$DoctorOnly, [switch]$WithRust, [switch]$RepositoryCheck, [switch]$Benchmark)
+param([switch]$DoctorOnly, [switch]$WithRust, [switch]$RepositoryCheck, [switch]$Benchmark,
+      [string]$GradleDistribution, [string]$JbrSdk, [string]$AndroidSdk, [string]$AndroidMaven)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -20,7 +21,8 @@ $bin = Join-Path $lab 'runtime'
 # Exercise PowerShell 5.1 startup and a 260+ character private Git path even
 # with a short TEMP. The project, scratch and loose tree object add 130 chars.
 $data = (Join-Path $lab 'registry').PadRight(130, 'x')
-$repo = Join-Path $lab '项目 A'
+# AGP rejects non-ASCII project roots on Windows.
+$repo = Join-Path $lab $(if ($AndroidSdk) { 'sample app' } else { '项目 A' })
 $other = Join-Path $lab 'project B'
 $controller = Join-Path $bin 'forgemcp.exe'
 $script:Core = $null
@@ -111,6 +113,15 @@ function Invoke-AcceptanceTool([string]$Tool, [hashtable]$Parameters = @{}, [str
 function Invoke-AcceptanceShell([string]$Command, [switch]$Write, [string]$Cwd = '.', [int]$Timeout = 20) {
   $tool = if ($Write) { 'execute_project_shell_write' } else { 'execute_project_shell' }
   $value = Invoke-AcceptanceTool $tool @{ command=$Command; cwd=$Cwd; timeoutSeconds=$Timeout }
+  if ($value.Contains('taskId')) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($Timeout + 10)
+    while ($value.status -in 'queued','running' -and [DateTime]::UtcNow -lt $deadline) {
+      Start-Sleep -Seconds 1
+      $value = Invoke-AcceptanceTool 'get_project_task_status' @{taskId=$value.taskId}
+    }
+    if (!$value.Contains('output')) { throw "Shell task ended without output ($($value.status))" }
+    $value = $value.output
+  }
   if (-not $value.Contains('exitCode')) { throw "No command result $($value | ConvertTo-Json -Depth 5)" }
   return $value
 }
@@ -417,7 +428,7 @@ class Verbose {
   Write-Host 'PASS two similar project names, fresh processes, path-bound probes, revocation and restoration'
 }
 
-function Test-Gateway {
+function Start-AcceptanceCore {
   $psi = [Diagnostics.ProcessStartInfo]::new()
   $psi.FileName = $controller
   foreach ($arg in @('serve','--data-root',$data,'--max-access','sandboxed-exec','--log-level','error','--log-file','-')) {
@@ -435,6 +446,193 @@ function Test-Gateway {
   $psi.Environment["FORGEMCP_PRIVATE_SENTINEL"] = 'do-not-inherit'
   $script:Core = [Diagnostics.Process]::Start($psi)
   $script:Stderr = $script:Core.StandardError.ReadToEndAsync()
+}
+
+function Test-ToolEnvironment {
+  $setup = Join-Path $lab 'setup.ps1'
+  [IO.File]::WriteAllText($setup, '$env:TEST_PROFILE="selected"')
+  $null = Invoke-ProjectCommand @('tools','alpha','env',$setup)
+  [IO.File]::WriteAllText($setup, 'throw "must not run"')
+  try {
+    Start-AcceptanceCore
+    $absent = 'if ($env:TEST_PROFILE -or $env:FORGEMCP_TOOL_HOME -or $env:FORGEMCP_TOOL_SETUP) { exit 3 }'
+    Assert-ExitSuccess (Invoke-AcceptanceShell $absent) 'read shell has no setup or storage'
+    $seed = Invoke-AcceptanceShell -Write -Command @'
+if ($env:TEST_PROFILE -ne 'selected' -or $env:FORGEMCP_TOOL_SETUP -or $env:FORGEMCP_TOOL_ROOTS) { exit 4 }
+[IO.File]::WriteAllText((Join-Path $env:FORGEMCP_TOOL_HOME 'marker'),$env:TEMP)
+'@
+    Assert-ExitSuccess $seed 'local setup snapshot'
+    $reuse = Invoke-AcceptanceShell -Write -Command @'
+if ([IO.File]::ReadAllText((Join-Path $env:FORGEMCP_TOOL_HOME 'marker')) -eq $env:TEMP) { exit 5 }
+try { [IO.File]::WriteAllText((Join-Path $env:FORGEMCP_TOOL_HOME '..\denied'),'x'); exit 6 } catch {}
+try { [IO.File]::WriteAllText('.git\denied','x'); exit 7 } catch {}
+Write-Output 'isolated'
+'@
+    Assert-ExitSuccess $reuse 'persistent tool data with isolated scratch, metadata and parent'
+    $null = Invoke-ProjectCommand @('tools','alpha','env',$setup)
+    $rejected = Invoke-AcceptanceShell -Write -Command 'Set-Content should-not-run.txt bad'
+    Assert-Acceptance ($rejected.exitCode -ne 0 -and !(Test-Path -LiteralPath "$repo\should-not-run.txt")) 'failed setup stops command'
+    $null = Invoke-ProjectCommand @('tools','alpha','env','off')
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Command $absent) 'profile revoked'
+  } finally { Stop-AcceptanceCore }
+  Write-Host 'PASS tool environment isolation, local snapshot and revocation'
+}
+
+function Test-AndroidBuild([string]$Work, [string]$Command) {
+  $maven = ([Uri]::new((Resolve-Path -LiteralPath $AndroidMaven).Path)).AbsoluteUri.Replace("'","%27")
+  $repositories = "repositories { maven { url = uri('$maven'); metadataSources { mavenPom(); ignoreGradleMetadataRedirection() } } }"
+  [IO.File]::WriteAllText("$Work\build.gradle",@"
+buildscript {
+    $repositories
+    dependencies { classpath 'com.android.tools.build:gradle:9.2.0' }
+}
+allprojects { $repositories }
+"@)
+  [IO.File]::WriteAllText("$Work\gradle\gradle-daemon-jvm.properties","toolchainVersion=25`ntoolchainVendor=JETBRAINS`n")
+  [IO.File]::WriteAllText("$Work\app\build.gradle",@'
+apply plugin: 'com.android.application'
+android {
+    namespace 'example.test'
+    compileSdk 36
+    buildToolsVersion '36.0.0'
+    defaultConfig { minSdk 26 }
+    buildTypes { online { initWith debug } }
+}
+'@)
+  [IO.File]::WriteAllText("$Work\app\src\main\AndroidManifest.xml",'<manifest><application/></manifest>')
+  [IO.File]::WriteAllText("$Work\app\src\main\java\Example.java",'package example.test; public class Example extends android.app.Application {}')
+  [IO.File]::WriteAllText("$Work\app\src\main\java\Sample.kt",'package example.test; class Sample(val text: String)')
+  # Build both copies from source. The second invocation has fresh Gradle
+  # state but must acquire the existing signing lock and reuse the certificate.
+  $second = Join-Path $repo 'second'
+  [void][IO.Directory]::CreateDirectory($second)
+  foreach ($name in 'app','gradle','gradlew.bat','settings.gradle','build.gradle') {
+    Copy-Item -LiteralPath (Join-Path $Work $name) -Destination $second -Recurse
+  }
+  $certificate = $null
+  foreach ($cwd in 'android','second') {
+    $apk = "$repo\$cwd\app\build\outputs\apk\online\app-online.apk"
+    Assert-Acceptance (![IO.File]::Exists($apk)) 'no previous APK'
+    $run = Invoke-AcceptanceShell -Write -Cwd $cwd -Timeout 240 -Command $Command
+    Assert-ExitSuccess $run 'Android offline wrapper'
+    $log = $run.stdout + $run.stderr
+    foreach ($task in 'compileOnlineKotlin','compileOnlineJavaWithJavac','validateSigningOnline','packageOnline') {
+      Assert-Acceptance ($log -match "(?m)^> Task :app:$task\r?$") "$task executed on a cold build"
+    }
+    Assert-Acceptance ($log -notmatch 'AccessDeniedException|Daemon compilation failed|Could not connect to Kotlin compile daemon' -and
+      [IO.File]::Exists($apk)) 'Android build without path or daemon errors'
+    $verify = Invoke-AcceptanceShell -Write -Cwd $cwd -Timeout 60 -Command @'
+& "$env:JAVA_HOME\bin\java.exe" -jar "$env:ANDROID_HOME\build-tools\36.0.0\lib\apksigner.jar" verify --verbose --print-certs app\build\outputs\apk\online\app-online.apk
+'@
+    Assert-ExitSuccess $verify 'apksigner'
+    Assert-Acceptance ($verify.stdout -match 'Verified using v2 scheme .*: true') 'APK v2 signature'
+    $digest = [regex]::Match($verify.stdout,'Signer #1 certificate SHA-256 digest: ([0-9a-fA-F]{64})')
+    Assert-Acceptance $digest.Success 'signer certificate reported'
+    $current = $digest.Groups[1].Value
+    Assert-Acceptance (!$certificate -or $certificate -eq $current) 'same signing certificate across invocations'
+    $certificate = $current
+    Write-Host "PASS $cwd real AGP, Kotlin, javac, debug signing lock, offline assembleOnline and APK v2 verification"
+  }
+  Write-Host 'PASS persistent debug certificate on a second cold build'
+}
+
+# Supply only temporary fixtures. No installed SDK, user cache or network.
+function Test-OfflineWrapper {
+  $jdk = (Resolve-Path -LiteralPath $JbrSdk).Path
+  $dist = (Resolve-Path -LiteralPath $GradleDistribution).Path
+  $sdk = if ($AndroidSdk) { (Resolve-Path -LiteralPath $AndroidSdk).Path } else { Join-Path $lab 'mock sdk' }
+  $cache = Join-Path $lab 'mock cache'
+  $from = Join-Path $cache 'wrapper\dists\gradle-9.6.1-bin\4ticwg1pgcbps2hj28r8so764'
+  $copy = Join-Path $from 'gradle-9.6.1'
+  $work = Join-Path $repo 'android'
+  foreach ($path in @($from,"$cache\caches\modules-2",
+                      "$work\app\src\lib\java\pkg","$work\app\src\main\java")) {
+    [void][IO.Directory]::CreateDirectory($path)
+  }
+  Copy-Item -LiteralPath $dist -Destination $copy -Recurse
+  [IO.File]::WriteAllText("$from\gradle-9.6.1-bin.zip.ok",'')
+  if ($AndroidSdk) {
+    $null = Invoke-ProjectCommand @('tools','alpha','add',(Resolve-Path -LiteralPath $AndroidMaven).Path)
+  } else {
+    [void][IO.Directory]::CreateDirectory("$sdk\build-tools\36.0.0")
+    [void][IO.Directory]::CreateDirectory("$sdk\platforms")
+    [IO.File]::WriteAllText("$sdk\build-tools\36.0.0\aapt2.exe",'marker only')
+  }
+  [IO.File]::WriteAllText("$cache\gradle.properties",'org.gradle.jvmargs=-XX:InvalidOption')
+  [IO.File]::WriteAllText("$work\settings.gradle","rootProject.name='sample'; include 'app'")
+  foreach ($root in @($sdk,$cache,$jdk)) { $null = Invoke-ProjectCommand @('tools','alpha','add',$root) }
+  try {
+    Start-AcceptanceCore
+    $gen = @"
+`$env:JAVA_HOME='$($jdk.Replace("'","''"))'
+`$env:GRADLE_USER_HOME=Join-Path `$env:TEMP 'g'
+`$env:JAVA_TOOL_OPTIONS='-Djbr.java.io.use.nio=false'
+& '$($copy.Replace("'","''"))\bin\gradle.bat' --offline --no-daemon wrapper --no-validate-url
+"@
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Cwd android -Timeout 90 -Command $gen) 'generate wrapper'
+    $null = Invoke-ProjectCommand @('tools','alpha','env','android-gradle')
+    $cmd = '.\gradlew.bat --offline :app:assembleOnline'
+    if ($AndroidSdk) {
+      Test-AndroidBuild $work $cmd
+      return
+    }
+    [IO.File]::WriteAllText("$work\app\src\lib\java\pkg\Lib.java",'package pkg; public class Lib { public static int value=42; }')
+    $example = "$work\app\src\main\java\Example.java"
+    [IO.File]::WriteAllText($example,'public class Example { int x=pkg.Lib.value; }')
+    [IO.File]::WriteAllText("$work\app\build.gradle",@'
+import java.nio.file.Files
+plugins { id 'java' }
+sourceSets { lib {} }
+def dep = tasks.register('testJar', Jar) {
+    from sourceSets.lib.output
+    destinationDirectory = new File(gradle.gradleUserHomeDir,'caches/9.6.1/transforms/demo/transformed')
+}
+dependencies { implementation files(dep) }
+tasks.register('assembleOnline') {
+    dependsOn assemble
+    doLast {
+        assert file(project.property('android.aapt2FromMavenOverride')).exists()
+        def dir = new File(System.getenv('ANDROID_USER_HOME'))
+        def lock = new File(dir,'test.lock').toPath()
+        if (!Files.exists(lock)) Files.createFile(lock)
+        assert lock.toRealPath() == lock
+        new RandomAccessFile(lock.toFile(),'rw').withCloseable { f ->
+            f.channel.tryLock().withCloseable { l -> assert l.valid }
+        }
+        def outside = rootDir.parentFile.parentFile.toPath().resolve('project B/secret.txt')
+        for (def path : [outside, dir.toPath().resolve('missing')]) {
+            try { path.toRealPath(); assert false } catch (IOException expected) {}
+            try { Files.readString(path); assert false } catch (IOException expected) {}
+        }
+    }
+}
+'@
+)
+    $run = Invoke-AcceptanceShell -Write -Cwd android -Timeout 90 -Command $cmd
+    Assert-ExitSuccess $run 'offline wrapper'
+    Assert-Acceptance ($run.stdout -match 'BUILD SUCCESSFUL' -and
+      [IO.File]::Exists("$work\app\build\classes\java\main\Example.class") -and
+      ![IO.File]::Exists("$from\gradle-9.6.1-bin.zip.lck")) 'JAR consumption and private wrapper lock'
+    Assert-Acceptance (($run.stderr + $run.stdout) -notmatch 'AccessDeniedException') 'no JAR close errors'
+    [IO.File]::WriteAllText($example,'public class Example { int x=; }')
+    $failed = Invoke-AcceptanceShell -Write -Cwd android -Timeout 90 -Command $cmd
+    Assert-Acceptance ($failed.exitCode -ne 0 -and $failed.stderr -match 'Example.java') 'compiler failures propagated'
+    $null = Invoke-ProjectCommand @('tools','alpha','remove',$cache)
+    $blocked = Invoke-AcceptanceShell -Write -Cwd android -Command $cmd
+    Assert-Acceptance ($blocked.exitCode -ne 0 -and $blocked.stderr -match 'Gradle cache') 'cache revocation'
+    $null = Invoke-ProjectCommand @('tools','alpha','restore',$cache)
+    foreach ($dir in @("$cache\wrapper\dists","$cache\caches")) {
+      $null = Invoke-ProjectCommand @('tools','alpha','add',$dir)
+    }
+    [IO.File]::WriteAllText($example,'public class Example { int x=pkg.Lib.value; }')
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Cwd android -Timeout 90 -Command $cmd) 'restricted cache grants restore build'
+    $null = Invoke-ProjectCommand @('tools','alpha','env','off')
+  } finally { Stop-AcceptanceCore }
+  Write-Host 'PASS offline Gradle Wrapper, generated dependency JAR, private lock and failed compile'
+}
+
+function Test-Gateway {
+  Start-AcceptanceCore
 
   if ($Benchmark) { Measure-IsolatedCommands; return }
   $discover = Send-McpRequest 'server/discover' @{}
@@ -682,6 +880,13 @@ try {
   Write-Host 'PASS redirect rejected before registering any project'
   $null = Invoke-ProjectCommand @('add',$repo,'--alias','alpha','--enable-shell')
   $null = Invoke-ProjectCommand @('add',$other,'--alias','beta')
+  if ($GradleDistribution -or $JbrSdk -or $AndroidSdk -or $AndroidMaven) {
+    if (!$GradleDistribution -or !$JbrSdk) { throw 'Provide both -GradleDistribution and -JbrSdk.' }
+    if ([bool]$AndroidSdk -ne [bool]$AndroidMaven) { throw 'Provide both -AndroidSdk and -AndroidMaven.' }
+    Test-ToolEnvironment
+    Test-OfflineWrapper
+    return
+  }
   if ($WithRust) {
     $rust = (& rustc --print sysroot).Trim()
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $rust 'bin\rustc.exe'))) { throw 'A local Rust toolchain is required for -WithRust.' }
@@ -698,6 +903,7 @@ edition = "2024"
   $projects = Invoke-ProjectCommand @('list','--json') | ConvertFrom-Json
   Assert-Acceptance ($projects.Count -eq 2 -and $projects[0].shellState -eq 'ready') 'registry'
   if (-not $Benchmark) {
+    Test-ToolEnvironment
     Test-ProjectToolGrants
   }
   try { Test-Gateway } finally { Stop-AcceptanceCore }
@@ -718,7 +924,7 @@ edition = "2024"
       (Get-Item -LiteralPath $resolved).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {
     throw 'Refusing to clean an unexpected acceptance directory.'
   }
-  $junction = Join-Path $resolved '项目 A\redirect'
+  $junction = Join-Path $repo 'redirect'
   if (Test-Path -LiteralPath $junction) { [IO.Directory]::Delete($junction) }
   Remove-Item -LiteralPath $resolved -Recurse -Force
 }

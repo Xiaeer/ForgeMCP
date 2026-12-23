@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use uuid::Uuid;
 
+mod environments;
+
 // A v3 installation must never be interpreted as a set of MXC grants.
 const REGISTRY_FORMAT_VERSION: u32 = 2;
 const BROKER_OPERATION_FILE: &str = "sandbox-broker.operation.json";
@@ -22,6 +24,54 @@ const PROJECT_LEASE_FILE: &str = "active.lock";
 #[cfg(windows)]
 const RELEASE_REQUEST: &str = "release-idle.request";
 const MAX_REGISTRY_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SETUP_BYTES: usize = 16 * 1024;
+
+/// Selected only by local management. Snapshot custom setup so a later edit
+/// to the source (including a project checkout) cannot change what runs.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolEnvironment {
+    PowerShell(String),
+    // Preserve the original bare string ID and the tagged power-shell snapshot.
+    #[serde(untagged)]
+    BuiltIn(String),
+}
+
+impl ToolEnvironment {
+    pub(crate) fn script(&self) -> Result<&str> {
+        match self {
+            Self::BuiltIn(id) => Ok(environments::lookup(id)?.script),
+            Self::PowerShell(script) => Ok(script),
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::BuiltIn(id) => id,
+            Self::PowerShell(_) => "custom",
+        }
+    }
+
+    fn import(path: &Path) -> Result<Self> {
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ps1"))
+        {
+            bail!("Use a UTF-8 PowerShell setup file (.ps1).");
+        }
+        let file = open_read_no_follow(path)?;
+        let info = file_inspection(&file)?;
+        if !info.is_file || info.identity.reparse_point || info.bytes > MAX_SETUP_BYTES as u64 {
+            bail!("Expected a regular setup file up to 16 KiB.");
+        }
+        let mut script = String::new();
+        file.take(MAX_SETUP_BYTES as u64 + 1)
+            .read_to_string(&mut script)?;
+        Ok(Self::PowerShell(
+            script.trim_start_matches('\u{feff}').to_owned(),
+        ))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -69,6 +119,8 @@ pub struct ProjectRecord {
     pub state_root: PathBuf,
     pub git_available: bool,
     pub tool_roots: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_environment: Option<ToolEnvironment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_tool_roots: Vec<PathBuf>,
     // Old v2 registrations keep their original access until explicitly opted in.
@@ -283,6 +335,7 @@ impl ProjectRegistry {
             state_root: self.data_root.join(project_id.to_string()).join("state"),
             git_available,
             tool_roots: Vec::new(),
+            tool_environment: None,
             excluded_tool_roots: Vec::new(),
             auto_user_tools: true,
             client_access: BTreeMap::from([("local".to_owned(), WorkspaceMode::SandboxedExec)]),
@@ -417,7 +470,11 @@ impl ProjectRegistry {
         let record = self.find(alias)?;
         if matches!(
             action,
-            ToolChange::Add | ToolChange::Restore | ToolChange::Automatic(true)
+            ToolChange::Add
+                | ToolChange::Restore
+                | ToolChange::Automatic(true)
+                | ToolChange::Environment(_)
+                | ToolChange::ImportEnvironment
         ) && matches!(
             record.shell_state,
             ProjectShellState::Quarantined | ProjectShellState::Pending
@@ -502,6 +559,13 @@ impl ProjectRegistry {
                 project.excluded_tool_roots.retain(|item| !same(item));
             }
             ToolChange::Automatic(enabled) => project.auto_user_tools = enabled,
+            ToolChange::Environment(id) => {
+                project.tool_environment = Some(ToolEnvironment::BuiltIn(id.to_owned()))
+            }
+            ToolChange::ImportEnvironment => {
+                project.tool_environment = Some(ToolEnvironment::import(path)?)
+            }
+            ToolChange::ClearEnvironment => project.tool_environment = None,
         }
         let updated = project.clone();
         increment_generation(&mut next)?;
@@ -606,6 +670,9 @@ fn prepare_data_root(configured_data_root: &Path) -> Result<PathBuf> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ToolChange {
+    Environment(&'static str),
+    ImportEnvironment,
+    ClearEnvironment,
     Add,
     Remove,
     Block,
@@ -621,7 +688,9 @@ enum ProjectCliCommand {
         enable_shell: bool,
     },
     List,
-    ListJson,
+    ListJson {
+        include_environments: bool,
+    },
     Shell {
         alias: String,
         enabled: bool,
@@ -757,7 +826,9 @@ pub async fn run_project_cli(arguments: &[String]) -> Result<()> {
             let path = absolute_path(&path, &cwd)?;
             print_record(&registry.change_tool_root(&alias, &path, action, &environment)?);
         }
-        ProjectCliCommand::ListJson => {
+        ProjectCliCommand::ListJson {
+            include_environments,
+        } => {
             let projects = registry
                 .projects()
                 .iter()
@@ -774,13 +845,24 @@ pub async fn run_project_cli(arguments: &[String]) -> Result<()> {
                         "shellState": project.shell_state,
                         "projectId": project.project_id,
                         "toolRoots": tools,
+                        "toolEnvironment": project.tool_environment.as_ref().map(ToolEnvironment::name),
                         "excludedToolRoots": project.excluded_tool_roots.iter().map(|p| crate::mxc::runtime_compatible_path(p)).collect::<Vec<_>>(),
                         "clientAccess": project.client_access,
                         "autoUserTools": project.auto_user_tools
                     })
                 })
                 .collect::<Vec<_>>();
-            println!("{}", serde_json::to_string(&projects)?);
+            if include_environments {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "projects": projects,
+                        "environments": environments::CATALOG,
+                    })
+                );
+            } else {
+                println!("{}", serde_json::to_string(&projects)?);
+            }
         }
         ProjectCliCommand::List => {
             println!("Registered projects: {}", registry.projects().len());
@@ -925,8 +1007,17 @@ fn parse_project_cli(arguments: &[String]) -> Result<ProjectCli> {
                         ("restore", _) => ToolChange::Restore,
                         ("auto", "on") => ToolChange::Automatic(true),
                         ("auto", "off") => ToolChange::Automatic(false),
+                        ("env", "off") => ToolChange::ClearEnvironment,
+                        ("env", id)
+                            if Path::new(id)
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("ps1")) =>
+                        {
+                            ToolChange::ImportEnvironment
+                        }
+                        ("env", id) => ToolChange::Environment(environments::lookup(id)?.id),
                         _ => bail!(
-                            "Use project tools <alias> add|remove|block|restore <path> or auto on|off."
+                            "Use project tools <alias> add|remove|block|restore <path>, auto on|off or env <built-in-id>|<setup.ps1>|off."
                         ),
                     };
                     ProjectCliCommand::Tools {
@@ -940,8 +1031,15 @@ fn parse_project_cli(arguments: &[String]) -> Result<ProjectCli> {
                 ),
             }
         }
-        "list" if arguments.len() == index + 1 && arguments[index] == "--json" => {
-            ProjectCliCommand::ListJson
+        "list" if arguments.get(index).is_some_and(|value| value == "--json") => {
+            let include_environments = match &arguments[index + 1..] {
+                [] => false,
+                [flag] if flag == "--include-environments" => true,
+                _ => bail!("Use project list --json [--include-environments]."),
+            };
+            ProjectCliCommand::ListJson {
+                include_environments,
+            }
         }
         "list" => {
             if index != arguments.len() {
@@ -1009,6 +1107,9 @@ fn print_record(record: &ProjectRecord) {
     println!("StateRoot:   {}", record.state_root.display());
     println!("Git:         {}", record.git_available);
     println!("Shell:       {}", record.shell_state.as_str());
+    if let Some(setup) = &record.tool_environment {
+        println!("Environment: {}", setup.name());
+    }
     for (client, mode) in &record.client_access {
         println!("Client:      {client} {}", mode.as_str());
     }
@@ -1095,6 +1196,12 @@ fn validate_document(document: &RegistryDocument, data_root: &Path) -> Result<()
     let mut roots = Vec::new();
     let mut previous_alias: Option<&str> = None;
     for project in &document.projects {
+        if let Some(setup) = &project.tool_environment {
+            let script = setup.script()?;
+            if script.trim().is_empty() || script.contains('\0') || script.len() > MAX_SETUP_BYTES {
+                bail!("Invalid project tool environment.");
+            }
+        }
         if normalize_project_alias(&project.alias)? != project.alias {
             bail!("Project registry contains a non-canonical alias.");
         }
@@ -1357,6 +1464,125 @@ mod tests {
 
     fn empty_environment() -> BTreeMap<String, String> {
         BTreeMap::new()
+    }
+
+    #[test]
+    fn environment_selection_preserves_registry_and_cli_formats() {
+        let parse = |value: &str| {
+            parse_project_cli(&["project", "tools", "app", "env", value].map(str::to_owned))
+                .map(|cli| cli.command)
+        };
+        for env in environments::CATALOG {
+            let saved = serde_json::json!(env.id);
+            let selected: ToolEnvironment = serde_json::from_value(saved.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&selected).unwrap(), saved);
+            assert_eq!(selected.script().unwrap(), env.script);
+            assert!(matches!(parse(env.id).unwrap(), ProjectCliCommand::Tools {
+                action: ToolChange::Environment(id), ..
+            } if id == env.id));
+        }
+        let snapshot = serde_json::json!({"power-shell": "$env:TEST='snapshot'"});
+        let selected: ToolEnvironment = serde_json::from_value(snapshot.clone()).unwrap();
+        assert_eq!(selected.name(), "custom");
+        assert_eq!(serde_json::to_value(selected).unwrap(), snapshot);
+        assert!(matches!(
+            parse("off").unwrap(),
+            ProjectCliCommand::Tools {
+                action: ToolChange::ClearEnvironment,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse("mine.PS1").unwrap(),
+            ProjectCliCommand::Tools {
+                action: ToolChange::ImportEnvironment,
+                ..
+            }
+        ));
+        for unknown in ["custom", "not-registered", "../unknown"] {
+            assert!(parse(unknown).is_err());
+            assert!(ToolEnvironment::BuiltIn(unknown.into()).script().is_err());
+        }
+    }
+
+    #[test]
+    fn tool_environment_is_local_bounded_and_reversible() {
+        let tree = TestTree::new();
+        let data = tree.data_root();
+        let project = tree.project("app");
+        let mut registry = ProjectRegistry::open(&data).unwrap();
+        let env = empty_environment();
+        let old = registry
+            .add(&project, Some("app"), false, &env)
+            .unwrap()
+            .record;
+        assert!(
+            serde_json::to_value(&old)
+                .unwrap()
+                .get("toolEnvironment")
+                .is_none()
+        );
+        let script = tree.root.join("setup.ps1");
+        for bad in [
+            String::new(),
+            "x\0y".into(),
+            "x".repeat(MAX_SETUP_BYTES + 1),
+        ] {
+            fs::write(&script, bad).unwrap();
+            assert!(
+                registry
+                    .change_tool_root("app", &script, ToolChange::ImportEnvironment, &env)
+                    .is_err()
+            );
+            assert_eq!(registry.find("app").unwrap(), &old);
+        }
+        fs::write(&script, "\u{feff}$env:BUILD='local'").unwrap();
+        registry
+            .change_tool_root("app", &script, ToolChange::ImportEnvironment, &env)
+            .unwrap();
+        fs::write(&script, "exit 1").unwrap();
+        drop(registry);
+        let mut registry = ProjectRegistry::open(&data).unwrap();
+        let record = registry.find("app").unwrap();
+        assert_eq!(
+            record.tool_environment.as_ref().unwrap().script().unwrap(),
+            "$env:BUILD='local'"
+        );
+        assert!(record.tool_roots.is_empty());
+        registry
+            .change_tool_root(
+                "app",
+                Path::new("android-gradle"),
+                ToolChange::Environment("android-gradle"),
+                &env,
+            )
+            .unwrap();
+        assert_eq!(
+            registry.find("app").unwrap().tool_environment,
+            Some(ToolEnvironment::BuiltIn("android-gradle".to_owned()))
+        );
+        drop(registry);
+        let mut registry = ProjectRegistry::open(&data).unwrap();
+        let before = registry.find("app").unwrap().clone();
+        assert_eq!(
+            before.tool_environment.as_ref().unwrap().name(),
+            "android-gradle"
+        );
+        assert!(
+            registry
+                .change_tool_root(
+                    "app",
+                    Path::new("unknown"),
+                    ToolChange::Environment("unknown"),
+                    &env
+                )
+                .is_err()
+        );
+        assert_eq!(registry.find("app").unwrap(), &before);
+        let restored = registry
+            .change_tool_root("app", Path::new("off"), ToolChange::ClearEnvironment, &env)
+            .unwrap();
+        assert_eq!(restored, old);
     }
 
     #[test]

@@ -80,7 +80,14 @@ $ErrorActionPreference = 'Stop'
 $env:TEMP = $env:HOME
 $env:TMP = $env:HOME
 $env:TMPDIR = $env:HOME
+# Local initialization runs in the same container as the write command.
 $check = 'if (!$?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }'
+if ($env:FORGEMCP_TOOL_SETUP) {
+    $init = $env:FORGEMCP_TOOL_SETUP
+    [Environment]::SetEnvironmentVariable('FORGEMCP_TOOL_SETUP', $null)
+    & ([ScriptBlock]::Create($init + [Environment]::NewLine + $check))
+    [Environment]::SetEnvironmentVariable('FORGEMCP_TOOL_ROOTS', $null)
+}
 & ([ScriptBlock]::Create($code + [Environment]::NewLine + $check))
 "#;
 
@@ -279,6 +286,8 @@ enum Request {
     Verify,
     Shell {
         access: String,
+        #[serde(rename = "toolSetup")]
+        tool_setup: Option<String>,
         command: String,
         cwd: String,
         #[serde(rename = "timeoutSeconds")]
@@ -680,6 +689,7 @@ fn execute(config: &RuntimeConfig, request: Request) -> Result<Value, String> {
         }
         Request::Shell {
             access,
+            tool_setup,
             command,
             cwd,
             timeout_seconds,
@@ -694,6 +704,9 @@ fn execute(config: &RuntimeConfig, request: Request) -> Result<Value, String> {
             }
             let cwd = working_directory(config, &relative)?;
             let mut environment = HashMap::new();
+            if let Some(script) = tool_setup {
+                environment.insert("FORGEMCP_TOOL_SETUP".into(), script);
+            }
             environment.insert("FORGEMCP_POWERSHELL_COMMAND".into(), command.clone());
             let args = vec![
                 "-NoLogo".into(),

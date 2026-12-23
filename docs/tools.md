@@ -56,6 +56,7 @@ ForgeMCP 4.0 提供 28 个工具。客户端应读取 `tools/list` 的所有页�
 | 暂存、取消暂存、本地提交 | `git_stage`、`git_unstage`、`git_commit` |
 
 - 检查命令的 `exitCode`、`stderr`、超时和截断标志。MCP 成功返回结果时，命令本身仍可能失败。
+- 只有 `execute_project_shell_write` 加载本机选定的[项目构建环境](forgemcp-4.0-architecture.md#项目构建环境)。在面板 **项目工具 → 构建环境** 启用 **Android Gradle** 后，指定 `cwd` 为含 Wrapper 的目录（例如 `android`），可执行 `.\gradlew.bat --offline :app:assembleOnline`。JDK 24 及以上通过本次 Shell 的临时 Java agent 处理路径解析。工具目录始终只读。项目独享的工具数据在调用结束后保留，不属于工作区变更报告。MCP 无权选择或修改初始化脚本。
 - `wait` 模式同步等待最多 30 秒。远程 MCP 调用要保留同一 `Mcp-Session-Id`，并在每次请求上携带有效的 Bearer 令牌。收到 `taskId` 后，在同一连接查询原任务，避免重复启动。任务自身仍受 `timeoutSeconds` 限制。已取消的任务可能没有输出。
 - 写入型 Shell 的 `changes` 记录有数量上限，无法通过文件历史回滚。运行构建或测试前，先用版本控制保存重要修改。
 - 使用最新的 HEAD、索引和文件版本进行暂存。提交前立即调用 `git_diff` 并设 `staged=true`，检查完整暂存区。提交包含其全部变更。Git 专用工具只操作本地仓库。

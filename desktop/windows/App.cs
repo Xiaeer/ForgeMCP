@@ -22,6 +22,12 @@ using Path = System.IO.Path;
 
 namespace ForgeDesktop
 {
+    internal sealed class ProjectListing
+    {
+        public Project[] projects { get; set; }
+        public EnvironmentDefinition[] environments { get; set; }
+    }
+
     public class Project
     {
         public string alias { get; set; }
@@ -31,6 +37,7 @@ namespace ForgeDesktop
         public string[] toolRoots { get; set; }
         public string[] excludedToolRoots { get; set; }
         public bool autoUserTools { get; set; }
+        public string toolEnvironment { get; set; }
         public Dictionary<string,string> clientAccess { get; set; }
         public bool gitAvailable { get; set; }
         public bool Enabled { get { return shellState == "ready"; } }
@@ -400,8 +407,12 @@ namespace ForgeDesktop
 
         private async Task ReadProjects()
         {
-            string listing = await Task.Run(() => Commands.Execute(install, "list", "--json"));
-            projects = json.Deserialize<Project[]>(listing) ?? new Project[0];
+            string listing = await Task.Run(() => Commands.Execute(install, "list", "--json", "--include-environments"));
+            var result = json.Deserialize<ProjectListing>(listing);
+            if (result == null || result.projects == null || result.environments == null)
+                throw new InvalidDataException("无法读取项目和构建环境清单。");
+            projects = result.projects;
+            environments = result.environments;
             DisplayProjects();
         }
 
@@ -528,7 +539,9 @@ namespace ForgeDesktop
             Text("GitNotice",hint);
             Button("ChangeShell").Content = project.Disabled ? "启用 Shell" : "停用 Shell";
             Show("VerifyShell",!project.Disabled);
-            Text("ToolLabel", project.Enabled ? "查找程序、验证运行和管理目录权限" :
+            Text("ToolLabel", !String.IsNullOrEmpty(project.toolEnvironment) ?
+                "构建环境 · " + EnvironmentName(project) + (project.Enabled ? "" : "（Shell 未启用）") :
+                project.Enabled ? "查找程序、验证运行和管理目录权限" :
                 "管理目录权限。启用 Shell 后可以查找和验证程序。");
         }
 
@@ -572,7 +585,7 @@ namespace ForgeDesktop
 
         private async Task RemoveProject()
         {
-            if (!Confirm("移除这个项目？","原文件夹和项目文件会保留。项目授权和本地变更历史将被删除，无法撤销。",
+            if (!Confirm("移除这个项目？","原文件夹和项目文件会保留。项目授权、变更历史和项目专用的工具数据（包括调试密钥）将被删除，无法撤销。",
                 "移除项目",selected,danger:true,symbol:"Remove")) return;
             string id = selected.projectId;
             await Change("正在移除项目…", alias => {

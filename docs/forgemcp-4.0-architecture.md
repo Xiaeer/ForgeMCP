@@ -191,6 +191,32 @@ Core 在一次只读 MXC 查询中使用 `Get-Command -CommandType Application -
 
 不满足自动规则的工具可按项目手动添加。例如为 Rust 选择具体的 `.rustup\toolchains\<工具链>` 目录。Core 不共享宿主的 Cargo 凭据或包缓存。MSVC 通过已安装的编译工具发现 link.exe、库和 Windows SDK。Cargo 默认构建位置仍为项目的 target。Shell 不提供在线下载依赖的能力。
 
+### 项目构建环境
+
+桌面面板从 **项目管理 → 管理 → 构建环境** 或 **项目工具 → 构建环境** 进入。用户可以启用 Android Gradle、导入或替换自定义脚本、停用环境，并跳转到目录权限页。确认后，面板携带项目 UUID 调用本机管理命令并重新读取环境名称。取消不写入任何配置。保存环境不会授予新目录或启用 Shell，也不会运行脚本或验证实际构建。
+
+本机 `project tools <alias> env <内置标识>|<setup.ps1>|off` 为一个项目选择一种环境。旧登记和新项目默认关闭。`project show` 和 `project list --json` 显示环境标识。导入自定义脚本时只保存当时的 UTF-8 内容（限 16 KiB），后续修改需要重新导入。脚本可以执行命令，只导入审核过的文件，勿包含凭据。项目内的同名文件不会自动运行。启用后旧版 Core 可能无法读取新字段，降级前先停用。
+
+Core 编译时嵌入[内置环境清单](../crates/forgemcp-server/src/project_registry/environments.rs)和对应脚本。内置环境在项目登记中只保存稳定标识（如 `android-gradle`）。Core 拒绝未知标识。普通 `project list --json` 保持项目数组格式。面板使用 `project list --json --include-environments` 同时读取 `projects` 和 `environments`，按清单顺序生成卡片、切换按钮与确认提示。清单只返回展示信息，不返回初始化脚本。此接口仅供本机管理使用。
+
+执行写入型 Shell 时，Core 将配置传给单次辅助进程。初始化脚本在同一个禁网 MXC 内、用户命令之前以单独的 PowerShell 作用域运行。用 `$env:` 设置子进程环境，遇到不可恢复的初始化错误用 `throw` 中止。只读 Shell、健康检查和受控 Git 不加载这个脚本。配置不能扩大工具目录授权。
+
+| 变量 | 生命周期与权限 |
+| --- | --- |
+| `FORGEMCP_TOOL_ROOTS` | 初始化时可用的 JSON 数组，列出本次通过校验的手动及自动工具根，均为只读 |
+| `FORGEMCP_TOOL_HOME` | 项目 UUID 下单独的可写 `tools` 子目录，启动前固定目录并复查硬链接。该项目所有写入型 Shell 共享，不授权其上级目录 |
+| `HOME`、`TEMP` | 每次调用单独分配，结束后清理 |
+
+停用环境后保留工具数据，写入型 Shell 不再获得其访问权。重新启用可继续使用。删除项目登记时一并清除，包括此处生成的调试密钥。切换环境和撤销工具授权不会删除已复制的数据。勿在工具数据中存放发布密钥。
+
+内置的 [Android Gradle 配置](../scripts/windows/environments/android-gradle.ps1) 在起始工作目录同时有 `gradlew.bat` 和 `gradle/wrapper/gradle-wrapper.properties` 时生效。根据授权目录内容选择唯一的 JDK、Android SDK 和离线缓存，使用已安装的最高稳定版 Build Tools 中的 AAPT2。支持标准 HTTPS 发行包 URL 和默认 Wrapper 缓存布局。每次将匹配的已解压发行包和完成标志复制到临时 Gradle 用户目录，锁和构建临时文件留在沙箱内。依赖从只读缓存解析，不自动加载宿主初始化脚本和用户属性。缺少离线依赖时构建仍会失败。
+
+本配置将 Java 的 `user.home` 指向本次临时目录，单独设置持久的 `ANDROID_USER_HOME`。JBR 使用 `-Djbr.java.io.use.nio=false`。Kotlin 默认在 Gradle 进程内编译，避免依赖额外的守护进程。Java 编译器、签名配置与签名校验仍由项目和插件选择。
+
+Windows JDK 的 `Path.toRealPath()` 可能因无法枚举上级目录而失败。签名锁和关闭 JAR 都会走这个接口。所选 JDK 为 24 及以上时，配置在 MXC 临时目录编译[内置 Java agent](../scripts/windows/environments/MxcRealPath.java)，通过 `JAVA_TOOL_OPTIONS` 加载到该次 Shell 启动的 Java 进程。agent 在内存中调整 `WindowsLinkSupport.getRealPath`，仅在跟随链接且遇到 `AccessDeniedException` 时，调用 JDK 自带的 `getFinalPath`，由同一进程打开目标句柄并解析实际路径。目标打不开时仍会失败。它不授予父目录枚举权限，不写入已安装的 JDK 或项目脚本。
+
+该兼容逻辑依赖 JDK 内部实现，已验证 JBRSDK 25.0.5.1。旧版 Java 或不支持该转换的运行时保留自身的路径解析行为。升级 JDK 时需重跑离线 Android 验收，检查构建结果、错误流和 APK 签名。
+
 ## Shell 性能
 
 每次命令仍启动独立的辅助进程和 MXC。PowerShell 直接通过进程环境清除本次命令，启动自检使用控制台输出，减少模块加载。所有模式仍监视文件变化并排空已到达的通知。仅写入型 Shell 为变更报告等待最多 100 毫秒的首条延迟通知。项目身份、链接、Git 元数据和目录权限仍逐次校验。

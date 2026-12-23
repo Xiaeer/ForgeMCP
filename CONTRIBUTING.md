@@ -47,6 +47,22 @@ pwsh -NoProfile -File adapters/remote/test-remote-local.ps1 -WithMxc
 
 `-TestOnly` 仅在 `target/desktop` 生成测试构建及对应的 `.sha256` 校验文件，保留已有 `dist` 文件。实际 MXC 测试需要普通用户和支持该后端的 Windows，不能用宿主命令代替。使用 `-Benchmark -WithRust` 复测启动、PATH、大仓库和增量构建时，请与完整功能验收分开运行。
 
+单独验证离线 Wrapper 时，准备已校验并解压的 Gradle 9.6.1 和 JBRSDK 25.0.5.1 临时副本。不要指向已安装的应用或用户缓存。
+
+```powershell
+pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -GradleDistribution 'D:\Temp\fixtures\gradle-9.6.1' -JbrSdk 'D:\Temp\fixtures\jbrsdk-25.0.5.1'
+```
+
+这个独立用例在 MXC 内生成真实 Wrapper，用合成 Java 项目验证依赖 JAR、编译失败、文件锁、越界拒绝和缓存撤销恢复。仅提供以上两个参数时 SDK 为标记目录。
+
+验证真实签名锁与 APK 时，另备独立的 Android SDK 副本（平台 36、Build Tools 36.0.0）和离线 Maven 仓库，后者按标准 Maven 布局提供 AGP 9.2.0、Kotlin 2.2.10 编译工具及传递依赖的 POM 和 JAR。使用纯 ASCII 临时根目录，避免触发 AGP 的 Windows 路径检查。
+
+```powershell
+pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -GradleDistribution 'D:\Temp\fixtures\gradle-9.6.1' -JbrSdk 'D:\Temp\fixtures\jbrsdk-25.0.5.1' -AndroidSdk 'D:\Temp\fixtures\sdk' -AndroidMaven 'D:\Temp\fixtures\maven'
+```
+
+此用例在同一登记下的两份合成源码中分别执行 `.\gradlew.bat --offline :app:assembleOnline`，要求 Kotlin、Java、默认调试签名校验和打包任务实际执行，检查错误流、APK v2 签名及两次签名证书的一致性。测试结束后清除临时项目、APK 和调试密钥。
+
 需要检查完整的桌面连接流程时，按[本地验收说明](docs/forgemcp-4.0-architecture.md#本地验收)提供官方客户端与便携 PowerShell 的测试包。回环代理测试不会验证云端账号、工作区权限和实际平台可用性。
 
 跨版本验收需要一份可信的 ForgeMCP 4.0 旧版安装包。请选择尚不支持按客户端分配项目权限的版本。先在当前仓库用 `-TestOnly` 构建新版，再通过 `-PreviousSetup` 指定旧版安装包的路径。以下脚本从两份安装包加载安装逻辑，只在临时目录模拟升级、快捷方式冲突和历史回滚。可选的 `-TestClient` 指向与内置基线匹配的官方 EXE，用于核对旧连接和模拟凭据。
@@ -54,6 +70,12 @@ pwsh -NoProfile -File adapters/remote/test-remote-local.ps1 -WithMxc
 ```powershell
 pwsh -NoProfile -File scripts/windows/acceptance/test-v4-upgrade-local.ps1 -PreviousSetup 'D:\Temp\old-build\dist\ForgeMCP-Setup.exe'
 ```
+
+## 增加内置构建环境
+
+将初始化脚本放在 `scripts/windows/environments/`，在[环境清单](crates/forgemcp-server/src/project_registry/environments.rs)中增加一条定义，用 `include_str!` 嵌入脚本。标识使用小写字母开头的短名称，可含数字和连字符。标识会写入项目登记，发布后请保持稳定。桌面自动使用定义中的名称、说明、目录提示和确认文案。无需为每种环境增加按钮或单独的命令分支。
+
+新增环境应使用已授权的只读工具与项目专属目录，在临时项目中验证构建、拒绝路径和授权恢复。运行桌面测试检查选择、切换和停用。安装包需重新构建才能包含新定义。
 
 ## 提交前
 

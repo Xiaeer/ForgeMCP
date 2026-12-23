@@ -393,6 +393,7 @@ pub struct MxcRunnerConfiguration {
     pub project_device: u64,
     pub project_file: u64,
     pub private_root: PathBuf,
+    pub tool_setup: Option<String>,
     pub tool_roots: Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
     pub excluded_tool_roots: Vec<PathBuf>,
     pub helper_path: PathBuf,
@@ -433,6 +434,8 @@ enum HelperRequest<'a> {
     Verify,
     Shell {
         access: &'a str,
+        #[serde(rename = "toolSetup", skip_serializing_if = "Option::is_none")]
+        tool_setup: Option<&'a str>,
         command: &'a str,
         cwd: &'a str,
         #[serde(rename = "timeoutSeconds")]
@@ -733,6 +736,11 @@ impl IsolatedRunner for MxcRunner {
                 .request(
                     &HelperRequest::Shell {
                         access,
+                        tool_setup: self
+                            .configuration
+                            .tool_setup
+                            .as_deref()
+                            .filter(|_| access == "workspace-write"),
                         command: &request.command,
                         cwd: &request.cwd,
                         timeout_seconds: request.timeout_seconds,

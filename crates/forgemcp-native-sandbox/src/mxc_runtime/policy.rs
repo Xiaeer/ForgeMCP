@@ -18,6 +18,8 @@ pub(super) struct RuntimeConfig {
     pub(super) git_metadata: GitBoundary,
     pub(super) shell: Tool,
     pub(super) git: Option<Tool>,
+    tool_home: Option<PathBuf>,
+    tool_roots: Vec<PathBuf>,
     read_roots: Vec<PathBuf>,
     path: Vec<PathBuf>,
     compiler_environment: BTreeMap<String, Vec<PathBuf>>,
@@ -287,6 +289,39 @@ impl RuntimeConfig {
         let shell = tool(pwsh)?;
         let git = forgemcp_platform::windows_git_executable(&programs, permitted)
             .and_then(|p| tool(p).ok());
+        // Only a locally configured write shell gets persistent storage.
+        // Never grant the parent containing history, leases or other scratch.
+        let tool_home = if let Request::Shell {
+            access,
+            tool_setup: Some(script),
+            ..
+        } = &request
+        {
+            if access != "workspace-write" || script.len() > 16 * 1024 || script.contains('\0') {
+                return Err("Invalid MXC tool environment".into());
+            }
+            let home = scratch_root
+                .parent()
+                .ok_or("Missing project storage")?
+                .join("tools");
+            if paths_overlap(&home, &project_root.path)
+                || paths_overlap(&home, &scratch_root)
+                || roots.iter().any(|p| paths_overlap(p, &home))
+            {
+                return Err("MXC tool storage overlaps a protected directory".into());
+            }
+            match fs::create_dir(&home) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(_) => return Err("Cannot create private MXC tool storage".into()),
+            }
+            let pin = pin_directory(&home)?;
+            links::validate_project_links(&home, &pin)?;
+            locks.push(pin);
+            Some(home)
+        } else {
+            None
+        };
         Ok((
             Self {
                 project_root,
@@ -294,6 +329,8 @@ impl RuntimeConfig {
                 git_metadata,
                 shell,
                 git,
+                tool_home,
+                tool_roots: explicit,
                 path,
                 compiler_environment,
                 read_roots: roots,
@@ -323,6 +360,12 @@ pub(super) fn environment(
             .into_owned(),
     );
     values.insert("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into());
+    if let Some(home) = &config.tool_home {
+        values.insert("FORGEMCP_TOOL_HOME".into(), home.display().to_string());
+        let roots =
+            serde_json::to_string(&config.tool_roots).map_err(|_| "Invalid MXC tool roots")?;
+        values.insert("FORGEMCP_TOOL_ROOTS".into(), roots);
+    }
     for key in [
         "SystemRoot",
         "WINDIR",
@@ -388,6 +431,9 @@ pub(super) fn container_request(
         "read-only" => filesystem.readonly_paths.push(root),
         "workspace-write" => {
             filesystem.readwrite_paths.push(root);
+            if let Some(home) = &config.tool_home {
+                filesystem.readwrite_paths.push(home.display().to_string());
+            }
             // Reserve the metadata name even in a plain, non-Git folder.
             filesystem.readonly_paths.push(git);
         }

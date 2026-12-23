@@ -1986,6 +1986,7 @@
                     <WrapPanel>
                       <Button Content="启用 Shell" x:Name="ChangeShell" Margin="0,0,8,0" Padding="12,5" MinHeight="32" FontSize="13"/>
                       <Button Content="重新验证 Shell" ToolTip="在隔离环境中运行测试命令并重新检查 Git。若验证失败，项目会暂停执行命令，连接授权保持不变。" x:Name="VerifyShell" Margin="0,0,8,0" Padding="12,5" MinHeight="32" FontSize="13"/>
+                      <Button x:Name="OpenEnvironment" Content="构建环境" Style="{StaticResource SubtleAccentButton}" Padding="12,5" MinHeight="32" FontSize="13"/>
                     </WrapPanel>
                   </StackPanel>
                 </Border>
@@ -2038,6 +2039,7 @@
               <StackPanel Orientation="Horizontal">
                 <Button x:Name="ProgramsTab" Style="{StaticResource ToolTab}" Margin="0,0,2,0" Content="工具列表"/>
                 <Button x:Name="DirectoriesTab" Style="{StaticResource ToolTab}" Content="目录权限"/>
+                <Button x:Name="EnvironmentTab" Style="{StaticResource ToolTab}" Margin="2,0,0,0" Content="构建环境"/>
               </StackPanel>
             </Border>
             <StackPanel VerticalAlignment="Center">
@@ -2173,6 +2175,53 @@
                 </Border>
               </Grid>
             </DockPanel>
+            <ScrollViewer x:Name="EnvironmentPage" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+              <StackPanel Margin="0,0,5,0">
+                <DockPanel Margin="0,2,0,16">
+                  <Button x:Name="DisableEnvironment" DockPanel.Dock="Right" Content="停用环境" VerticalAlignment="Center" Margin="16,0,0,0"/>
+                  <StackPanel>
+                    <TextBlock x:Name="EnvironmentStatus" Style="{StaticResource H2}"/>
+                    <TextBlock x:Name="EnvironmentHint" Style="{StaticResource Caption}" Margin="0,4,0,0"/>
+                  </StackPanel>
+                </DockPanel>
+                <ItemsControl x:Name="EnvironmentCards">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                      <Border Style="{StaticResource Card}" Padding="20,17" Margin="0,0,0,12">
+                        <StackPanel>
+                          <DockPanel>
+                            <Button Tag="{Binding Profile}" CommandParameter="enable" IsEnabled="{Binding CanEnable}" DockPanel.Dock="Right" Style="{StaticResource Primary}" Content="{Binding Action}" Margin="16,0,0,0" VerticalAlignment="Center"/>
+                            <StackPanel>
+                              <TextBlock Text="{Binding Profile.title}" Style="{StaticResource H2}"/>
+                              <TextBlock Style="{StaticResource Caption}" Margin="0,5,0,0" Text="{Binding Profile.description}"/>
+                            </StackPanel>
+                          </DockPanel>
+                          <Border Background="{StaticResource InsetBg}" CornerRadius="8" Padding="14,11" Margin="0,14,0,0">
+                            <DockPanel>
+                              <Button Tag="{Binding Profile}" CommandParameter="directories" DockPanel.Dock="Right" Content="查看目录权限" Margin="14,0,0,0" VerticalAlignment="Center" Padding="12,5" MinHeight="32"/>
+                              <StackPanel>
+                                <TextBlock Text="需要只读授权的目录" Foreground="{StaticResource Ink}" FontWeight="SemiBold" FontSize="13"/>
+                                <TextBlock Style="{StaticResource Caption}" Margin="0,3,0,0" Text="{Binding Profile.directories}"/>
+                              </StackPanel>
+                            </DockPanel>
+                          </Border>
+                          <TextBlock Style="{StaticResource Caption}" Margin="0,11,0,0" Text="{Binding Profile.note}"/>
+                        </StackPanel>
+                      </Border>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+                <Border Style="{StaticResource Card}" Padding="20,17">
+                  <DockPanel>
+                    <Button x:Name="ImportEnvironment" DockPanel.Dock="Right" Content="导入脚本…" Margin="16,0,0,0" VerticalAlignment="Center"/>
+                    <StackPanel>
+                      <TextBlock Text="自定义脚本" Style="{StaticResource H2}"/>
+                      <TextBlock Style="{StaticResource Caption}" Margin="0,5,0,0" Text="选择已审核的 PowerShell 脚本（UTF-8，最多 16 KiB）。每次写入型命令前在沙箱内运行。脚本修改后需重新导入。"/>
+                    </StackPanel>
+                  </DockPanel>
+                </Border>
+              </StackPanel>
+            </ScrollViewer>
             <DockPanel x:Name="DirectoryPage" Visibility="Collapsed">
               <DockPanel DockPanel.Dock="Top" Margin="0,0,5,12">
                 <Button DockPanel.Dock="Right" x:Name="AddTool" Style="{StaticResource Primary}" Content="添加目录" Margin="8,0,0,0"/>

@@ -425,6 +425,56 @@ namespace ForgeDesktop
             Console.WriteLine("PASS WPF built-in and custom grant controls, cancellation, persistence and independent revocation");
         }
 
+        private Button EnvironmentAction(string id, string action = "enable")
+        {
+            var list = Find<ItemsControl>("EnvironmentCards");
+            ((FrameworkElement)window.Content).UpdateLayout();
+            int index = Array.FindIndex(environments,item => item.id == id);
+            Check(index >= 0 && list.Items.Count == environments.Length,"environment listed " + id);
+            var button = FindAction(list.ItemContainerGenerator.ContainerFromIndex(index),action);
+            Check(button != null && button.Tag == environments[index],"bound environment action " + id);
+            return button;
+        }
+
+        private async Task TestSavedEnvironment(string lab)
+        {
+            Action<string> click = name => Button(name).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            Action enable = () => EnvironmentAction("android-gradle").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            click("OpenEnvironment");
+            var limit = System.Diagnostics.Stopwatch.StartNew();
+            while (scanning && limit.Elapsed < TimeSpan.FromSeconds(15)) await Task.Delay(15);
+            Check(!scanning && Visible("EnvironmentPage") && !Visible("DirectoryPage") && !Visible("ToolListPage") &&
+                !Visible("DisableEnvironment") && EnvironmentAction("android-gradle").IsEnabled,"open environment from drawer");
+            await ChangeAccessInView(enable,"Cancel");
+            Check(selected.toolEnvironment == null && EnvironmentAction("android-gradle").IsEnabled,"cancel keeps environment off");
+            await ChangeAccessInView(enable,"Accept");
+            Check(selected.toolEnvironment == "android-gradle" && !EnvironmentAction("android-gradle").IsEnabled &&
+                Visible("DisableEnvironment") && Find<TextBlock>("EnvironmentStatus").Text.Contains("Android Gradle") &&
+                selected.toolRoots.Length == 0,"save Android environment without directory grants");
+            EnvironmentAction("android-gradle","directories").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            Check(Visible("DirectoryPage") && !Visible("EnvironmentPage"),"open directory grants from environment");
+            BackFromTools();
+            Check(Find<TextBlock>("ToolLabel").Text.Contains("Android Gradle"),"drawer reflects selected profile");
+            await ReadProjects();
+            PrepareTools(projects.Single(p => p.alias == "my-app"),true);
+            click("EnvironmentTab");
+            Check(selected.toolEnvironment == "android-gradle" && Visible("DisableEnvironment"),"environment persists after reload");
+            string file = Path.Combine(lab,"环境 setup.ps1");
+            File.WriteAllText(file,"$env:FIXTURE='local'");
+            accessDialogChoice = "Accept";
+            try { await ReviewEnvironment(file); }
+            finally { accessDialogChoice = "Cancel"; }
+            Check(selected.toolEnvironment == "custom" && EnvironmentAction("android-gradle").IsEnabled &&
+                Find<TextBlock>("EnvironmentStatus").Text.Contains("自定义脚本"),"replace with custom snapshot");
+            await ChangeAccessInView(() => click("DisableEnvironment"),"Dismiss");
+            Check(selected.toolEnvironment == "custom","dismiss keeps custom environment");
+            await ChangeAccessInView(() => click("DisableEnvironment"),"Accept");
+            Check(selected.toolEnvironment == null && !Visible("DisableEnvironment") &&
+                Find<TextBlock>("ToolsMessage").Text.Contains("已停用"),"disable environment");
+            BackFromTools();
+            Console.WriteLine("PASS WPF build environment navigation, cancellation, Android Gradle, custom import and disable");
+        }
+
         private async Task TestReplacedProject(string lab)
         {
             string original = selected.alias;
@@ -717,6 +767,29 @@ namespace ForgeDesktop
             window.Height=740;
             SelectToolPage(true);
             Render("directories");
+            environments = new[] {
+                new EnvironmentDefinition { id="sample-one", title="示例工具 A", description="使用已授权的工具离线构建。",
+                    directories="编译器根目录和依赖缓存。", note="缓存按项目保存。", confirmation="确认使用工具 A。" },
+                new EnvironmentDefinition { id="sample-two", title="示例工具 B", description="在项目目录运行测试。",
+                    directories="测试工具根目录。", note="测试结果保存在项目中。", confirmation="确认使用工具 B。" }
+            };
+            SelectToolPage(false,true);
+            Render("build-environment");
+            Check(EnvironmentAction("sample-one").IsEnabled && EnvironmentAction("sample-two").IsEnabled,
+                "all catalog entries initially selectable");
+            project.toolEnvironment = "sample-two";
+            DisplayEnvironment();
+            window.Width = window.MinWidth;
+            window.Height = window.MinHeight;
+            Render("build-environment-small");
+            Check(Visible("DisableEnvironment") && !EnvironmentAction("sample-two").IsEnabled &&
+                EnvironmentAction("sample-one").IsEnabled && (string)EnvironmentAction("sample-one").Content == "切换到 示例工具 A" &&
+                Button("EnvironmentTab").ActualWidth > 60 && EnvironmentAction("sample-two","directories").ActualWidth > 85,
+                "environment controls available at minimum width");
+            project.toolEnvironment = null;
+            window.Width = 1000;
+            window.Height = 740;
+            SelectToolPage(true);
             Box("DirectoryText").Text = "CMAKE";
             Check(Find<ItemsControl>("ToolDirectories").Items.Count == 1,"case-insensitive directory filter and deduplication");
             Find<ComboBox>("DirectoryFilter").SelectedIndex = 4;
@@ -1402,6 +1475,7 @@ namespace ForgeDesktop
                 Check(panel.selected.clientAccess.Count == 1 && panel.selected.clientAccess.ContainsKey("local"),
                     "new projects local only");
                 await panel.TestSavedAccess();
+                await panel.TestSavedEnvironment(lab);
                 await panel.TestReplacedProject(lab);
                 string prompt = ProbeText(panel.selected);
                 Check(prompt.Contains("my-app") && prompt.Contains("execute_project_shell") &&

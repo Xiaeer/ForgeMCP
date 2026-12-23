@@ -71,6 +71,11 @@ pub(crate) fn configuration(
         project_device: record.root_identity.device,
         project_file: record.root_identity.file,
         private_root: runtime_compatible_path(&data_root.join(record.project_id.to_string())),
+        tool_setup: record
+            .tool_environment
+            .as_ref()
+            .map(|setup| setup.script().map(str::to_owned))
+            .transpose()?,
         tool_roots: {
             let project = record.clone();
             let data_root = data_root.to_owned();
