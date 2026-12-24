@@ -11,24 +11,133 @@ pub(super) struct Definition {
     directories: &'static str,
     note: &'static str,
     confirmation: &'static str,
+    dependencies: &'static [Dependency],
+    signals: &'static [&'static str],
     #[serde(skip)]
     pub script: &'static str,
 }
 
-pub(super) const CATALOG: &[Definition] = &[Definition {
-    id: "android-gradle",
-    title: "Android Gradle",
-    description: "在含 gradlew.bat 的目录启动写入型 Shell，自动配置离线构建。JDK 24 及以上会在沙箱内加载临时 Java agent 解析文件路径。",
-    directories: r"JDK 根目录、Android SDK 根目录，以及 Gradle 用户目录下的 wrapper\dists 和 caches。已授权整个 Gradle 用户目录时无需重复添加。",
-    note: "项目单独保存调试密钥，签名可能与旧 APK 不同。无需授权个人 .android 目录。",
-    confirmation: "写入型 Shell 使用已授权的工具离线构建。JDK 24 及以上会加载临时 Java agent 处理路径解析，不修改已安装的 JDK。项目独立的调试密钥可能与原有 APK 的签名不同。",
-    script: concat!(
-        "$agentSource = @'\n",
-        include_str!("../../../../scripts/windows/environments/MxcRealPath.java"),
-        "\n'@\n",
-        include_str!("../../../../scripts/windows/environments/android-gradle.ps1")
-    ),
-}];
+/// Only shipped definitions can suggest locations. Project markers are
+/// existence checks and never supply directory names for grants.
+#[derive(Serialize)]
+struct Dependency {
+    key: &'static str,
+    label: &'static str,
+    hints: &'static [&'static str],
+    markers: &'static [&'static str],
+    path_parent: Option<&'static str>,
+    grants: &'static [&'static str],
+}
+
+pub(super) const CATALOG: &[Definition] = &[
+    Definition {
+        id: "android-gradle",
+        signals: &[
+            "gradlew.bat",
+            "settings.gradle",
+            "settings.gradle.kts",
+            "android",
+        ],
+        dependencies: &[
+            Dependency {
+                key: "jdk",
+                label: "JDK / JBR",
+                hints: &[
+                    "%JAVA_HOME%",
+                    r"%ProgramFiles%\Android\Android Studio\jbr",
+                    r"%ProgramFiles%\Java\*",
+                    r"%ProgramFiles%\Eclipse Adoptium\*",
+                    r"%ProgramFiles%\Microsoft\jdk-*",
+                ],
+                markers: &[r"bin\java.exe", r"bin\javac.exe", r"bin\jar.exe", "release"],
+                path_parent: Some("bin"),
+                grants: &[""],
+            },
+            Dependency {
+                key: "sdk",
+                label: "Android SDK",
+                hints: &[
+                    "%ANDROID_HOME%",
+                    "%ANDROID_SDK_ROOT%",
+                    r"%LOCALAPPDATA%\Android\Sdk",
+                ],
+                markers: &[r"build-tools\", r"platforms\"],
+                path_parent: None,
+                grants: &[""],
+            },
+            Dependency {
+                key: "gradle",
+                label: "Gradle 用户目录",
+                hints: &["%GRADLE_USER_HOME%", r"%USERPROFILE%\.gradle"],
+                markers: &[r"caches\modules-2\", r"wrapper\dists\"],
+                path_parent: None,
+                grants: &["caches", r"wrapper\dists"],
+            },
+        ],
+        title: "Android Gradle",
+        description: "在含 gradlew.bat 的目录启动写入型 Shell，自动配置离线构建。JDK 24 及以上会在沙箱内加载临时 Java agent 解析文件路径。",
+        directories: r"JDK 根目录、Android SDK 根目录，以及 Gradle 用户目录下的 wrapper\dists 和 caches。已授权整个 Gradle 用户目录时无需重复添加。",
+        note: "项目单独保存调试密钥，签名可能与旧 APK 不同。无需授权个人 .android 目录。",
+        confirmation: "写入型 Shell 使用已授权的工具离线构建。JDK 24 及以上会加载临时 Java agent 处理路径解析，不修改已安装的 JDK。项目独立的调试密钥可能与原有 APK 的签名不同。",
+        script: concat!(
+            "$agentSource = @'\n",
+            include_str!("../../../../scripts/windows/environments/MxcRealPath.java"),
+            "\n'@\n",
+            include_str!("../../../../scripts/windows/environments/android-gradle.ps1")
+        ),
+    },
+    Definition {
+        id: "node-npm",
+        title: "Node.js / npm",
+        signals: &[
+            "package.json",
+            r"web\package.json",
+            r"frontend\package.json",
+        ],
+        description: "在含 package.json 的目录启动写入型 Shell，使用已授权的 Node.js 和离线 npm 缓存。",
+        directories: "含 node.exe、npm.cmd 的安装目录和含 _cacache 的专用 npm 缓存目录。",
+        note: "仅限离线安装。缺少锁文件指定的包时需另行准备缓存。请勿授权含凭据的目录。",
+        confirmation: "npm 使用离线模式。请核对只读缓存范围，确认其中没有私有数据。",
+        dependencies: &[
+            Dependency {
+                key: "node",
+                label: "Node.js",
+                hints: &[r"%ProgramFiles%\nodejs", r"%LOCALAPPDATA%\Programs\nodejs"],
+                markers: &["node.exe", "npm.cmd"],
+                path_parent: Some(""),
+                grants: &[""],
+            },
+            Dependency {
+                key: "npm",
+                label: "npm 离线缓存",
+                hints: &["%NPM_CONFIG_CACHE%", r"%LOCALAPPDATA%\npm-cache"],
+                markers: &[r"_cacache\"],
+                path_parent: None,
+                grants: &[""],
+            },
+        ],
+        script: include_str!("../../../../scripts/windows/environments/node-npm.ps1"),
+    },
+];
+
+pub(super) fn compose(ids: &str) -> Result<String> {
+    if !ids.contains(',') {
+        return Ok(lookup(ids)?.script.to_owned());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut script = String::new();
+    for id in ids.split(',') {
+        let definition = lookup(id)?;
+        if !seen.insert(id) {
+            bail!("Duplicate build environment.");
+        }
+        // A profile that doesn't apply to this cwd can return independently.
+        script.push_str("& {\n");
+        script.push_str(definition.script);
+        script.push_str("\n}\n");
+    }
+    Ok(script)
+}
 
 pub(super) fn lookup(id: &str) -> Result<&'static Definition> {
     let Some(definition) = CATALOG.iter().find(|item| item.id == id) else {
@@ -59,7 +168,8 @@ mod tests {
             );
             assert!(!item.script.contains('\0'));
             let metadata = serde_json::to_value(item).unwrap();
-            assert_eq!(metadata.as_object().unwrap().len(), 6);
+            assert_eq!(metadata.as_object().unwrap().len(), 8);
+            assert!(!item.dependencies.is_empty() && !item.signals.is_empty());
             for key in [
                 "id",
                 "title",
@@ -72,5 +182,9 @@ mod tests {
             }
             assert!(metadata.get("script").is_none());
         }
+        let combined = compose("android-gradle,node-npm").unwrap();
+        assert!(combined.len() <= super::super::MAX_SETUP_BYTES);
+        assert!(compose("android-gradle,android-gradle").is_err());
+        assert!(compose("node-npm,unknown").is_err());
     }
 }

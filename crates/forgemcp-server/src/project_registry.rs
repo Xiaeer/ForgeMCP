@@ -38,10 +38,10 @@ pub enum ToolEnvironment {
 }
 
 impl ToolEnvironment {
-    pub(crate) fn script(&self) -> Result<&str> {
+    pub(crate) fn script(&self) -> Result<String> {
         match self {
-            Self::BuiltIn(id) => Ok(environments::lookup(id)?.script),
-            Self::PowerShell(script) => Ok(script),
+            Self::BuiltIn(ids) => environments::compose(ids),
+            Self::PowerShell(script) => Ok(script.clone()),
         }
     }
 
@@ -263,6 +263,23 @@ impl ProjectRegistry {
         enable_shell: bool,
         environment: &BTreeMap<String, String>,
     ) -> Result<AddProjectResult> {
+        self.add_configured(
+            configured_project_root,
+            alias,
+            enable_shell,
+            environment,
+            None,
+        )
+    }
+
+    fn add_configured(
+        &mut self,
+        configured_project_root: &Path,
+        alias: Option<&str>,
+        enable_shell: bool,
+        environment: &BTreeMap<String, String>,
+        setup: Option<PreparedEnvironment>,
+    ) -> Result<AddProjectResult> {
         self.require_no_broker_operation()?;
         // Normalize the user's spelling without resolving junctions before
         // the authorization check has seen the path they actually chose.
@@ -327,7 +344,7 @@ impl ProjectRegistry {
 
         let git_available = inspect_git_boundary(&project_root)?;
         let project_id = Uuid::new_v4();
-        let record = ProjectRecord {
+        let mut record = ProjectRecord {
             project_id,
             alias,
             project_root,
@@ -345,6 +362,9 @@ impl ProjectRegistry {
                 ProjectShellState::Disabled
             },
         };
+        if let Some(setup) = setup {
+            setup.apply(&mut record, environment)?;
+        }
         let mut next = self.document.clone();
         next.projects.push(record.clone());
         next.projects
@@ -474,6 +494,7 @@ impl ProjectRegistry {
                 | ToolChange::Restore
                 | ToolChange::Automatic(true)
                 | ToolChange::Environment(_)
+                | ToolChange::Prepare(_)
                 | ToolChange::ImportEnvironment
         ) && matches!(
             record.shell_state,
@@ -492,36 +513,10 @@ impl ProjectRegistry {
         let same = |entry: &PathBuf| comparable(entry) == comparable(path);
         match action {
             ToolChange::Add => {
-                let root = authorize_real_directory(path, "Tool directory")?;
-                crate::tool_discovery::validate_manual_root(&root, environment)?;
                 project.excluded_tool_roots.retain(|item| !same(item));
-                if project
-                    .excluded_tool_roots
-                    .iter()
-                    .any(|item| paths_overlap(&root, item))
-                {
-                    bail!("Tool directory overlaps a blocked directory.");
-                }
-                assert_safe_authorization_root(
-                    &root,
-                    "Tool directory",
-                    environment,
-                    cfg!(windows),
-                )?;
-                if tunnel_adapter_root(environment)
-                    .is_some_and(|adapter| paths_overlap(&root, &adapter))
-                {
-                    bail!("Tool directory overlaps private state.");
-                }
-                if project
-                    .tool_roots
-                    .iter()
-                    .any(|existing| paths_overlap(existing, &root))
-                {
-                    bail!("Tool directory already granted or overlapping.");
-                }
-                project.tool_roots.push(root);
+                grant_directory(project, path, environment)?;
             }
+            ToolChange::Prepare(setup) => setup.apply(project, environment)?,
             ToolChange::Remove | ToolChange::Block => {
                 let granted = project.tool_roots.iter().any(same);
                 if action == ToolChange::Remove && !granted {
@@ -668,8 +663,63 @@ fn prepare_data_root(configured_data_root: &Path) -> Result<PathBuf> {
     Ok(data_root)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+fn grant_directory(
+    project: &mut ProjectRecord,
+    path: &Path,
+    environment: &BTreeMap<String, String>,
+) -> Result<()> {
+    let root = authorize_real_directory(path, "Tool directory")?;
+    crate::tool_discovery::validate_manual_root(&root, environment)?;
+    if project
+        .excluded_tool_roots
+        .iter()
+        .any(|item| paths_overlap(&root, item))
+    {
+        bail!("Tool directory overlaps a blocked directory.");
+    }
+    crate::config::assert_safe_tool_root(&root, environment)?;
+    if tunnel_adapter_root(environment).is_some_and(|adapter| paths_overlap(&root, &adapter)) {
+        bail!("Tool directory overlaps private state.");
+    }
+    if project
+        .tool_roots
+        .iter()
+        .any(|existing| paths_overlap(existing, &root))
+    {
+        bail!("Tool directory already granted or overlapping.");
+    }
+    project.tool_roots.push(root);
+    Ok(())
+}
+
+/// A local, explicit list of reviewed grants. Never resolve paths from a
+/// project's files or from mutable desktop preferences at execution time.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PreparedEnvironment {
+    ids: String,
+    roots: Vec<PathBuf>,
+}
+
+impl PreparedEnvironment {
+    fn apply(
+        self,
+        project: &mut ProjectRecord,
+        environment: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        for root in self.roots {
+            if !root.is_absolute() {
+                bail!("Expected an absolute tool directory.");
+            }
+            grant_directory(project, &root, environment)?;
+        }
+        project.tool_environment = Some(ToolEnvironment::BuiltIn(self.ids));
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum ToolChange {
+    Prepare(PreparedEnvironment),
     Environment(&'static str),
     ImportEnvironment,
     ClearEnvironment,
@@ -686,6 +736,7 @@ enum ProjectCliCommand {
         project_root: PathBuf,
         alias: Option<String>,
         enable_shell: bool,
+        setup: Option<PreparedEnvironment>,
     },
     List,
     ListJson {
@@ -770,14 +821,20 @@ pub async fn run_project_cli(arguments: &[String]) -> Result<()> {
             project_root,
             alias,
             enable_shell,
+            setup,
         } => {
             let project_root = if project_root.is_absolute() {
                 project_root
             } else {
                 cwd.join(project_root)
             };
-            let result =
-                registry.add(&project_root, alias.as_deref(), enable_shell, &environment)?;
+            let result = registry.add_configured(
+                &project_root,
+                alias.as_deref(),
+                enable_shell,
+                &environment,
+                setup,
+            )?;
             let verb = if result.changed {
                 "registered"
             } else {
@@ -913,6 +970,8 @@ fn parse_project_cli(arguments: &[String]) -> Result<ProjectCli> {
             let mut project_root = None;
             let mut alias = None;
             let mut enable_shell = false;
+            let mut profile = None;
+            let mut roots = Vec::new();
             while index < arguments.len() {
                 let argument = &arguments[index];
                 if argument == "--alias" || argument.starts_with("--alias=") {
@@ -920,6 +979,17 @@ fn parse_project_cli(arguments: &[String]) -> Result<ProjectCli> {
                         bail!("--alias may only be specified once.");
                     }
                     alias = Some(option_value(arguments, &mut index, "--alias")?);
+                } else if argument == "--environment" {
+                    if profile.is_some() {
+                        bail!("Specify --environment only once.");
+                    }
+                    profile = Some(option_value(arguments, &mut index, "--environment")?);
+                } else if argument == "--tool-root" {
+                    roots.push(PathBuf::from(option_value(
+                        arguments,
+                        &mut index,
+                        "--tool-root",
+                    )?));
                 } else if argument == "--enable-shell" {
                     if enable_shell {
                         bail!("--enable-shell may only be specified once.");
@@ -932,7 +1002,11 @@ fn parse_project_cli(arguments: &[String]) -> Result<ProjectCli> {
                 }
                 index += 1;
             }
+            if profile.is_none() && !roots.is_empty() {
+                bail!("--tool-root requires --environment.");
+            }
             ProjectCliCommand::Add {
+                setup: profile.map(|ids| PreparedEnvironment { ids, roots }),
                 project_root: project_root
                     .ok_or_else(|| anyhow::anyhow!("project add requires a project path."))?,
                 alias,
@@ -970,6 +1044,14 @@ fn parse_project_cli(arguments: &[String]) -> Result<ProjectCli> {
             let alias = arguments[index].clone();
             let args = &arguments[index + 2..];
             match (arguments[index + 1].as_str(), args) {
+                ("prepare", [ids, roots @ ..]) => ProjectCliCommand::Tools {
+                    alias,
+                    path: PathBuf::from("prepare"),
+                    action: ToolChange::Prepare(PreparedEnvironment {
+                        ids: ids.clone(),
+                        roots: roots.iter().map(PathBuf::from).collect(),
+                    }),
+                },
                 ("check", [flag, extra @ ..]) if flag == "--include" && !extra.is_empty() => {
                     let mut include = Vec::new();
                     let mut seen = std::collections::BTreeSet::new();
@@ -1464,6 +1546,89 @@ mod tests {
 
     fn empty_environment() -> BTreeMap<String, String> {
         BTreeMap::new()
+    }
+
+    #[test]
+    fn build_setup_is_atomic_and_respects_exclusions() {
+        let tree = TestTree::new();
+        let env = empty_environment();
+        let mut registry = ProjectRegistry::open(&tree.data_root()).unwrap();
+        let app = tree.project("app");
+        let sdk = tree.project("sdk");
+        let jdk = tree.project("jdk");
+        let setup = |second: &Path| PreparedEnvironment {
+            ids: "android-gradle,node-npm".into(),
+            roots: vec![jdk.clone(), second.to_owned()],
+        };
+        assert!(
+            registry
+                .add_configured(&app, Some("app"), false, &env, Some(setup(&app)))
+                .is_err()
+        );
+        assert!(registry.projects().is_empty());
+        registry
+            .add_configured(&app, Some("app"), false, &env, Some(setup(&sdk)))
+            .unwrap();
+        assert_eq!(registry.find("app").unwrap().tool_roots.len(), 2);
+        registry
+            .change_tool_root("app", &sdk, ToolChange::Remove, &env)
+            .unwrap();
+        registry
+            .change_tool_root("app", &jdk, ToolChange::Remove, &env)
+            .unwrap();
+        registry
+            .change_tool_root("app", &jdk, ToolChange::Restore, &env)
+            .unwrap();
+        let prepare = || ToolChange::Prepare(setup(&sdk));
+        let before = registry.generation();
+        assert!(
+            registry
+                .change_tool_root("app", &app, prepare(), &env)
+                .is_err()
+        );
+        assert_eq!(registry.generation(), before);
+        assert!(registry.find("app").unwrap().tool_roots.is_empty());
+        registry
+            .change_tool_root("app", &sdk, ToolChange::Restore, &env)
+            .unwrap();
+        registry
+            .change_tool_root("app", &app, prepare(), &env)
+            .unwrap();
+        assert_eq!(registry.find("app").unwrap().tool_roots.len(), 2);
+        registry
+            .add(&tree.project("other"), Some("other"), false, &env)
+            .unwrap();
+        assert!(registry.find("other").unwrap().tool_roots.is_empty());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn program_files_allows_only_verified_tool_subdirectories() {
+        let tree = TestTree::new();
+        let programs = tree.project("Programs");
+        let ide = programs.join("Android").join("Android Studio");
+        let jbr = ide.join("jbr");
+        fs::create_dir_all(jbr.join("bin")).unwrap();
+        let env = BTreeMap::from([("ProgramFiles".into(), programs.display().to_string())]);
+        let mut registry = ProjectRegistry::open(&tree.data_root()).unwrap();
+        registry
+            .add(&tree.project("app"), Some("app"), false, &env)
+            .unwrap();
+        for denied in [&programs, &ide, &jbr] {
+            assert!(
+                registry
+                    .change_tool_root("app", denied, ToolChange::Add, &env)
+                    .is_err()
+            );
+        }
+        for file in ["java.exe", "javac.exe", "jar.exe"] {
+            fs::write(jbr.join("bin").join(file), "marker").unwrap();
+        }
+        fs::write(jbr.join("release"), "marker").unwrap();
+        assert!(registry.add(&jbr, Some("forbidden"), false, &env).is_err());
+        registry
+            .change_tool_root("app", &jbr, ToolChange::Add, &env)
+            .unwrap();
     }
 
     #[test]

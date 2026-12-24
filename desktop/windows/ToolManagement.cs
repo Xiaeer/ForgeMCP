@@ -18,6 +18,8 @@ namespace ForgeDesktop
         public string directories { get; set; }
         public string note { get; set; }
         public string confirmation { get; set; }
+        public BuildDependency[] dependencies { get; set; }
+        public string[] signals { get; set; }
     }
 
     internal sealed partial class AppWindow
@@ -104,9 +106,8 @@ namespace ForgeDesktop
                     try
                     {
                         var group = button.Tag as ToolGroup;
-                        if (environment != null && (button.CommandParameter as string) == "enable" &&
-                            environments.Contains(environment) && button.IsEnabled)
-                            await ReviewEnvironment(environment.id);
+                        if (environment != null && environments.Contains(environment) && button.IsEnabled)
+                            await ReviewEnvironment(environment.id,button.CommandParameter as string);
                         else if (group != null && toolDirectories.Contains(group.Directory))
                         {
                             if (!toggledGroups.Add(group.Directory)) toggledGroups.Remove(group.Directory);
@@ -216,8 +217,8 @@ namespace ForgeDesktop
         {
             if (String.IsNullOrEmpty(project.toolEnvironment)) return "未启用";
             if (project.toolEnvironment == "custom") return "自定义脚本";
-            var profile = environments.FirstOrDefault(item => item.id == project.toolEnvironment);
-            return profile == null ? project.toolEnvironment : profile.title;
+            return String.Join(" + ",project.toolEnvironment.Split(',').Select(id =>
+                environments.Where(e => e.id == id).Select(e => e.title).FirstOrDefault() ?? id));
         }
 
         private void DisplayEnvironment()
@@ -232,10 +233,17 @@ namespace ForgeDesktop
                 "仅影响此项目的写入型 Shell。只读命令和受控 Git 保持不变。");
             Show("DisableEnvironment",active);
             Button("DisableEnvironment").IsEnabled = !scanning;
-            Find<ItemsControl>("EnvironmentCards").ItemsSource = environments.Select(item => new {
-                Profile = item,
-                CanEnable = canSet && selected.toolEnvironment != item.id,
-                Action = selected.toolEnvironment == item.id ? "已启用" : (active ? "切换到 " : "启用 ") + item.title
+            var paths = BuildLocations();
+            Find<ItemsControl>("EnvironmentCards").ItemsSource = environments.Select(item => {
+                bool enabled = (selected.toolEnvironment ?? "").Split(',').Contains(item.id);
+                var plan = PlanBuild(item,paths,selected);
+                return new {
+                    Profile = item, Preview = plan.Preview, CanSet = canSet,
+                    Repair = enabled && plan.Grants.Count > 0 ? Visibility.Visible : Visibility.Collapsed,
+                    Combine = !enabled && active && !custom ? Visibility.Visible : Visibility.Collapsed,
+                    CanEnable = canSet && !enabled,
+                    Action = enabled ? "已启用" : (active ? "切换到 " : "启用 ") + item.title
+                };
             }).ToArray();
             Button("ImportEnvironment").IsEnabled = canSet;
             Button("ImportEnvironment").Content = custom ? "重新导入…" : "导入脚本…";
@@ -250,32 +258,43 @@ namespace ForgeDesktop
             if (picker.ShowDialog(window) == true) await ReviewEnvironment(picker.FileName);
         }
 
-        private async Task ReviewEnvironment(string value)
+        private async Task ReviewEnvironment(string value,string operation = "enable")
         {
             var project = selected;
             if (project == null || busy || scanning || !Visible("EnvironmentPage") || !Visible("ToolsPage")) return;
             bool disable = value == "off";
             var profile = environments.FirstOrDefault(item => item.id == value);
             bool builtIn = profile != null;
+            bool repair = operation == "repair";
+            bool combine = operation == "combine";
+            var plan = builtIn ? PlanBuild(profile,BuildLocations(),project) : new BuildPlan();
             string expected = disable ? null : builtIn ? profile.id : "custom";
+            if (repair) expected = project.toolEnvironment;
+            if (combine) expected = project.toolEnvironment + "," + profile.id;
             string message = disable ? "后续命令将不再加载此环境。已保存的工具数据和调试密钥会保留。" :
                 builtIn ? profile.confirmation :
                 "将保存脚本当前内容，在每次写入型命令前于沙箱中执行。脚本能修改项目文件，请确认来源可信且不含凭据。";
-            if (!disable && !String.IsNullOrEmpty(project.toolEnvironment))
+            if (!disable && !repair && !combine && !String.IsNullOrEmpty(project.toolEnvironment))
                 message += "\n将替换当前环境「" + EnvironmentName(project) + "」。";
-            var dialog = CreateDialog(window,disable ? "停用构建环境？" : builtIn ? "启用 " + profile.title + "？" : "导入构建环境脚本？",
-                message,disable ? "停用环境" : builtIn ? "确认启用" : "确认导入",project,
+            if (combine) message += "\n保留当前环境「" + EnvironmentName(project) + "」。";
+            if (plan.Grants.Count > 0) message += "\n将授予此项目以下目录及子目录的只读权限，请核对路径。";
+            if (plan.Incomplete) message += "\n仍有依赖需要处理，构建可能失败。";
+            var dialog = CreateDialog(window,disable ? "停用构建环境？" : repair ? "补齐目录权限？" : builtIn ? "启用 " + profile.title + "？" : "导入构建环境脚本？",
+                message,disable ? "停用环境" : repair ? "确认授权" : plan.Grants.Count > 0 ? "启用并授权" : builtIn ? "确认启用" : "确认导入",project,
                 disable ? "当前环境" : builtIn ? "构建环境" : "脚本文件",
-                disable ? EnvironmentName(project) : builtIn ? profile.title : value,symbol:"Terminal");
+                disable ? EnvironmentName(project) : builtIn ? profile.title + "\n" + plan.Preview : value,symbol:"Terminal");
 #if PANEL_TEST
             bool accepted = ExerciseAccessDialog(dialog);
 #else
             bool accepted = dialog.ShowDialog() == true;
 #endif
             if (!accepted || selected != project || busy || scanning || !Visible("ToolsPage") || !Visible("EnvironmentPage")) return;
-            bool saved = await Change("正在保存构建环境…",alias =>
-                Commands.Execute(install,"tools",alias,"env",value,"--project-id",project.projectId));
+            var args = new List<string>{"tools",project.alias,builtIn ? "prepare" : "env",builtIn ? expected : value};
+            args.AddRange(plan.Grants);
+            args.AddRange(new[]{"--project-id",project.projectId});
+            bool saved = await Change("正在保存构建环境…",alias => Commands.Execute(install,args.ToArray()));
             if (selected == null || selected.projectId != project.projectId) return;
+            if (plan.Grants.Count > 0) DisplayReport(null);
             DisplayEnvironment();
             if (!saved) return;
             if (selected.toolEnvironment != expected)
@@ -418,6 +437,7 @@ namespace ForgeDesktop
             var report = view.Report;
             reportLoaded = report != null;
             DisplayDirectories(report,keepScroll,view.Directories);
+            if (Visible("EnvironmentPage")) DisplayEnvironment();
             toolRows = view.Rows;
             toggledGroups.Clear();
             Text("ToolFootnote",reportLoaded ?

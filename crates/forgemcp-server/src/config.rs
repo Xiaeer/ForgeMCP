@@ -185,6 +185,23 @@ pub fn assert_safe_authorization_root(
     environment: &BTreeMap<String, String>,
     windows: bool,
 ) -> Result<()> {
+    check_root(configured_path, label, environment, windows, false)
+}
+
+pub(crate) fn assert_safe_tool_root(
+    path: &Path,
+    environment: &BTreeMap<String, String>,
+) -> Result<()> {
+    check_root(path, "Tool directory", environment, cfg!(windows), true)
+}
+
+fn check_root(
+    configured_path: &Path,
+    label: &str,
+    environment: &BTreeMap<String, String>,
+    windows: bool,
+    tool: bool,
+) -> Result<()> {
     if configured_path.parent().is_none() {
         bail!("{label} must not be a filesystem volume root.");
     }
@@ -200,25 +217,31 @@ pub fn assert_safe_authorization_root(
 
     let mut system_directories = Vec::new();
     if windows {
-        for name in [
-            "SystemRoot",
-            "windir",
-            "ProgramData",
-            "ProgramFiles",
-            "ProgramFiles(x86)",
-            "ProgramW6432",
-        ] {
+        for name in ["SystemRoot", "windir", "ProgramData"] {
             if let Some(value) = environment_directory(environment, name, true) {
                 system_directories.push(PathBuf::from(value));
             }
         }
+        let mut programs: Vec<_> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+            .into_iter()
+            .filter_map(|key| environment_directory(environment, key, true))
+            .map(PathBuf::from)
+            .collect();
         if let Some(volume) = configured_path.ancestors().last() {
-            system_directories.extend([
-                volume.join("Windows"),
+            programs.extend([
                 volume.join("Program Files"),
                 volume.join("Program Files (x86)"),
-                volume.join("ProgramData"),
             ]);
+            system_directories.extend([volume.join("Windows"), volume.join("ProgramData")]);
+        }
+        for base in programs {
+            if is_at_or_below(configured_path, &base, true)
+                && !(tool
+                    && comparable(configured_path, true) != comparable(&base, true)
+                    && crate::tool_discovery::is_build_installation(configured_path))
+            {
+                bail!("{label} must not be a system directory.");
+            }
         }
     } else {
         system_directories.extend(

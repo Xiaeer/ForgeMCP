@@ -95,6 +95,25 @@ fn real_dir(p: &Path) -> bool {
     local_path(p) && authorize_real_directory(p, "Tool directory").is_ok()
 }
 
+/// Allow a specific installed tool as an explicit setup root. This is
+/// narrower than granting its IDE, vendor folder or Program Files.
+pub(crate) fn is_build_installation(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if name == "nodejs" {
+        return executable(&path.join("node.exe")) && executable(&path.join("npm.cmd"));
+    }
+    (name.starts_with("jdk") || name == "jbr" || name.starts_with("jbrsdk"))
+        && real_dir(&runtime_compatible_path(&path.join("bin")))
+        && executable(&path.join("release"))
+        && ["java.exe", "javac.exe", "jar.exe"]
+            .iter()
+            .all(|file| executable(&path.join("bin").join(file)))
+}
+
 fn executable(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|meta| meta.is_file())
         && forgemcp_platform::open_read_no_follow(p)
@@ -532,13 +551,7 @@ impl SearchScope<'_> {
             return ("system", root);
         }
         let allowed = validate_manual_root(dir, &self.environment).is_ok()
-            && crate::config::assert_safe_authorization_root(
-                dir,
-                "Tool directory",
-                &self.environment,
-                cfg!(windows),
-            )
-            .is_ok();
+            && crate::config::assert_safe_tool_root(dir, &self.environment).is_ok();
         (
             if allowed { "pending" } else { "host-only" },
             dir.to_owned(),

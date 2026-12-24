@@ -428,7 +428,7 @@ class Verbose {
   Write-Host 'PASS two similar project names, fresh processes, path-bound probes, revocation and restoration'
 }
 
-function Start-AcceptanceCore {
+function Start-AcceptanceCore([string]$FixturePrograms) {
   $psi = [Diagnostics.ProcessStartInfo]::new()
   $psi.FileName = $controller
   foreach ($arg in @('serve','--data-root',$data,'--max-access','sandboxed-exec','--log-level','error','--log-file','-')) {
@@ -444,6 +444,9 @@ function Start-AcceptanceCore {
   $psi.StandardOutputEncoding = $utf8
   $psi.StandardErrorEncoding = $utf8
   $psi.Environment["FORGEMCP_PRIVATE_SENTINEL"] = 'do-not-inherit'
+  if ($FixturePrograms) {
+    foreach ($key in @('ProgramFiles','ProgramW6432','ProgramFiles(x86)')) { $psi.Environment[$key] = $FixturePrograms }
+  }
   $script:Core = [Diagnostics.Process]::Start($psi)
   $script:Stderr = $script:Core.StandardError.ReadToEndAsync()
 }
@@ -476,6 +479,53 @@ Write-Output 'isolated'
     Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Command $absent) 'profile revoked'
   } finally { Stop-AcceptanceCore }
   Write-Host 'PASS tool environment isolation, local snapshot and revocation'
+}
+
+function Test-BuildProfiles {
+  # Use file markers only. No installed IDE, package manager or cache.
+  $fixture = Join-Path $lab 'profile inputs'
+  $programs = Join-Path $fixture 'programs'
+  $android = Join-Path $programs 'Android'
+  $jbr = Join-Path $android 'Android Studio\jbr'
+  $jdk = Join-Path $fixture 'explicit jdk'
+  $sdk = Join-Path $fixture 'sdk'
+  $dist = Join-Path $fixture 'wrapper\dists'
+  $store = Join-Path $dist 'gradle-9.6.1-bin\4ticwg1pgcbps2hj28r8so764'
+  $cache = Join-Path $fixture 'caches'
+  $node = Join-Path $fixture 'node'
+  $npm = Join-Path $fixture 'npm-cache'
+  $work = Join-Path $repo 'profile-check'
+  foreach ($dir in @("$work\gradle\wrapper","$work\web","$jbr\bin","$jdk\bin","$sdk\platforms",
+      "$sdk\build-tools\36.0.0","$store\gradle-9.6.1\bin","$cache\modules-2",$node,"$npm\_cacache")) {
+    [void][IO.Directory]::CreateDirectory($dir)
+  }
+  foreach ($file in @("$work\gradlew.bat","$work\web\package.json","$jbr\bin\java.exe","$jbr\bin\javac.exe",
+      "$jdk\bin\java.exe","$jdk\bin\javac.exe","$sdk\build-tools\36.0.0\aapt2.exe","$store\gradle-9.6.1-bin.zip.ok",
+      "$store\gradle-9.6.1\bin\gradle.bat","$node\node.exe","$node\npm.cmd")) { [IO.File]::WriteAllText($file,'marker') }
+  foreach ($root in @($jdk,$jbr)) { [IO.File]::WriteAllText("$root\release",'JAVA_VERSION="21"') }
+  [IO.File]::WriteAllText("$work\gradle\wrapper\gradle-wrapper.properties",'distributionUrl=https://services.gradle.org/distributions/gradle-9.6.1-bin.zip')
+  $grants = @($android,$sdk,$dist,$cache,$node,$npm)
+  $null = Invoke-ProjectCommand (@('tools','alpha','prepare','android-gradle,node-npm') + $grants)
+  try {
+    Start-AcceptanceCore $programs
+    $probe = 'Write-Output $env:JAVA_HOME'
+    $result = Invoke-AcceptanceShell -Write -Cwd profile-check -Command $probe
+    Assert-ExitSuccess $result 'Android Studio JBR through a granted parent'
+    Assert-Acceptance ($result.stdout.Trim() -eq $jbr) 'nested JBR selected'
+    $null = Invoke-ProjectCommand @('tools','alpha','add',$jdk)
+    $result = Invoke-AcceptanceShell -Write -Cwd profile-check -Command $probe
+    Assert-ExitSuccess $result 'explicit JDK and nested JBR'
+    Assert-Acceptance ($result.stdout.Trim() -eq $jdk) 'explicit JDK takes precedence'
+    $result = Invoke-AcceptanceShell -Write -Cwd 'profile-check/web' -Command 'if ($env:JAVA_HOME -or $env:npm_config_offline -ne "true") { exit 4 }; Write-Output $env:npm_config_cache'
+    Assert-ExitSuccess $result 'independent npm initialization'
+    Assert-Acceptance ($result.stdout.Trim() -eq $npm) 'correct read-only cache'
+    foreach ($root in @($jdk,$android)) { $null = Invoke-ProjectCommand @('tools','alpha','remove',$root) }
+    $rejected = Invoke-AcceptanceShell -Write -Cwd profile-check -Command $probe
+    Assert-Acceptance ($rejected.exitCode -ne 0 -and $rejected.stderr -match 'No accessible JDK') 'revocation prevents JBR fallback'
+    $null = Invoke-ProjectCommand @('tools','alpha','env','off')
+    foreach ($root in $grants | Where-Object { $_ -ne $android }) { $null = Invoke-ProjectCommand @('tools','alpha','remove',$root) }
+  } finally { Stop-AcceptanceCore }
+  Write-Host 'PASS MXC profile initialization with synthetic nested JBR, explicit JDK, revocation and offline npm markers'
 }
 
 function Test-AndroidBuild([string]$Work, [string]$Command) {
@@ -904,6 +954,7 @@ edition = "2024"
   Assert-Acceptance ($projects.Count -eq 2 -and $projects[0].shellState -eq 'ready') 'registry'
   if (-not $Benchmark) {
     Test-ToolEnvironment
+    Test-BuildProfiles
     Test-ProjectToolGrants
   }
   try { Test-Gateway } finally { Stop-AcceptanceCore }

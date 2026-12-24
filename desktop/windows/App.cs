@@ -160,7 +160,8 @@ namespace ForgeDesktop
                 {
                     var combo = Keyboard.FocusedElement as ComboBox;
                     if ((combo != null && combo.IsDropDownOpen) || Keyboard.FocusedElement is ComboBoxItem) return;
-                    if (Visible("ToolsPage")) BackFromTools();
+                    if (Visible("BuildSheet")) CloseBuildPaths();
+                    else if (Visible("ToolsPage")) BackFromTools();
                     else CloseSheet();
                     e.Handled = true;
                 }
@@ -323,7 +324,8 @@ namespace ForgeDesktop
             foreach (var page in new[] {"Projects","Connections","Health"})
                 Click(page + "Nav", () => Navigate(page));
             Click("CloseNotice", () => Show("Notice", false));
-            Click("CloseSheet", CloseSheet);
+            Click("CloseSheet", () => { if (Visible("BuildSheet")) CloseBuildPaths(); else CloseSheet(); });
+            BindBuildPaths();
             foreach (ConnectionPage page in Enum.GetValues(typeof(ConnectionPage)))
                 Click(page + "Tab", () => SwitchConnection(page));
             Click("ChooseFirst", AddProject);
@@ -449,10 +451,12 @@ namespace ForgeDesktop
             Show("ProjectPane",true);
             Show("ToolsPage",false);
             Show("AddSheet", adding);
+            Show("BuildSheet",false);
             Find<ScrollViewer>("ProjectPaneScroll").ScrollToTop();
             Show("ManageSheet", !adding);
             Text("SheetError","");
             Text("SheetTitle",title);
+            if (adding) ShowBuildChoices();
         }
 
         private void CloseSheet()
@@ -504,6 +508,7 @@ namespace ForgeDesktop
             bool enable = Find<CheckBox>("AllowShell").IsChecked == true;
             string original = projects.Any(p => p.alias == name) ? name : null;
             var args = new List<string> {"add", path, "--alias",name};
+            AddBuildArguments(args);
             if (enable) args.Add("--enable-shell");
             Busy(true, enable ? "正在验证项目并启动 MXC…" : "正在添加项目…");
             try

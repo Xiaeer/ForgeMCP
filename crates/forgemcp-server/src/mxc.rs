@@ -74,7 +74,7 @@ pub(crate) fn configuration(
         tool_setup: record
             .tool_environment
             .as_ref()
-            .map(|setup| setup.script().map(str::to_owned))
+            .map(|setup| setup.script())
             .transpose()?,
         tool_roots: {
             let project = record.clone();

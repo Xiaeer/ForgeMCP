@@ -436,6 +436,76 @@ namespace ForgeDesktop
             return button;
         }
 
+        private async Task TestBuildLocations(string lab)
+        {
+            string root = Path.Combine(lab,"build locations");
+            string project = Path.Combine(root,"new app");
+            Directory.CreateDirectory(Path.Combine(project,"android"));
+            File.WriteAllText(Path.Combine(project,"package.json"),"{}");
+            EditBuildPaths("list");
+            foreach (var dep in Dependencies())
+            {
+                string path = Path.Combine(root,dep.key);
+                foreach (string marker in dep.markers)
+                {
+                    string entry = Path.Combine(path,marker);
+                    if (marker.EndsWith("\\")) Directory.CreateDirectory(entry);
+                    else {
+                        Directory.CreateDirectory(Path.GetDirectoryName(entry));
+                        File.WriteAllText(entry,"fixture");
+                    }
+                }
+                buildEditors[dep.key].Items.Add(path);
+                buildEditors[dep.key].SelectedItem = path;
+                if (dep.key == "jdk")
+                {
+                    string studio = Path.Combine(root,@"Programs\Android\Android Studio\jbr");
+                    Directory.CreateDirectory(Path.Combine(studio,"bin"));
+                    foreach (string marker in dep.markers) File.WriteAllText(Path.Combine(studio,marker),"fixture");
+                    var detected = dep.Discover(h => h.Replace("%ProgramFiles%",Path.Combine(root,"Programs")),
+                        Path.Combine(path,"bin") + ";" + Path.Combine(studio,"bin")).ToArray();
+                    Check(detected.SequenceEqual(new[]{studio,path}),"Android Studio and PATH JDK deduplicated");
+                }
+            }
+            SaveBuildLocations();
+            Check(!Visible("Shade") && projects.Length == 0,"save paths never registers a project");
+            Sheet(true,"添加项目");
+            Box("ProjectPath").Text = project;
+            Box("Alias").Text = "build-test";
+            Find<CheckBox>("AllowShell").IsChecked = false;
+            var choices = Find<StackPanel>("BuildChoices").Children.OfType<CheckBox>().ToArray();
+            Check(choices.Length >= 2 && choices.All(c => c.IsChecked == false && c.Content.ToString().Contains("检测到")),
+                "recommendations do not grant");
+            foreach (var c in choices) c.IsChecked = true;
+            Check(!addPlan.Incomplete && addPlan.Grants.Count == 6 && !addPlan.Grants.Contains(Path.Combine(root,"gradle")),
+                "narrow cache grants and combined profiles\n" + addPlan.Preview);
+            EditBuildPaths("add");
+            CloseBuildPaths();
+            Check(addPlan.Grants.Count == 6 && Visible("AddSheet"),"preserve add preview after editing defaults");
+            await Register();
+            var fixture = projects.Single(p => p.alias == "build-test");
+            Check(fixture.Disabled && fixture.toolRoots.Length == 6 && fixture.toolEnvironment == "android-gradle,node-npm",
+                "add and authorize together without enabling shell");
+            var android = environments.Single(e => e.id == "android-gradle");
+            string jdk = Path.Combine(root,"jdk");
+            Commands.Execute(install,"tools",fixture.alias,"remove",jdk);
+            await ReadProjects();
+            var plan = PlanBuild(android,BuildLocations(),projects.Single());
+            Check(plan.Incomplete && plan.Grants.Count == 0 && plan.Preview.Contains("已禁止"),"respect exclusions");
+            Commands.Execute(install,"tools",fixture.alias,"restore",jdk);
+            await ReadProjects();
+            await OpenTools(projects.Single(),false,true);
+            accessDialogChoice = "Accept";
+            try { await ReviewEnvironment("android-gradle","repair"); }
+            finally { accessDialogChoice = "Cancel"; }
+            Check(selected.toolRoots.Length == 6 && selected.toolEnvironment == fixture.toolEnvironment,"repair preserves both environments");
+            CloseSheet();
+            Commands.Execute(install,"remove",fixture.alias,"--confirm","--project-id",fixture.projectId);
+            await ReadProjects();
+            Check(PanelPreferences.SaveBuildPaths(install.Home,"{}"),"clear fixture choices");
+            Console.WriteLine("PASS reusable build paths, multi-profile add, blocked grant and one-step repair");
+        }
+
         private async Task TestSavedEnvironment(string lab)
         {
             Action<string> click = name => Button(name).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
@@ -1407,6 +1477,15 @@ namespace ForgeDesktop
                 await preview.TestToolViews();
                 preview.TestDialogs();
                 if (args.Length == 1 && args[0] == "--preview-tools") return;
+                if (args.Length == 0 || (args.Length == 1 && args[0] == "--build-environments"))
+                {
+                    var fixture = new Installation(Path.Combine(lab,"build-panel"),programs);
+                    fixture.Install(false);
+                    var buildPanel = new AppWindow(fixture,false);
+                    await buildPanel.ReadProjects();
+                    await buildPanel.TestBuildLocations(lab);
+                    if (args.Length == 1) return;
+                }
                 await TestPanelLifetime(name);
                 if (args.Length == 1 && args[0] == "--tray-only") return;
                 var setup = new AppWindow(paths,true);
@@ -1658,9 +1737,16 @@ namespace ForgeDesktop
             }
             finally
             {
-                if (String.Equals(Path.GetDirectoryName(lab),parent,StringComparison.OrdinalIgnoreCase) &&
-                    Path.GetFileName(lab) == name && (File.GetAttributes(lab) & FileAttributes.ReparsePoint)==0)
-                    Directory.Delete(lab,true);
+                // A tray fixture can exit before Windows releases the last
+                // mapped helper image. Keep the same private target checks.
+                for (int retry = 0; Directory.Exists(lab) && retry < 6; retry++)
+                {
+                    if (!String.Equals(Path.GetDirectoryName(lab),parent,StringComparison.OrdinalIgnoreCase) ||
+                        Path.GetFileName(lab) != name || (File.GetAttributes(lab) & FileAttributes.ReparsePoint)!=0)
+                        throw new IOException("Unexpected panel test directory.");
+                    try { Directory.Delete(lab,true); break; }
+                    catch (UnauthorizedAccessException) { if (retry == 5) throw; Thread.Sleep(100 << retry); }
+                }
             }
         }
     }

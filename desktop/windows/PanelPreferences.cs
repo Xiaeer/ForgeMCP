@@ -16,6 +16,11 @@ namespace ForgeDesktop
         public const string DefaultPort = "41746";
         private const string GeminiFile = "gemini.address";
         private const string CloseFile = "panel.close";
+        public static string BuildPaths(string home) { return Read(home,"build.paths"); }
+        public static bool SaveBuildPaths(string home, string json)
+        {
+            return Encoding.UTF8.GetByteCount(json) <= 7168 && Write(home,"build.paths",json);
+        }
 
         private static string CheckedPath(string home, string name)
         {

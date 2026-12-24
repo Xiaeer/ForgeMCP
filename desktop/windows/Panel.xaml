@@ -1312,6 +1312,7 @@
           <DockPanel x:Name="ProjectsPage">
             <DockPanel DockPanel.Dock="Top" Margin="0,0,0,16">
               <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
+                <Button x:Name="BuildDefaults" Content="构建环境" Margin="0,0,9,0" Height="38" ToolTip="管理本机通用的构建工具位置"/>
                 <Button x:Name="Refresh" Width="38" Height="38" Padding="0" ToolTip="刷新项目" AutomationProperties.Name="刷新项目">
                   <Viewbox Width="17" Height="17">
                     <Canvas Width="24" Height="24">
@@ -1894,6 +1895,14 @@
           </TextBlock>
           <ScrollViewer x:Name="ProjectPaneScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <Grid Margin="0,0,6,0">
+              <StackPanel x:Name="BuildSheet" Visibility="Collapsed">
+                <TextBlock Style="{StaticResource Caption}" Text="保存的路径供本机各项目选择。已有授权保持不变。Gradle 请选择用户目录，只会申请缓存和 Wrapper 两个子目录。"/>
+                <StackPanel x:Name="BuildPaths"/>
+                <WrapPanel HorizontalAlignment="Right" Margin="0,18,0,0">
+                  <Button x:Name="DetectBuildPaths" Content="重新检测" Margin="0,0,8,0"/>
+                  <Button x:Name="SaveBuildPaths" Content="保存配置" Style="{StaticResource Primary}"/>
+                </WrapPanel>
+              </StackPanel>
               <StackPanel x:Name="AddSheet">
                 <TextBlock Text="项目文件夹" Style="{StaticResource Field}" Margin="0,2,0,6"/>
                 <DockPanel>
@@ -1912,6 +1921,12 @@
                     <TextBlock x:Name="AllowHint" Margin="30,5,0,0" Style="{StaticResource Caption}"/>
                   </StackPanel>
                 </Border>
+                <DockPanel Margin="0,16,0,6">
+                  <Button x:Name="AddBuildPaths" DockPanel.Dock="Right" Content="配置工具位置" MinHeight="30" Padding="10,4"/>
+                  <TextBlock Style="{StaticResource H2}" Text="构建环境" VerticalAlignment="Center"/>
+                </DockPanel>
+                <StackPanel x:Name="BuildChoices"/>
+                <TextBlock x:Name="BuildPreview" Style="{StaticResource Caption}" Margin="0,6,0,0" TextWrapping="Wrap"/>
                 <Button x:Name="Register" Style="{StaticResource Primary}" Content="确认添加" Margin="0,20,0,0" HorizontalAlignment="Right" MinWidth="112"/>
               </StackPanel>
               <StackPanel x:Name="ManageSheet">
@@ -2184,6 +2199,10 @@
                     <TextBlock x:Name="EnvironmentHint" Style="{StaticResource Caption}" Margin="0,4,0,0"/>
                   </StackPanel>
                 </DockPanel>
+                <WrapPanel Margin="0,0,0,12">
+                  <Button x:Name="EditBuildPaths" Content="配置工具位置" Margin="0,0,8,0"/>
+                  <Button x:Name="RefreshBuildPaths" Content="重新检测"/>
+                </WrapPanel>
                 <ItemsControl x:Name="EnvironmentCards">
                   <ItemsControl.ItemTemplate>
                     <DataTemplate>
@@ -2202,9 +2221,14 @@
                               <StackPanel>
                                 <TextBlock Text="需要只读授权的目录" Foreground="{StaticResource Ink}" FontWeight="SemiBold" FontSize="13"/>
                                 <TextBlock Style="{StaticResource Caption}" Margin="0,3,0,0" Text="{Binding Profile.directories}"/>
+                                <TextBlock Style="{StaticResource Caption}" Margin="0,6,0,0" Text="{Binding Preview}" TextWrapping="Wrap"/>
                               </StackPanel>
                             </DockPanel>
                           </Border>
+                          <WrapPanel>
+                            <Button Content="一键补齐目录权限" CommandParameter="repair" Tag="{Binding Profile}" Visibility="{Binding Repair}" IsEnabled="{Binding CanSet}" Margin="0,10,8,0"/>
+                            <Button Content="与当前环境同时启用" CommandParameter="combine" Tag="{Binding Profile}" Visibility="{Binding Combine}" IsEnabled="{Binding CanSet}" Margin="0,10,8,0"/>
+                          </WrapPanel>
                           <TextBlock Style="{StaticResource Caption}" Margin="0,11,0,0" Text="{Binding Profile.note}"/>
                         </StackPanel>
                       </Border>

@@ -110,12 +110,14 @@ Windows x64 本地多项目 MCP 服务器与桌面管理面板。把本机代码
 
 ### 项目构建环境
 
-在面板打开 **项目管理 → 管理 → 构建环境**，也可以从 **项目工具 → 构建环境** 进入。面板列出当前版本提供的内置环境。每个项目默认关闭，可以选择一个内置环境或导入一份自定义脚本，仅写入型 Shell 加载已保存的环境。
+在 **项目管理 → 构建环境** 配置本机通用的工具位置。工具位置按当前 Windows 用户保存，各项目的目录授权彼此独立。重新检测可从环境变量、PATH 和常见安装目录查找候选项。有多个 JDK 时可选 Android Studio 自带的 `jbr`，也可以浏览选择其他 JDK 根目录。
 
-1. 点击 **查看目录权限**，核对 JDK 根目录、Android SDK 根目录，以及 Gradle 用户目录下的 `wrapper\dists` 和 `caches`。缓存须包含 Wrapper 指定的已解压发行包和全部离线依赖。已授权整个 Gradle 用户目录时无需重复添加，但该目录可能含有凭据，建议只授权前述两个子目录。
-2. 返回 **构建环境**，点击 **启用 Android Gradle**，核对项目后点击 **确认启用**。页面显示 **当前构建环境 · Android Gradle** 即已保存。项目 Shell 停用时可以预先配置，启用 Shell 后生效。
+1. **添加项目** 时勾选所需环境，检查待授权的完整路径后点击 **添加项目并授权**。可同时选择 Android Gradle 和 Node.js / npm。项目特征只用于推荐，Shell 需单独勾选。
+2. **已有项目** 从 **管理 → 构建环境** 或 **项目工具 → 构建环境** 进入。启用时可一起授权，已启用的环境可点 **一键补齐目录权限**。已禁止项需在 **目录权限** 中手动解除。更改本机默认值不会替换项目已授权的 JDK。
 
-之后将写入型 Shell 的 `cwd` 设为 `gradlew.bat` 所在的项目相对目录，执行 `.\gradlew.bat --offline :app:assembleOnline`，任务名按实际变体选择。调试密钥由 Android 工具在项目独享目录生成，可能与原有 APK 的签名不同。无需授权宿主的 `.android`。
+Android 需要 JDK、Android SDK 和 Gradle 用户目录下的 `wrapper\dists`、`caches`。只申请这两个缓存子目录，已有的整个 Gradle 用户目录授权仍可使用。将写入型 Shell 的 `cwd` 设为 `gradlew.bat` 所在目录，执行 `.\gradlew.bat --offline :app:assembleOnline`，任务名按实际变体选择。需备好对应的已解压发行包和离线依赖。项目独享的调试密钥可能与原 APK 不同，无需授权宿主的 `.android`。
+
+网页项目将 `cwd` 设为包含 `package.json` 的目录。使用已授权的 Node.js 安装目录和专用 npm 离线缓存。有锁文件时可在干净的工作副本中运行 `npm ci --offline --include=dev`，再运行 `npm run build`。`npm ci` 会先删除已有的 `node_modules`。目录预检无法保证缓存中含有所有依赖，缺包时需另行准备。
 
 Windows 推荐使用已验证的 JBRSDK 25.0.5.1。JDK 24 及以上会在沙箱内加载临时 Java agent，处理签名锁和 JAR 的真实路径解析。它依赖 JDK 内部实现，不修改已安装的 JDK。
 

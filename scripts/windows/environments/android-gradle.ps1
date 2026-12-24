@@ -2,7 +2,8 @@
 # host's Gradle properties, init scripts, Android settings or signing keys.
 $props = Join-Path $PWD.Path 'gradle\wrapper\gradle-wrapper.properties'
 if (![IO.File]::Exists($props) -or ![IO.File]::Exists("$PWD\gradlew.bat")) { return }
-$roots = @($env:FORGEMCP_TOOL_ROOTS | ConvertFrom-Json)
+# Windows PowerShell 5.1 emits the whole array as one pipeline object.
+$roots = $env:FORGEMCP_TOOL_ROOTS | ConvertFrom-Json
 function Find-ToolRoot([string]$Label, [string[]]$Markers) {
     $candidates = @(foreach ($root in $roots) {
         $valid = $true
@@ -26,7 +27,27 @@ if ($gradleHomes.Count -eq 1) {
     $env:GRADLE_RO_DEP_CACHE = Find-ToolRoot 'Gradle cache' @('modules-2')
 }
 $env:ANDROID_HOME = Find-ToolRoot 'Android SDK' @('build-tools','platforms')
-$env:JAVA_HOME = Find-ToolRoot 'JDK' @('bin\javac.exe','bin\java.exe')
+function Test-JdkRoot([string]$Root) {
+    return [IO.File]::Exists("$Root\bin\java.exe") -and [IO.File]::Exists("$Root\bin\javac.exe") -and [IO.File]::Exists("$Root\release")
+}
+# System access can cover the IDE without listing its nested JBR in
+# FORGEMCP_TOOL_ROOTS. Only probe locations visible inside MXC.
+$jdks = @($roots | Where-Object { Test-JdkRoot $_ })
+if (!$jdks.Count) {
+    $programs = @($env:ProgramFiles, [Environment]::GetEnvironmentVariable('ProgramFiles(x86)'), $env:ProgramW6432) | Where-Object { $_ }
+    $candidates = foreach ($base in $programs) {
+        "$base\Android\Android Studio\jbr"
+        foreach ($entry in $env:PATH.Split(';')) {
+            if ($entry.StartsWith("$base\", [StringComparison]::OrdinalIgnoreCase) -and $entry -match '\\jbr\\bin\\?$') {
+                [IO.Path]::GetDirectoryName($entry.TrimEnd('\'))
+            }
+        }
+    }
+    $jdks = @($candidates | Sort-Object -Unique | Where-Object { Test-JdkRoot $_ })
+}
+if (!$jdks.Count) { throw 'No accessible JDK. Select a JDK or Android Studio jbr root in Build Environments.' }
+if ($jdks.Count -gt 1) { throw 'Multiple JDKs found. Keep one JDK root authorized for this project.' }
+$env:JAVA_HOME = $jdks[0]
 $env:ANDROID_USER_HOME = Join-Path $env:FORGEMCP_TOOL_HOME 'android'
 [void][IO.Directory]::CreateDirectory($env:ANDROID_USER_HOME)
 $env:PATH = "$env:JAVA_HOME\bin;$env:PATH"

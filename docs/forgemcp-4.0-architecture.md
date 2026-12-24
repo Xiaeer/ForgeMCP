@@ -193,9 +193,13 @@ Core 在一次只读 MXC 查询中使用 `Get-Command -CommandType Application -
 
 ### 项目构建环境
 
-桌面面板从 **项目管理 → 管理 → 构建环境** 或 **项目工具 → 构建环境** 进入。用户可以启用 Android Gradle、导入或替换自定义脚本、停用环境，并跳转到目录权限页。确认后，面板携带项目 UUID 调用本机管理命令并重新读取环境名称。取消不写入任何配置。保存环境不会授予新目录或启用 Shell，也不会运行脚本或验证实际构建。
+本节描述当前实现。按环境分类、多版本工具清单、项目独立选择和默认值继承规则见[构建环境设计方案](build-environment-design.md)。
 
-本机 `project tools <alias> env <内置标识>|<setup.ps1>|off` 为一个项目选择一种环境。旧登记和新项目默认关闭。`project show` 和 `project list --json` 显示环境标识。导入自定义脚本时只保存当时的 UTF-8 内容（限 16 KiB），后续修改需要重新导入。脚本可以执行命令，只导入审核过的文件，勿包含凭据。项目内的同名文件不会自动运行。启用后旧版 Core 可能无法读取新字段，降级前先停用。
+**项目管理 → 构建环境** 将本机路径偏好用当前用户 DPAPI 加密保存在 `preferences/build.paths`。探测只使用内置定义声明的环境变量、常见路径、PATH 和标志文件。项目中的 `gradlew.bat`、`android`、`package.json` 等只影响推荐，不提供授权路径。确认前面板逐项展示目录。保存本机偏好不会更新任何项目。已有项目优先保留已授权的工具位置，遇到重复 JDK 需先整理授权。
+
+添加项目可携带 `--environment android-gradle,node-npm` 和多个 `--tool-root <绝对目录>`。已有项目用 `project tools <alias> prepare <内置标识列表> [目录...] --project-id <UUID>` 在一次登记写入中同时保存环境、补充只读目录。每个新增目录都经过手动授权检查，遇到禁止、重叠或无效路径会拒绝整批变更。Shell 仍需单独选择并通过 MXC 验证。`Program Files` 下只允许为符合文件检查的具体 JDK、JBR 或 nodejs 工具目录添加显式授权。项目根目录限制不变，显式授权不会连带新增其上级的产品授权。
+
+`project tools <alias> env <内置标识>|<setup.ps1>|off` 仅变更环境。单一内置环境沿用原标识，多项用逗号连接，在同一个写入型 Shell 中按顺序独立执行，初始化脚本合计最多 16 KiB。自定义脚本独占该设置，仅保存导入时的 UTF-8 快照。不要导入含凭据或未经审核的脚本。停用或切换环境保留只读授权，如需撤销请到目录权限页。降级到不支持新标识的版本前先停用环境。
 
 Core 编译时嵌入[内置环境清单](../crates/forgemcp-server/src/project_registry/environments.rs)和对应脚本。内置环境在项目登记中只保存稳定标识（如 `android-gradle`）。Core 拒绝未知标识。普通 `project list --json` 保持项目数组格式。面板使用 `project list --json --include-environments` 同时读取 `projects` 和 `environments`，按清单顺序生成卡片、切换按钮与确认提示。清单只返回展示信息，不返回初始化脚本。此接口仅供本机管理使用。
 
@@ -209,7 +213,9 @@ Core 编译时嵌入[内置环境清单](../crates/forgemcp-server/src/project_r
 
 停用环境后保留工具数据，写入型 Shell 不再获得其访问权。重新启用可继续使用。删除项目登记时一并清除，包括此处生成的调试密钥。切换环境和撤销工具授权不会删除已复制的数据。勿在工具数据中存放发布密钥。
 
-内置的 [Android Gradle 配置](../scripts/windows/environments/android-gradle.ps1) 在起始工作目录同时有 `gradlew.bat` 和 `gradle/wrapper/gradle-wrapper.properties` 时生效。根据授权目录内容选择唯一的 JDK、Android SDK 和离线缓存，使用已安装的最高稳定版 Build Tools 中的 AAPT2。支持标准 HTTPS 发行包 URL 和默认 Wrapper 缓存布局。每次将匹配的已解压发行包和完成标志复制到临时 Gradle 用户目录，锁和构建临时文件留在沙箱内。依赖从只读缓存解析，不自动加载宿主初始化脚本和用户属性。缺少离线依赖时构建仍会失败。
+内置的 [Android Gradle 配置](../scripts/windows/environments/android-gradle.ps1) 在起始工作目录同时有 `gradlew.bat` 和 `gradle/wrapper/gradle-wrapper.properties` 时生效。优先查找工具根目录中的 JDK。找不到时，在 MXC 内检查已可读的 Android Studio 默认 `jbr` 和系统安装目录下 PATH 中的 `jbr\bin`，遇到多个候选会停止并提示选择。系统程序目录与 `FORGEMCP_TOOL_ROOTS` 独立，探测不会增加访问权限。选用最高稳定版 Build Tools 的 AAPT2。匹配 Wrapper URL 的解压发行包和完成标志会复制到临时 Gradle 用户目录。依赖从只读缓存解析，不自动加载宿主初始化脚本和用户属性。
+
+[Node.js / npm 配置](../scripts/windows/environments/node-npm.ps1) 在起始目录有 `package.json` 时生效。选择包含 `node.exe`、`npm.cmd` 的工具根以及包含 `_cacache` 的专用只读缓存。设置 npm 离线模式，日志写入临时目录，prefix 使用项目独享目录。缺少依赖、缓存需要写入或安装脚本需要联网时仍可能失败。
 
 本配置将 Java 的 `user.home` 指向本次临时目录，单独设置持久的 `ANDROID_USER_HOME`。JBR 使用 `-Djbr.java.io.use.nio=false`。Kotlin 默认在 Gradle 进程内编译，避免依赖额外的守护进程。Java 编译器、签名配置与签名校验仍由项目和插件选择。
 

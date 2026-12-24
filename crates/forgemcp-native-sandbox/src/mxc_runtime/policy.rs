@@ -255,7 +255,9 @@ impl RuntimeConfig {
             if !(builtin || approved || installed.is_some()) || !real_directory(&entry) {
                 continue;
             }
-            if let Some(root) = installed {
+            // An explicit nested installation (e.g. Android Studio\jbr)
+            // must not introduce a recursive grant on its vendor directory.
+            if let Some(root) = installed.filter(|_| !approved) {
                 if blocked(&root)
                     || paths_overlap(&root, &project_root.path)
                     || paths_overlap(&root, &scratch_root)
