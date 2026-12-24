@@ -135,9 +135,10 @@ namespace ForgeDesktop
                     var markers = dep.markers.Where(m => child.Length == 0 || m.StartsWith(child+"\\",StringComparison.Ordinal)).ToArray();
                     if (child.Length != 0)
                     {
-                        // Previous versions allowed the two caches to live in
-                        // different locations. Preserve either existing grant.
-                        string saved = granted.FirstOrDefault(p => p.EndsWith("\\" + Path.GetFileName(child),StringComparison.OrdinalIgnoreCase)
+                        // Preserve legacy standalone Gradle dists grants. Other
+                        // caches need the entire suffix, not just "download".
+                        string suffix = dep.key == "gradle" ? Path.GetFileName(child) : child;
+                        string saved = granted.FirstOrDefault(p => p.EndsWith("\\" + suffix,StringComparison.OrdinalIgnoreCase)
                             && markers.All(m => BuildDependency.Present(p,m.Substring(child.Length).TrimStart('\\'))));
                         if (saved != null) path = saved;
                     }

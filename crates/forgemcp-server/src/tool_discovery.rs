@@ -106,6 +106,13 @@ pub(crate) fn is_build_installation(path: &Path) -> bool {
     if name == "nodejs" {
         return executable(&path.join("node.exe")) && executable(&path.join("npm.cmd"));
     }
+    if name == "go" {
+        return ["bin", "src/runtime", "pkg/tool"]
+            .iter()
+            .all(|dir| real_dir(&runtime_compatible_path(&path.join(dir))))
+            && executable(&path.join("VERSION"))
+            && executable(&path.join("bin").join("go.exe"));
+    }
     (name.starts_with("jdk") || name == "jbr" || name.starts_with("jbrsdk"))
         && real_dir(&runtime_compatible_path(&path.join("bin")))
         && executable(&path.join("release"))

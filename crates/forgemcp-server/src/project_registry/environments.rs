@@ -94,10 +94,10 @@ pub(super) const CATALOG: &[Definition] = &[
             r"web\package.json",
             r"frontend\package.json",
         ],
-        description: "在含 package.json 的目录启动写入型 Shell，使用已授权的 Node.js 和离线 npm 缓存。",
+        description: "在含 package.json 的目录启动写入型 Shell，使用已授权的 Node.js 和离线 npm 缓存。Vite 6.1 至 7 的常规生产构建使用 runner 加载 TypeScript 或 ESM 配置。",
         directories: "含 node.exe、npm.cmd 的安装目录和含 _cacache 的专用 npm 缓存目录。",
         note: "仅限离线安装。缺少锁文件指定的包时需另行准备缓存。请勿授权含凭据的目录。",
-        confirmation: "npm 使用离线模式。请核对只读缓存范围，确认其中没有私有数据。",
+        confirmation: "npm 使用离线模式。Vite 构建兼容脚本通过 NODE_OPTIONS 在本次沙箱内加载。请核对只读缓存范围，确认其中没有私有数据。",
         dependencies: &[
             Dependency {
                 key: "node",
@@ -117,6 +117,42 @@ pub(super) const CATALOG: &[Definition] = &[
             },
         ],
         script: include_str!("../../../../scripts/windows/environments/node-npm.ps1"),
+    },
+    Definition {
+        id: "go",
+        title: "Go",
+        signals: &["go.mod", "go.work", r"server\go.mod", r"backend\go.mod"],
+        description: "在含 go.mod 或 go.work 的目录启动写入型 Shell，使用本地 Go 工具链离线编译和测试。",
+        directories: r"Go 安装目录和 Go 模块缓存（GOMODCACHE）下的 cache\download 子目录。",
+        note: "缺包时请在可信环境中用 go mod download 补齐缓存，并保留 go.sum。仅用标准库或已备齐 vendor 时可不授权缓存。",
+        confirmation: "Go 工具链和模块下载缓存只读。缓存可能含私有模块源码，请核对授权范围。解压的模块和编译缓存由此项目单独保存。",
+        dependencies: &[
+            Dependency {
+                key: "goroot",
+                label: "Go 安装目录（GOROOT）",
+                hints: &[
+                    "%GOROOT%",
+                    r"%ProgramFiles%\Go",
+                    r"%LOCALAPPDATA%\Programs\Go",
+                ],
+                markers: &[r"bin\go.exe", "VERSION", r"src\runtime\", r"pkg\tool\"],
+                path_parent: Some("bin"),
+                grants: &[""],
+            },
+            Dependency {
+                key: "gomodcache",
+                label: "Go 模块缓存（GOMODCACHE）",
+                hints: &[
+                    "%GOMODCACHE%",
+                    r"%GOPATH%\pkg\mod",
+                    r"%USERPROFILE%\go\pkg\mod",
+                ],
+                markers: &[r"cache\download\"],
+                path_parent: None,
+                grants: &[r"cache\download"],
+            },
+        ],
+        script: include_str!("../../../../scripts/windows/environments/go.ps1"),
     },
 ];
 
@@ -182,7 +218,12 @@ mod tests {
             }
             assert!(metadata.get("script").is_none());
         }
-        let combined = compose("android-gradle,node-npm").unwrap();
+        let all = CATALOG
+            .iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>()
+            .join(",");
+        let combined = compose(&all).unwrap();
         assert!(combined.len() <= super::super::MAX_SETUP_BYTES);
         assert!(compose("android-gradle,android-gradle").is_err());
         assert!(compose("node-npm,unknown").is_err());

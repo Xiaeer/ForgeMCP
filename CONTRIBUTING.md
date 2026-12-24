@@ -47,6 +47,37 @@ pwsh -NoProfile -File adapters/remote/test-remote-local.ps1 -WithMxc
 
 `-TestOnly` 仅在 `target/desktop` 生成测试构建及对应的 `.sha256` 校验文件，保留已有 `dist` 文件。实际 MXC 测试需要普通用户和支持该后端的 Windows，不能用宿主命令代替。使用 `-Benchmark -WithRust` 复测启动、PATH、大仓库和增量构建时，请与完整功能验收分开运行。
 
+单独验证 Go 时，使用经过校验的 Windows x64 Go 便携工具链副本（已测 1.27.5）。测试在临时目录生成含校验值的合成模块和只读下载缓存，在禁网 MXC 中验证缺包、补齐、测试、编译、撤销与恢复。
+
+```powershell
+pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -GoSdk 'D:\Temp\fixtures\go'
+```
+
+单独验证 Vite 时，准备独立的临时目录，包含已校验的便携版 `node-v22.19.0-win-x64`、专用 npm 缓存 `cache` 和 `seed`。在 `seed/package.json` 使用以下合成清单。准备依赖时用临时 Node 副本及空白 npm 配置，运行 `npm install --ignore-scripts --no-audit --no-fund --cache ../cache` 生成锁文件和缓存。可将 Vite 版本改为 `6.1.0` 在另一份临时目录复测。
+
+```json
+{
+  "name": "forge-vite-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "vue-tsc --noEmit && vite build" },
+  "devDependencies": {
+    "vite": "7.3.1",
+    "@vitejs/plugin-vue": "6.0.3",
+    "vue": "3.5.27",
+    "typescript": "5.9.3",
+    "vue-tsc": "3.2.6"
+  }
+}
+```
+
+```powershell
+pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -ViteFixture 'D:\Temp\fixtures\vite'
+```
+
+验收只复制清单和锁文件到合成项目。禁网 MXC 内执行离线安装，检查上级目录和相邻项目仍受保护，显式使用 `bundle` 时复现原错误，默认构建时验证配置中的资源前缀和 Vue 组件产物。
+
 单独验证离线 Wrapper 时，准备已校验并解压的 Gradle 9.6.1 和 JBRSDK 25.0.5.1 临时副本。不要指向已安装的应用或用户缓存。
 
 ```powershell

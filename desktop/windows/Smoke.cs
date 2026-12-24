@@ -441,6 +441,8 @@ namespace ForgeDesktop
             string root = Path.Combine(lab,"build locations");
             string project = Path.Combine(root,"new app");
             Directory.CreateDirectory(Path.Combine(project,"android"));
+            Directory.CreateDirectory(Path.Combine(project,"server"));
+            File.WriteAllText(Path.Combine(project,@"server\go.mod"),"module example.invalid/app");
             File.WriteAllText(Path.Combine(project,"package.json"),"{}");
             EditBuildPaths("list");
             foreach (var dep in Dependencies())
@@ -457,6 +459,11 @@ namespace ForgeDesktop
                 }
                 buildEditors[dep.key].Items.Add(path);
                 buildEditors[dep.key].SelectedItem = path;
+                if (dep.key == "goroot")
+                {
+                    var detected = dep.Discover(h => h == "%GOROOT%" ? path : "",Path.Combine(path,"bin"));
+                    Check(detected.SequenceEqual(new[]{path}),"Go installation and PATH deduplicated");
+                }
                 if (dep.key == "jdk")
                 {
                     string studio = Path.Combine(root,@"Programs\Android\Android Studio\jbr");
@@ -474,18 +481,21 @@ namespace ForgeDesktop
             Box("Alias").Text = "build-test";
             Find<CheckBox>("AllowShell").IsChecked = false;
             var choices = Find<StackPanel>("BuildChoices").Children.OfType<CheckBox>().ToArray();
-            Check(choices.Length >= 2 && choices.All(c => c.IsChecked == false && c.Content.ToString().Contains("检测到")),
+            Check(choices.Length >= 3 && choices.All(c => c.IsChecked == false && c.Content.ToString().Contains("检测到")),
                 "recommendations do not grant");
             foreach (var c in choices) c.IsChecked = true;
-            Check(!addPlan.Incomplete && addPlan.Grants.Count == 6 && !addPlan.Grants.Contains(Path.Combine(root,"gradle")),
+            Check(!addPlan.Incomplete && addPlan.Grants.Count == 8 && !addPlan.Grants.Contains(Path.Combine(root,"gradle")) &&
+                addPlan.Grants.Contains(Path.Combine(root,@"gomodcache\cache\download")) && !addPlan.Grants.Contains(Path.Combine(root,"gomodcache")),
                 "narrow cache grants and combined profiles\n" + addPlan.Preview);
             EditBuildPaths("add");
             CloseBuildPaths();
-            Check(addPlan.Grants.Count == 6 && Visible("AddSheet"),"preserve add preview after editing defaults");
+            Check(addPlan.Grants.Count == 8 && Visible("AddSheet"),"preserve add preview after editing defaults");
             await Register();
             var fixture = projects.Single(p => p.alias == "build-test");
-            Check(fixture.Disabled && fixture.toolRoots.Length == 6 && fixture.toolEnvironment == "android-gradle,node-npm",
+            Check(fixture.Disabled && fixture.toolRoots.Length == 8 && fixture.toolEnvironment == "android-gradle,node-npm,go",
                 "add and authorize together without enabling shell");
+            var goPlan = PlanBuild(environments.Single(e => e.id == "go"),BuildLocations(),fixture);
+            Check(!goPlan.Incomplete && goPlan.Grants.Count == 0,"reuse narrow Go download grant");
             var android = environments.Single(e => e.id == "android-gradle");
             string jdk = Path.Combine(root,"jdk");
             Commands.Execute(install,"tools",fixture.alias,"remove",jdk);
@@ -498,7 +508,7 @@ namespace ForgeDesktop
             accessDialogChoice = "Accept";
             try { await ReviewEnvironment("android-gradle","repair"); }
             finally { accessDialogChoice = "Cancel"; }
-            Check(selected.toolRoots.Length == 6 && selected.toolEnvironment == fixture.toolEnvironment,"repair preserves both environments");
+            Check(selected.toolRoots.Length == 8 && selected.toolEnvironment == fixture.toolEnvironment,"repair preserves all environments");
             CloseSheet();
             Commands.Execute(install,"remove",fixture.alias,"--confirm","--project-id",fixture.projectId);
             await ReadProjects();
@@ -529,6 +539,10 @@ namespace ForgeDesktop
             PrepareTools(projects.Single(p => p.alias == "my-app"),true);
             click("EnvironmentTab");
             Check(selected.toolEnvironment == "android-gradle" && Visible("DisableEnvironment"),"environment persists after reload");
+            foreach (string id in new[]{"node-npm","go"})
+                await ChangeAccessInView(() => EnvironmentAction(id,"combine").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent)),"Accept");
+            Check(selected.toolEnvironment == "android-gradle,node-npm,go" && !EnvironmentAction("go").IsEnabled,
+                "combine Go with existing Android and npm profiles");
             string file = Path.Combine(lab,"环境 setup.ps1");
             File.WriteAllText(file,"$env:FIXTURE='local'");
             accessDialogChoice = "Accept";
@@ -542,7 +556,7 @@ namespace ForgeDesktop
             Check(selected.toolEnvironment == null && !Visible("DisableEnvironment") &&
                 Find<TextBlock>("ToolsMessage").Text.Contains("已停用"),"disable environment");
             BackFromTools();
-            Console.WriteLine("PASS WPF build environment navigation, cancellation, Android Gradle, custom import and disable");
+            Console.WriteLine("PASS WPF build environment navigation, cancellation, Android Gradle, npm, Go, custom import and disable");
         }
 
         private async Task TestReplacedProject(string lab)

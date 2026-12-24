@@ -1629,6 +1629,22 @@ mod tests {
         registry
             .change_tool_root("app", &jbr, ToolChange::Add, &env)
             .unwrap();
+
+        let go = programs.join("Go");
+        for dir in ["bin", "src/runtime", "pkg/tool"] {
+            fs::create_dir_all(go.join(dir)).unwrap();
+        }
+        fs::write(go.join("bin/go.exe"), "marker").unwrap();
+        assert!(
+            registry
+                .change_tool_root("app", &go, ToolChange::Add, &env)
+                .is_err()
+        );
+        fs::write(go.join("VERSION"), "go1.26").unwrap();
+        assert!(registry.add(&go, Some("go"), false, &env).is_err());
+        registry
+            .change_tool_root("app", &go, ToolChange::Add, &env)
+            .unwrap();
     }
 
     #[test]

@@ -1896,7 +1896,7 @@
           <ScrollViewer x:Name="ProjectPaneScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <Grid Margin="0,0,6,0">
               <StackPanel x:Name="BuildSheet" Visibility="Collapsed">
-                <TextBlock Style="{StaticResource Caption}" Text="保存的路径供本机各项目选择。已有授权保持不变。Gradle 请选择用户目录，只会申请缓存和 Wrapper 两个子目录。"/>
+                <TextBlock Style="{StaticResource Caption}" Text="保存路径不会更改已有授权。Gradle 请选择用户目录，仅申请缓存和 Wrapper 子目录。Go 模块缓存请选择 go env GOMODCACHE 对应的目录，仅申请 cache\download。"/>
                 <StackPanel x:Name="BuildPaths"/>
                 <WrapPanel HorizontalAlignment="Right" Margin="0,18,0,0">
                   <Button x:Name="DetectBuildPaths" Content="重新检测" Margin="0,0,8,0"/>

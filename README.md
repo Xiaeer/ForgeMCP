@@ -112,12 +112,18 @@ Windows x64 本地多项目 MCP 服务器与桌面管理面板。把本机代码
 
 在 **项目管理 → 构建环境** 配置本机通用的工具位置。工具位置按当前 Windows 用户保存，各项目的目录授权彼此独立。重新检测可从环境变量、PATH 和常见安装目录查找候选项。有多个 JDK 时可选 Android Studio 自带的 `jbr`，也可以浏览选择其他 JDK 根目录。
 
-1. **添加项目** 时勾选所需环境，检查待授权的完整路径后点击 **添加项目并授权**。可同时选择 Android Gradle 和 Node.js / npm。项目特征只用于推荐，Shell 需单独勾选。
+1. **添加项目** 时勾选所需环境，检查待授权的完整路径后点击 **添加项目并授权**。可同时选择 Android Gradle、Node.js / npm 和 Go。项目特征只用于推荐，Shell 需单独勾选。
 2. **已有项目** 从 **管理 → 构建环境** 或 **项目工具 → 构建环境** 进入。启用时可一起授权，已启用的环境可点 **一键补齐目录权限**。已禁止项需在 **目录权限** 中手动解除。更改本机默认值不会替换项目已授权的 JDK。
 
 Android 需要 JDK、Android SDK 和 Gradle 用户目录下的 `wrapper\dists`、`caches`。只申请这两个缓存子目录，已有的整个 Gradle 用户目录授权仍可使用。将写入型 Shell 的 `cwd` 设为 `gradlew.bat` 所在目录，执行 `.\gradlew.bat --offline :app:assembleOnline`，任务名按实际变体选择。需备好对应的已解压发行包和离线依赖。项目独享的调试密钥可能与原 APK 不同，无需授权宿主的 `.android`。
 
 网页项目将 `cwd` 设为包含 `package.json` 的目录。使用已授权的 Node.js 安装目录和专用 npm 离线缓存。有锁文件时可在干净的工作副本中运行 `npm ci --offline --include=dev`，再运行 `npm run build`。`npm ci` 会先删除已有的 `node_modules`。目录预检无法保证缓存中含有所有依赖，缺包时需另行准备。
+
+使用 Vite 6.1 至 7.x 的项目，在含 `vite.config.ts` 等 TypeScript 或 ESM 默认配置的目录执行 `vite build` 时，内置 npm 环境自动选用 [Vite 的 runner 加载器](https://v7.vite.dev/config/#config-loading)，避免 esbuild 打包配置时枚举项目上级目录。可保留原有构建脚本，无需授权上级目录。显式传入 `--configLoader` 或 `--config` 时保留原参数。
+
+Go 项目选择 Go 安装目录和模块缓存根目录（通常为 `%USERPROFILE%\go\pkg\mod`）。已有 Android 或网页环境时，点击 Go 卡片的 **与当前环境同时启用**。面板仅申请安装目录和模块缓存下的 `cache\download` 只读权限。将写入型 Shell 的 `cwd` 设为含 `go.mod` 或 `go.work` 的目录，例如 `server`，执行 `go test ./...` 和 `go build ./...`。
+
+沙箱不会联网补包或安装新版 Go。缺包时请在可信的联网环境中为同一份模块清单运行 `go mod download`，保留匹配的 `go.sum`，并确认面板选择的路径与该环境的 `go env GOMODCACHE` 一致。下载缓存可能含私有模块源码，建议使用专用缓存。只依赖标准库或已有完整 `vendor` 的项目可省略缓存授权。
 
 Windows 推荐使用已验证的 JBRSDK 25.0.5.1。JDK 24 及以上会在沙箱内加载临时 Java agent，处理签名锁和 JAR 的真实路径解析。它依赖 JDK 内部实现，不修改已安装的 JDK。
 

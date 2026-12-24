@@ -197,7 +197,7 @@ Core 在一次只读 MXC 查询中使用 `Get-Command -CommandType Application -
 
 **项目管理 → 构建环境** 将本机路径偏好用当前用户 DPAPI 加密保存在 `preferences/build.paths`。探测只使用内置定义声明的环境变量、常见路径、PATH 和标志文件。项目中的 `gradlew.bat`、`android`、`package.json` 等只影响推荐，不提供授权路径。确认前面板逐项展示目录。保存本机偏好不会更新任何项目。已有项目优先保留已授权的工具位置，遇到重复 JDK 需先整理授权。
 
-添加项目可携带 `--environment android-gradle,node-npm` 和多个 `--tool-root <绝对目录>`。已有项目用 `project tools <alias> prepare <内置标识列表> [目录...] --project-id <UUID>` 在一次登记写入中同时保存环境、补充只读目录。每个新增目录都经过手动授权检查，遇到禁止、重叠或无效路径会拒绝整批变更。Shell 仍需单独选择并通过 MXC 验证。`Program Files` 下只允许为符合文件检查的具体 JDK、JBR 或 nodejs 工具目录添加显式授权。项目根目录限制不变，显式授权不会连带新增其上级的产品授权。
+添加项目可携带 `--environment android-gradle,node-npm,go` 和多个 `--tool-root <绝对目录>`。已有项目用 `project tools <alias> prepare <内置标识列表> [目录...] --project-id <UUID>` 在一次登记写入中同时保存环境、补充只读目录。每个新增目录都经过手动授权检查，遇到禁止、重叠或无效路径会拒绝整批变更。Shell 仍需单独选择并通过 MXC 验证。`Program Files` 下只允许为符合文件检查的具体 JDK、JBR、nodejs 或 Go 工具目录添加显式授权。项目根目录限制不变，显式授权不会连带新增其上级的产品授权。
 
 `project tools <alias> env <内置标识>|<setup.ps1>|off` 仅变更环境。单一内置环境沿用原标识，多项用逗号连接，在同一个写入型 Shell 中按顺序独立执行，初始化脚本合计最多 16 KiB。自定义脚本独占该设置，仅保存导入时的 UTF-8 快照。不要导入含凭据或未经审核的脚本。停用或切换环境保留只读授权，如需撤销请到目录权限页。降级到不支持新标识的版本前先停用环境。
 
@@ -215,11 +215,17 @@ Core 编译时嵌入[内置环境清单](../crates/forgemcp-server/src/project_r
 
 内置的 [Android Gradle 配置](../scripts/windows/environments/android-gradle.ps1) 在起始工作目录同时有 `gradlew.bat` 和 `gradle/wrapper/gradle-wrapper.properties` 时生效。优先查找工具根目录中的 JDK。找不到时，在 MXC 内检查已可读的 Android Studio 默认 `jbr` 和系统安装目录下 PATH 中的 `jbr\bin`，遇到多个候选会停止并提示选择。系统程序目录与 `FORGEMCP_TOOL_ROOTS` 独立，探测不会增加访问权限。选用最高稳定版 Build Tools 的 AAPT2。匹配 Wrapper URL 的解压发行包和完成标志会复制到临时 Gradle 用户目录。依赖从只读缓存解析，不自动加载宿主初始化脚本和用户属性。
 
-[Node.js / npm 配置](../scripts/windows/environments/node-npm.ps1) 在起始目录有 `package.json` 时生效。选择包含 `node.exe`、`npm.cmd` 的工具根以及包含 `_cacache` 的专用只读缓存。设置 npm 离线模式，日志写入临时目录，prefix 使用项目独享目录。缺少依赖、缓存需要写入或安装脚本需要联网时仍可能失败。
-
-本配置将 Java 的 `user.home` 指向本次临时目录，单独设置持久的 `ANDROID_USER_HOME`。JBR 使用 `-Djbr.java.io.use.nio=false`。Kotlin 默认在 Gradle 进程内编译，避免依赖额外的守护进程。Java 编译器、签名配置与签名校验仍由项目和插件选择。
+Android Gradle 配置将 Java 的 `user.home` 指向本次临时目录，单独设置持久的 `ANDROID_USER_HOME`。JBR 使用 `-Djbr.java.io.use.nio=false`。Kotlin 默认在 Gradle 进程内编译，避免依赖额外的守护进程。Java 编译器、签名配置与签名校验仍由项目和插件选择。
 
 Windows JDK 的 `Path.toRealPath()` 可能因无法枚举上级目录而失败。签名锁和关闭 JAR 都会走这个接口。所选 JDK 为 24 及以上时，配置在 MXC 临时目录编译[内置 Java agent](../scripts/windows/environments/MxcRealPath.java)，通过 `JAVA_TOOL_OPTIONS` 加载到该次 Shell 启动的 Java 进程。agent 在内存中调整 `WindowsLinkSupport.getRealPath`，仅在跟随链接且遇到 `AccessDeniedException` 时，调用 JDK 自带的 `getFinalPath`，由同一进程打开目标句柄并解析实际路径。目标打不开时仍会失败。它不授予父目录枚举权限，不写入已安装的 JDK 或项目脚本。
+
+[Node.js / npm 配置](../scripts/windows/environments/node-npm.ps1) 在起始目录有 `package.json` 时生效。选择包含 `node.exe`、`npm.cmd` 的工具根以及包含 `_cacache` 的专用只读缓存。设置 npm 离线模式，日志写入临时目录，prefix 使用项目独享目录。缺少依赖、缓存需要写入或安装脚本需要联网时仍可能失败。
+
+Vite 默认使用 esbuild 打包配置时，可能因枚举项目上级目录被 MXC 拒绝而无法解析可读的配置文件。遇到默认的 `vite.config.ts`、`.mts`、`.mjs` 或 ESM 项目的 `.js`，初始化脚本通过 `NODE_OPTIONS` 预加载本次临时目录中的小段代码。它只给本地 Vite 6.1 至 7.x 的常规 `vite build` 命令补充 `--configLoader runner`，保留其他参数。显式指定加载器、配置文件或使用 `.cjs`、`.cts` 时跳过。runner 要求配置使用 ES 模块语法。此处理不更改项目配置、依赖文件或 MXC 目录权限。
+
+[Go 配置](../scripts/windows/environments/go.ps1) 在起始目录有 `go.mod` 或 `go.work` 时生效。面板从 GOROOT、常见安装位置及 PATH 检测工具链，从 GOMODCACHE、GOPATH 或用户默认路径检测模块缓存。仅申请 Go 安装目录和模块缓存下的 `cache\download`。脚本使用唯一获准的本地工具链，关闭用户 Go 配置、自动工具链下载、VCS 拉取和构建时的版本库信息采集。
+
+按 [Go 模块缓存布局](https://go.dev/ref/mod#module-cache) 将下载目录作为只读 `file://` 代理。没有该目录时设置 `GOPROXY=off`，已导入的模块仍可使用。遇到多份工具链或下载缓存会停止初始化。GOPATH、GOMODCACHE 和 GOCACHE 位于项目专属工具目录，保留 Go 自身的模块校验。依赖版本、校验信息或本地工具链不满足要求时，需要本机用户另行准备。
 
 该兼容逻辑依赖 JDK 内部实现，已验证 JBRSDK 25.0.5.1。旧版 Java 或不支持该转换的运行时保留自身的路径解析行为。升级 JDK 时需重跑离线 Android 验收，检查构建结果、错误流和 APK 签名。
 

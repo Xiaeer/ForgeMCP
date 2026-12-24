@@ -3,6 +3,7 @@
 # elevation, product state, ACL updates, external network or Tunnel connection.
 [CmdletBinding()]
 param([switch]$DoctorOnly, [switch]$WithRust, [switch]$RepositoryCheck, [switch]$Benchmark,
+      [string]$ViteFixture, [string]$GoSdk,
       [string]$GradleDistribution, [string]$JbrSdk, [string]$AndroidSdk, [string]$AndroidMaven)
 
 Set-StrictMode -Version Latest
@@ -528,6 +529,114 @@ function Test-BuildProfiles {
   Write-Host 'PASS MXC profile initialization with synthetic nested JBR, explicit JDK, revocation and offline npm markers'
 }
 
+function Test-OfflineGo {
+  $sdk = (Resolve-Path -LiteralPath $GoSdk).Path
+  $server = Join-Path $repo 'server'
+  $download = Join-Path $lab '缓存 go,proxy\cache\download'
+  $versions = Join-Path $download 'example.invalid\lib\@v'
+  [void][IO.Directory]::CreateDirectory($server)
+  [void][IO.Directory]::CreateDirectory($versions)
+  [IO.File]::WriteAllText("$server\go.mod","module example.invalid/app`ngo 1.22`nrequire example.invalid/lib v1.0.0`n")
+  [IO.File]::WriteAllText("$server\go.sum",@'
+example.invalid/lib v1.0.0 h1:G30q/Qi1mBCiVGaJGTtDOr+yJBYK7Yub3DYrW2MtVas=
+example.invalid/lib v1.0.0/go.mod h1:WPPUxnaDpYkZlGMotj0cyqz7Vu4NKeizO/fLITIcPeQ=
+'@)
+  [IO.File]::WriteAllText("$server\main.go",@'
+package main
+import "example.invalid/lib"
+func main() { println(lib.Answer) }
+'@)
+  [IO.File]::WriteAllText("$server\main_test.go",@'
+package main
+import ("testing"; "example.invalid/lib")
+func TestAnswer(t *testing.T) { if lib.Answer != 42 { t.Fatal(lib.Answer) } }
+'@)
+  $null = Invoke-ProjectCommand @('tools','alpha','prepare','android-gradle,node-npm,go',$sdk,$download)
+  try {
+    Start-AcceptanceCore
+    $missing = Invoke-AcceptanceShell -Write -Cwd server -Command 'go build ./...'
+    Assert-Acceptance ($missing.exitCode -ne 0 -and $missing.stderr -match 'v1\.0\.0\.zip') "missing local module: $($missing.stderr)"
+    # Populate the read-only proxy from outside the sandbox using synthetic data.
+    $mod = "module example.invalid/lib`n`ngo 1.22`n"
+    [IO.File]::WriteAllText("$versions\v1.0.0.mod",$mod)
+    [IO.File]::WriteAllText("$versions\v1.0.0.info",'{"Version":"v1.0.0","Time":"2024-01-01T00:00:00Z"}')
+    $zip = [IO.Compression.ZipFile]::Open("$versions\v1.0.0.zip",'Create')
+    try {
+      $files = @{'go.mod'=$mod; 'lib.go'="package lib`nconst Answer = 42`n"}
+      foreach ($name in $files.Keys) {
+        $stream = $zip.CreateEntry("example.invalid/lib@v1.0.0/$name").Open()
+        try { $stream.Write($utf8.GetBytes($files[$name])) } finally { $stream.Dispose() }
+      }
+    } finally { $zip.Dispose() }
+    $probe = Invoke-AcceptanceShell -Write -Cwd server -Command @'
+if ($env:GOPROXY -notlike 'file:///*' -or $env:GOTOOLCHAIN -ne 'local') { exit 3 }
+foreach ($dir in @($env:GOCACHE,$env:GOMODCACHE)) {
+    if (!$dir.StartsWith("$env:FORGEMCP_TOOL_HOME\")) { exit 4 }
+}
+try { [IO.File]::WriteAllText((Join-Path ([Uri]$env:GOPROXY).LocalPath 'bad.txt'),'bad'); exit 5 } catch [UnauthorizedAccessException] {}
+go version
+'@
+    Assert-ExitSuccess $probe 'Go offline policy and read-only download tree'
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Cwd server -Timeout 90 -Command 'go test ./...') 'offline Go tests'
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Cwd server -Timeout 90 -Command 'go build -o server.exe .') 'offline Go build'
+    Assert-Acceptance ([IO.File]::Exists("$server\server.exe")) 'Go binary produced'
+    $null = Invoke-ProjectCommand @('tools','alpha','remove',$download)
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Cwd server -Command 'if ($env:GOPROXY -ne "off") { exit 6 }') 'Go proxy revoked'
+    $null = Invoke-ProjectCommand @('tools','alpha','remove',$sdk)
+    $denied = Invoke-AcceptanceShell -Write -Cwd server -Command 'Set-Content forbidden.txt bad'
+    Assert-Acceptance ($denied.exitCode -ne 0 -and $denied.stderr -match 'GOROOT' -and ![IO.File]::Exists("$server\forbidden.txt")) 'Go SDK revoked'
+    foreach ($dir in @($sdk,$download)) {
+      $null = Invoke-ProjectCommand @('tools','alpha','restore',$dir)
+      $null = Invoke-ProjectCommand @('tools','alpha','add',$dir)
+    }
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Cwd server -Command 'go mod verify') 'Go grants restored'
+    $null = Invoke-ProjectCommand @('tools','alpha','env','off')
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Cwd server -Command 'if ($env:GOMODCACHE -or $env:GOPROXY) { exit 7 }') 'Go disabled'
+  } finally { Stop-AcceptanceCore }
+  Write-Host "PASS $($probe.stdout.Trim()) offline module, test, build, read-only grants, revocation and recovery"
+}
+
+function Test-OfflineVite {
+  $fixture = (Resolve-Path -LiteralPath $ViteFixture).Path
+  $web = Join-Path $repo 'web'
+  [void][IO.Directory]::CreateDirectory($web)
+  Copy-Item -LiteralPath "$fixture\seed\package.json","$fixture\seed\package-lock.json" -Destination $web
+  [IO.File]::WriteAllText("$web\tsconfig.json",'{"compilerOptions":{"target":"ES2022","module":"ESNext","moduleResolution":"Bundler","skipLibCheck":true},"include":["*.ts","*.vue"]}')
+  [IO.File]::WriteAllText("$web\vite.config.ts",@'
+import { defineConfig } from 'vite'
+import vue from '@vitejs/plugin-vue'
+export default defineConfig({ plugins: [vue()], base: '/offline-fixture/' })
+'@)
+  [IO.File]::WriteAllText("$web\index.html",'<div id="app"></div><script type="module" src="/main.ts"></script>')
+  [IO.File]::WriteAllText("$web\main.ts","import {createApp} from 'vue'; import App from './App.vue'; createApp(App).mount('#app')")
+  [IO.File]::WriteAllText("$web\App.vue",'<script setup lang="ts">const msg: string = "mxc-vue-fixture"</script><template>{{msg}}</template>')
+  $configHash = (Get-FileHash -LiteralPath "$web\vite.config.ts").Hash
+  $null = Invoke-ProjectCommand @('tools','alpha','prepare','android-gradle,node-npm',"$fixture\node-v22.19.0-win-x64","$fixture\cache")
+  try {
+    Start-AcceptanceCore
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Cwd web -Timeout 90 -Command 'npm.cmd ci --offline') 'offline npm ci'
+    $probe = Invoke-AcceptanceShell -Write -Cwd web -Command @'
+try { [void][IO.Directory]::GetFileSystemEntries('..\..'); exit 4 } catch [UnauthorizedAccessException] {}
+try { [void][IO.File]::ReadAllText('..\..\project B\secret.txt'); exit 5 } catch [UnauthorizedAccessException] {}
+node -e "if (process.argv.slice(1).join(' ') !== 'build') process.exit(6)" build
+'@
+    Assert-ExitSuccess $probe 'Vite compatibility keeps ancestors private and leaves other Node arguments intact'
+    # The pinned Vite/esbuild pair reproduces the original failure if the
+    # caller explicitly opts back into bundling. Never grant the parent.
+    $bundle = Invoke-AcceptanceShell -Write -Cwd web -Timeout 90 -Command '.\node_modules\.bin\vite.cmd build --configLoader=bundle'
+    Assert-Acceptance ($bundle.exitCode -ne 0 -and $bundle.stderr -match 'Cannot read directory' -and
+      $bundle.stderr -match 'vite\.config\.ts') 'explicit config loader preserved'
+    $run = Invoke-AcceptanceShell -Write -Cwd web -Timeout 90 -Command 'npm.cmd run build'
+    Assert-ExitSuccess $run 'Vite production build'
+    Assert-Acceptance ([IO.File]::ReadAllText("$web\dist\index.html").Contains('/offline-fixture/assets/')) 'Vite config applied'
+    Assert-Acceptance ([bool](Select-String -Path "$web\dist\assets\*.js" -SimpleMatch 'mxc-vue-fixture' -Quiet)) 'Vue component bundled'
+    Assert-Acceptance ((Get-FileHash -LiteralPath "$web\vite.config.ts").Hash -eq $configHash) 'unchanged Vite config'
+    $null = Invoke-ProjectCommand @('tools','alpha','env','off')
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Cwd web -Command 'if ($env:NODE_OPTIONS) { exit 7 }') 'no preload after disable'
+  } finally { Stop-AcceptanceCore }
+  Write-Host 'PASS offline npm ci, vue-tsc and Vite production build under MXC'
+}
+
 function Test-AndroidBuild([string]$Work, [string]$Command) {
   $maven = ([Uri]::new((Resolve-Path -LiteralPath $AndroidMaven).Path)).AbsoluteUri.Replace("'","%27")
   $repositories = "repositories { maven { url = uri('$maven'); metadataSources { mavenPom(); ignoreGradleMetadataRedirection() } } }"
@@ -930,6 +1039,14 @@ try {
   Write-Host 'PASS redirect rejected before registering any project'
   $null = Invoke-ProjectCommand @('add',$repo,'--alias','alpha','--enable-shell')
   $null = Invoke-ProjectCommand @('add',$other,'--alias','beta')
+  if ($GoSdk) {
+    Test-OfflineGo
+    return
+  }
+  if ($ViteFixture) {
+    Test-OfflineVite
+    return
+  }
   if ($GradleDistribution -or $JbrSdk -or $AndroidSdk -or $AndroidMaven) {
     if (!$GradleDistribution -or !$JbrSdk) { throw 'Provide both -GradleDistribution and -JbrSdk.' }
     if ([bool]$AndroidSdk -ne [bool]$AndroidMaven) { throw 'Provide both -AndroidSdk and -AndroidMaven.' }
