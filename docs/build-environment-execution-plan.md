@@ -1,6 +1,6 @@
 # 构建环境优化执行计划
 
-**P1、P2、P3 已验收。P4–P6 未实施。** 以 `e01d0ed` 的行为为起点。当前项目已能同时启用 Android Gradle、Node.js / npm、Go 和 Rust / Cargo。此次要让每个项目明确选择工具版本，独立启停各环境，并按需追加自定义初始化脚本。
+**P1–P4 已验收。P5、P6 未实施。** 以 `e01d0ed` 的行为为起点。当前项目已能同时启用 Android Gradle、Node.js / npm、Go 和 Rust / Cargo。此次要让每个项目明确选择工具版本，独立启停各环境，并按需追加自定义初始化脚本。
 
 先读[分层设计](build-environment-design.md)、[当前执行边界](forgemcp-4.0-architecture.md#项目构建环境)和[贡献指南](../CONTRIBUTING.md)。按 P1 → P6 实施，每阶段随功能补测试并记录结果。接手时先核对已有改动和验收记录，从首个未完成项继续。数据结构、函数拆分和界面布局由开发者结合现有代码决定。
 
@@ -84,6 +84,15 @@
 **交付**　新增和管理项目共用复选框、状态及逐项配置入口，移除「切换到」和「与当前环境同时启用」。打开已有项目时还原全部勾选项。统一预览启停、工具变化和授权，确认后通过 P3 保存。
 
 **验收**　在同一项目勾选四种环境，分别以 `android/`、`web/`、`server/`、`rust/` 为起始目录验证实际初始化。按[激活规则](build-environment-design.md#按写入型-shell-的起始目录激活)覆盖多组标志共存和零匹配。单独停用 Android 后重启，npm、Go 和 Rust 仍可用。重新启用 Android 恢复原 JBR、调试密钥和授权。取消编辑后重开界面，状态不变。
+
+### P4 交接记录
+
+- 添加和管理项目共用复选框、目录预检和逐项配置。确认时一并保存启停、工具变化和新增授权。只停用部分环境时用 `prepare` 更新标识列表，全部停用用 `env off`。旧版解析和自定义脚本独占行为保留。
+- 审查期间，WPF 用例复现了修改目录权限后丢失环境草稿、补齐 SDK 后行状态未更新两个问题。修复后，返回同一项目会按最新权限复核草稿，禁止项阻止整批保存。补齐缺项后行状态与预览一致，保留手选工具。旧版环境也显示目录预检提示。
+- `build-desktop.ps1 -TestOnly -TestPanelBindings` 专项和 `-TestOnly -TestPanel` 完整回归通过。覆盖四项同选、取消与重开、跨进程恢复、同时停用 Rust 和省略 Go 缓存、其余选择和授权保持不变。安装包只保存在 `target/desktop`。
+- 普通用户会话运行 `test-mxc-source-local.ps1 -MultiEnvironment` 通过。真实 MXC 按四个起始目录分别初始化，零匹配时跳过。混合目录同时命中 Android、Node 和 Go。停用 Android 并重启 Core 后，仅 Node 和 Go 在混合目录初始化，Rust 目录仍可用。从登记读回原 JBR、SDK 和 Gradle 目录并恢复后，三组重新生效，授权清单及项目私有调试密钥位置的测试字节不变。
+- Windows PowerShell 5.1 和 PowerShell 7 均通过 `test-project-bindings-profiles.ps1` 的 11 个独立进程场景和原有断言。Rust 工作区格式、检查、372 项测试、Clippy、release 构建通过。改动的 PowerShell 解析、`git diff --check`、架构、Tunnel、客户端升级、Remote 回环、MXC 的 `-WithRust -RepositoryCheck`、`-ProjectBindings` 和 `-PanelScratch` 回归通过。
+- 独立离线样本通过 Vite 生产构建、Go 和 Rust 测试与编译。Android 使用合成工具标志和调试密钥占位数据。真实 Gradle 编译及 APK 签名仍需 P6 的独立离线材料。下一阶段为 P5。
 
 ## P5　自定义脚本追加与独占
 

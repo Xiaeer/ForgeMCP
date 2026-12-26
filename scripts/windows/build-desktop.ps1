@@ -4,6 +4,7 @@ param(
   [switch]$SkipRustBuild,
   [switch]$TestOnly,
   [switch]$TestPanel,
+  [switch]$TestPanelBindings,
   [string]$TestClientArchive,
   [switch]$TestClientDownload,
   [string]$TestPowerShellArchive,
@@ -14,7 +15,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 if (-not $IsWindows -or -not [Environment]::Is64BitOperatingSystem) { throw 'ForgeMCP Desktop requires Windows x64.' }
 if ($TestClientArchive -and $TestClientDownload) { throw 'Choose one source for the client test.' }
-if ($TestClientArchive -or $TestClientDownload) { $TestPanel = $true }
+if ($TestClientArchive -or $TestClientDownload -or $TestPanelBindings) { $TestPanel = $true }
+if ($TestPanelBindings -and ($TestClientArchive -or $TestClientDownload -or $TestPowerShellArchive -or $TestPowerShellDownload)) { throw 'Run the focused binding test separately from client archive tests.' }
 if ($TestPowerShellArchive -and $TestPowerShellDownload) { throw 'Choose one PowerShell source.' }
 if (($TestPowerShellArchive -or $TestPowerShellDownload) -and -not ($TestClientArchive -or $TestClientDownload)) {
   throw 'The portable PowerShell test also requires a test tunnel client.'
@@ -273,6 +275,7 @@ if ($TestPanel) {
   & $compiler @testSettings /define:PANEL_TEST /target:exe "/out:$test" @code (Join-Path $ui 'Smoke.cs') (Join-Path $ui 'TraySmoke.cs')
   if ($LASTEXITCODE) { throw 'Desktop test compilation failed.' }
   $testArguments = @()
+  if ($TestPanelBindings) { $testArguments += '--binding-management' }
   if ($TestClientArchive) { $testArguments += (Resolve-Path -LiteralPath $TestClientArchive).Path }
   elseif ($TestClientDownload) { $testArguments += '--download' }
   if ($TestPowerShellArchive) { $testArguments += (Resolve-Path -LiteralPath $TestPowerShellArchive).Path }

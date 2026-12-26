@@ -220,6 +220,7 @@ namespace ForgeDesktop
             panel.Children.Add(preview);
             update();
 #if PANEL_TEST
+            if (exerciseProjectChoices != null) exerciseProjectChoices(editors);
             return ExerciseDialog(dialog,accept.IsEnabled ? "Accept" : "Cancel") ? values() : null;
 #else
             return dialog.ShowDialog() == true ? values() : null;

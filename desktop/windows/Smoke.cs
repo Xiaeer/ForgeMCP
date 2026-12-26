@@ -332,6 +332,7 @@ namespace ForgeDesktop
 
         private string accessDialogChoice = "Cancel";
         private Action<StackPanel,Button> exerciseLatestChoices;
+        private Action<Dictionary<string,ComboBox>> exerciseProjectChoices;
         private int accessDialogs;
         private bool ExerciseAccessDialog(Window dialog)
         {
@@ -435,35 +436,16 @@ namespace ForgeDesktop
             Console.WriteLine("PASS WPF built-in and custom grant controls, cancellation, persistence and independent revocation");
         }
 
-        private Button EnvironmentAction(string id, string action = "enable")
+        private CheckBox EnvironmentChoice(string id)
         {
-            var list = Find<ItemsControl>("EnvironmentCards");
-            var view = (FrameworkElement)window.Content;
-            view.UpdateLayout();
-            int index = Array.FindIndex(environments,item => item.id == id);
-            Check(index >= 0 && list.Items.Count == environments.Length,"environment listed " + id);
-            var container = list.ItemContainerGenerator.ContainerFromIndex(index);
-            // Standalone management tests use an unshown Window; if its
-            // ItemsControl has no generated visual, measure/arrange exactly as
-            // the existing screenshot fixture does. The real button, its
-            // binding and enabled state are still tested.
-            if (container == null)
-            {
-                var size = new Size(window.Width,window.Height - 34);
-                view.Width = size.Width;
-                view.Height = size.Height;
-                view.Dispatcher.Invoke(DispatcherPriority.DataBind,new Action(() => { }));
-                view.Measure(size);
-                view.Arrange(new Rect(new Point(0,0),size));
-                view.UpdateLayout();
-                container = list.ItemContainerGenerator.ContainerFromIndex(index);
-                Console.WriteLine("WPF fixture layout: initially ungenerated environment card " + id +
-                    "; generated after measure/arrange=" + (container != null));
-            }
-            var button = FindAction(container,action);
-            Check(button != null && button.Tag == environments[index],"bound environment action " + id +
-                "; generated=" + (container != null) + "; action=" + action + "; button=" + (button != null));
-            return button;
+            return Find<StackPanel>("ManageBuildChoices").Children.OfType<CheckBox>()
+                .Single(c=>((EnvironmentDefinition)c.Tag).id==id);
+        }
+
+        private Button EnvironmentConfigure(string id)
+        {
+            return Find<StackPanel>("ManageBuildChoices").Children.OfType<Button>()
+                .Single(b=>(string)b.Content=="逐项配置 "+environments.Single(p=>p.id==id).title);
         }
 
         private async Task TestBuildLocations(string lab)
@@ -652,9 +634,13 @@ namespace ForgeDesktop
             CloseBuildPaths();
             Check(addPlan.Grants.Count == 11 && Visible("AddSheet"),"preserve add preview after editing defaults");
             configured.Remove("sdk");
+            ShowBuildChoices();
+            Func<string> androidStatus = () => Find<StackPanel>("BuildChoices").Children.OfType<TextBlock>().First().Text;
+            Check(androidStatus().Contains("需配置"),"missing SDK is visible before filling the draft");
             EditBuildPaths("add");
             SaveBuildLocations();
-            Check(!addPlan.Incomplete && configured.ContainsKey("sdk") && configured["jdk"].path == legacyJdk,
+            Check(!addPlan.Incomplete && configured.ContainsKey("sdk") && configured["jdk"].path == legacyJdk &&
+                androidStatus().Contains("目录预检通过") && !androidStatus().Contains("未选择"),
                 "saving defaults fills a missing SDK without replacing the chosen JDK");
             await Register();
             var fixture = projects.Single(p => p.alias == "build-test");
@@ -852,7 +838,10 @@ namespace ForgeDesktop
             await ReadProjects();
             await OpenTools(projects.Single(),false,true);
             accessDialogChoice = "Accept";
-            try { await ReviewEnvironment("android-gradle","repair"); }
+            try {
+                EnvironmentConfigure("android-gradle").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+                await SaveEnvironmentDraft();
+            }
             finally { accessDialogChoice = "Cancel"; }
             Check(selected.toolRoots.Length == 11 && selected.toolEnvironment == fixture.toolEnvironment &&
                 readBindings(selected)["android-gradle"]["jdk"].path == jdk,"repair restores authorization without replacing the saved JBR");
@@ -878,7 +867,7 @@ namespace ForgeDesktop
             foreach (var environment in environments)
                 foreach (var dep in environment.dependencies)
                 {
-                    string path = Path.Combine(root,dep.key);
+                    string path = dep.key=="jdk" ? Path.Combine(root,@"Android Studio\jbr") : Path.Combine(root,dep.key);
                     foreach (string marker in dep.markers)
                     {
                         string entry = Path.Combine(path,marker);
@@ -888,6 +877,7 @@ namespace ForgeDesktop
                             File.WriteAllText(entry,"fixture");
                         }
                     }
+                    if (dep.key=="jdk") File.WriteAllLines(Path.Combine(path,"release"),new[]{"JAVA_VERSION=\"21.0.1\"","IMPLEMENTOR=\"JetBrains\""});
                     inventory.AddManual(dep,path);
                     inventory.Select(environment.id,dep.key,path);
                 }
@@ -899,7 +889,7 @@ namespace ForgeDesktop
             await ReadProjects();
             Manage(projects.Single(p => p.alias == "binding-project"));
             Action<string> click = name => Button(name).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
-            Action enable = () => EnvironmentAction("android-gradle").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            Action save = () => click("SaveBuildChoices");
             click("OpenEnvironment");
             var limit = System.Diagnostics.Stopwatch.StartNew();
             while (scanning && limit.Elapsed < TimeSpan.FromSeconds(15)) await Task.Delay(15);
@@ -915,33 +905,96 @@ namespace ForgeDesktop
             };
             await ApplyLatestProjectBindings();
             Check(ReadProjectBindings(selected).Count == 0 && selected.toolRoots.Length == 0,"partial legacy edit leaves no grant or selection");
-            await ChangeAccessInView(() => click("DisableEnvironment"),"Accept");
-            Check(!scanning && Visible("EnvironmentPage") && !Visible("DirectoryPage") && !Visible("ToolListPage") &&
-                !Visible("DisableEnvironment") && EnvironmentAction("android-gradle").IsEnabled,"open environment from drawer");
-            await ChangeAccessInView(enable,"Cancel");
-            Check(selected.toolEnvironment == null && EnvironmentAction("android-gradle").IsEnabled,"cancel keeps environment off");
-            await ChangeAccessInView(enable,"Accept");
-            Check(selected.toolEnvironment == "android-gradle" && !EnvironmentAction("android-gradle").IsEnabled &&
-                Visible("DisableEnvironment") && Find<TextBlock>("EnvironmentStatus").Text.Contains("Android Gradle") &&
-                selected.toolRoots.Length == 4,"save Android bindings and four narrow directory grants together");
-            EnvironmentAction("android-gradle","directories").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            EnvironmentChoice("android-gradle").IsChecked=false;
+            await ChangeAccessInView(save,"Accept");
+            Check(!scanning && Visible("EnvironmentPage") && EnvironmentChoice("android-gradle").IsChecked==false &&
+                selected.toolEnvironment==null,"open environment from drawer and disable just one");
+            EnvironmentChoice("android-gradle").IsChecked=true;
+            await ChangeAccessInView(save,"Cancel");
+            Check(selected.toolEnvironment==null && selected.toolRoots.Length==0,"cancel confirmation persists nothing");
+            BackFromTools();click("OpenEnvironment");
+            Check(EnvironmentChoice("android-gradle").IsChecked==false,"reopen cancelled edit restores persisted checkboxes");
+            EnvironmentChoice("android-gradle").IsChecked=true;
+            await ChangeAccessInView(save,"Accept");
+            Check(selected.toolEnvironment=="android-gradle" && EnvironmentChoice("android-gradle").IsChecked==true &&
+                Find<TextBlock>("EnvironmentStatus").Text.Contains("Android Gradle") && selected.toolRoots.Length==4,
+                "save Android bindings and four narrow directory grants together");
+            click("EnvironmentDirectories");
             Check(Visible("DirectoryPage") && !Visible("EnvironmentPage"),"open directory grants from environment");
             BackFromTools();
             Check(Find<TextBlock>("ToolLabel").Text.Contains("Android Gradle"),"drawer reflects selected profile");
             await ReadProjects();
-            PrepareTools(projects.Single(p => p.alias == "binding-project"),true);
+            PrepareTools(projects.Single(p=>p.alias=="binding-project"),true);
             click("EnvironmentTab");
-            Check(selected.toolEnvironment == "android-gradle" && Visible("DisableEnvironment"),"environment persists after reload");
-            foreach (string id in new[]{"node-npm","go","rust-cargo"})
-                await ChangeAccessInView(() => EnvironmentAction(id,"combine").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent)),"Accept");
-            Check(selected.toolEnvironment == "android-gradle,node-npm,go,rust-cargo" && !EnvironmentAction("rust-cargo").IsEnabled,
-                "combine Rust with existing Android, npm and Go profiles");
+            foreach(string id in new[]{"node-npm","go","rust-cargo"}) EnvironmentChoice(id).IsChecked=true;
+            Check(selected.toolEnvironment=="android-gradle" && Button("SaveBuildChoices").IsEnabled,"multiple checkboxes are a draft");
+            string pendingNode = Path.Combine(root,"node");
+            click("EnvironmentDirectories");
+            await ApplyToolChange(selected,"block",pendingNode,"blocked");
+            click("EnvironmentTab");
+            Check(EnvironmentChoice("node-npm").IsChecked==true && EnvironmentChoice("go").IsChecked==true &&
+                !Button("SaveBuildChoices").IsEnabled && Find<TextBlock>("ManageBuildPreview").Text.Contains("已禁止") &&
+                selected.toolEnvironment=="android-gradle" && selected.toolRoots.Length==4,
+                "return from permissions keeps the draft and prevents a partial save with a blocked selection");
+            click("EnvironmentDirectories");
+            await ApplyToolChange(selected,"restore",pendingNode,"restored");
+            click("EnvironmentTab");
+            Check(environments.All(p=>EnvironmentChoice(p.id).IsChecked==true) && Button("SaveBuildChoices").IsEnabled &&
+                selected.toolRoots.Length==4 && !Button("ImportEnvironment").IsEnabled,
+                "restoring permission revalidates the unchanged draft without granting any dependency");
+            await ChangeAccessInView(save,"Accept");
+            Check(selected.toolEnvironment=="android-gradle,node-npm,go,rust-cargo","all four saved together");
+            var allRoots=selected.toolRoots.OrderBy(v=>v).ToArray();
+            var beforeJdk=ReadProjectBindings(selected)["android-gradle"]["jdk"];
+            Check(beforeJdk.path==Path.Combine(root,@"Android Studio\jbr") && beforeJdk.version=="21.0.1","project stores exact JBR path and known version");
+            EnvironmentChoice("android-gradle").IsChecked=false;
+            Check(!Button("ApplyLatestBuildPaths").IsEnabled,"no interleaving a defaults write with a checkbox draft");
+            click("CancelBuildChoices");
+            Check(EnvironmentChoice("android-gradle").IsChecked==true,"discard restores saved checks");
+            EnvironmentChoice("android-gradle").IsChecked=false;
+            await ChangeAccessInView(save,"Accept");
+            string removeStatus=Find<TextBlock>("ToolsMessage").Text;
+            Check(Commands.Run(install.Panel,"--p4-reopen",install.Home).Trim()=="PASS saved P4 checkboxes in a fresh panel",
+                "independent panel opened persisted Android-off selection");
+            await ReadProjects();
+            PrepareTools(projects.Single(p=>p.alias=="binding-project"),true);click("EnvironmentTab");
+            Check(selected.toolEnvironment=="node-npm,go,rust-cargo" && EnvironmentChoice("android-gradle").IsChecked==false &&
+                new[]{"node-npm","go","rust-cargo"}.All(id=>EnvironmentChoice(id).IsChecked==true) &&
+                selected.toolRoots.OrderBy(v=>v).SequenceEqual(allRoots),"disable Android only; reload retains others and grants. Saved: "+selected.toolEnvironment+"; checked: "+String.Join(",",environments.Where(p=>EnvironmentChoice(p.id).IsChecked==true).Select(p=>p.id))+"; grants "+allRoots.Length+" -> "+selected.toolRoots.Length+"; status: "+removeStatus);
+            EnvironmentChoice("android-gradle").IsChecked=true;
+            await ChangeAccessInView(save,"Accept");
+            Check(selected.toolEnvironment=="node-npm,go,rust-cargo,android-gradle" &&
+                BindingEqual(ReadProjectBindings(selected)["android-gradle"]["jdk"],beforeJdk) &&
+                selected.toolRoots.OrderBy(v=>v).SequenceEqual(allRoots),"restore prior Android binding without new grants");
+            // Exercise the real editor and a disable in one transaction.
+            var previous = ReadProjectBindings(selected);
+            exerciseProjectChoices = editors => {
+                var combo = editors["gomodcache"];
+                combo.SelectedItem = combo.Items.OfType<BindingOption>().Single(option => option.Value.path == null);
+            };
+            try { EnvironmentConfigure("go").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent)); }
+            finally { exerciseProjectChoices = null; }
+            EnvironmentChoice("rust-cargo").IsChecked=false;
+            string preview = Find<TextBlock>("ManageBuildPreview").Text;
+            Check(preview.Contains("停用 Rust") && preview.Contains("不使用缓存") && !preview.Contains("Node.js") &&
+                previous["go"]["gomodcache"].path != null && selected.toolEnvironment.Contains("rust-cargo"),
+                "combined preview shows only the pending cache and profile edits");
+            await ChangeAccessInView(save,"Cancel");
+            Check(json.Serialize(ReadProjectBindings(selected)) == json.Serialize(previous) &&
+                selected.toolEnvironment.Contains("rust-cargo"),"cancel leaves both edits uncommitted");
+            await ChangeAccessInView(save,"Accept");
+            var stored = ReadProjectBindings(selected);
+            Check(selected.toolEnvironment=="node-npm,go,android-gradle" && stored["go"]["gomodcache"].path==null &&
+                previous.All(group=>group.Value.All(dep=>dep.Key=="gomodcache" ||
+                    BindingEqual(dep.Value,stored[group.Key][dep.Key]))) &&
+                selected.toolRoots.OrderBy(v=>v).SequenceEqual(allRoots),
+                "one save disables Rust and omits the Go cache while retaining all other selections and grants");
             string file = Path.Combine(lab,"环境 setup.ps1");
             File.WriteAllText(file,"$env:FIXTURE='local'");
             accessDialogChoice = "Accept";
             try { await ReviewEnvironment(file); }
             finally { accessDialogChoice = "Cancel"; }
-            Check(selected.toolEnvironment == "custom" && EnvironmentAction("android-gradle").IsEnabled &&
+            Check(selected.toolEnvironment == "custom" && EnvironmentChoice("android-gradle").IsChecked==false &&
                 Find<TextBlock>("EnvironmentStatus").Text.Contains("自定义脚本"),"replace with custom snapshot");
             await ChangeAccessInView(() => click("DisableEnvironment"),"Dismiss");
             Check(selected.toolEnvironment == "custom","dismiss keeps custom environment");
@@ -964,7 +1017,8 @@ namespace ForgeDesktop
             inventory.Select("android-gradle","jdk",alternative);
             Check(inventory.Save(install.Home,json),"change default while project environment is disabled");
             int priorGrants = selected.toolRoots.Length;
-            await ChangeAccessInView(enable,"Accept");
+            EnvironmentChoice("android-gradle").IsChecked=true;
+            await ChangeAccessInView(save,"Accept");
             Check(ReadProjectBindings(selected)["android-gradle"]["jdk"].path == oldJdk &&
                 selected.toolRoots.Length == priorGrants && !selected.toolRoots.Contains(alternative),
                 "re-enabling restores prior project binding, not newer global default");
@@ -986,7 +1040,8 @@ namespace ForgeDesktop
             var noImportPlan = PlanBoundBuild(rustProfile,noImport,selected);
             Check(!noImportPlan.Incomplete && noImportPlan.Grants.Count == 0 && noImportPlan.Directories == "仅 Rust 工具链目录。" &&
                 noImportPlan.Confirmation.Contains("不导入"),"omitted Cargo cache preview and grants agree");
-            await ChangeAccessInView(() => click("DisableEnvironment"),"Accept");
+            EnvironmentChoice("android-gradle").IsChecked=false;
+            await ChangeAccessInView(save,"Accept");
             BackFromTools();
             var finished = selected;
             if (!finished.Disabled)
@@ -1299,17 +1354,16 @@ namespace ForgeDesktop
             previewBindingProject = project;
             SelectToolPage(false,true);
             Render("build-environment");
-            Check(EnvironmentAction("sample-one").IsEnabled && EnvironmentAction("sample-two").IsEnabled,
+            Check(EnvironmentChoice("sample-one").IsEnabled && EnvironmentChoice("sample-two").IsEnabled,
                 "all catalog entries initially selectable");
             project.toolEnvironment = "sample-two";
             DisplayEnvironment();
             window.Width = window.MinWidth;
             window.Height = window.MinHeight;
             Render("build-environment-small");
-            Check(Visible("DisableEnvironment") && !EnvironmentAction("sample-two").IsEnabled &&
-                EnvironmentAction("sample-one").IsEnabled && (string)EnvironmentAction("sample-one").Content == "切换到 示例工具 A" &&
-                Button("EnvironmentTab").ActualWidth > 60 && EnvironmentAction("sample-two","directories").ActualWidth > 85,
-                "environment controls available at minimum width");
+            Check(EnvironmentChoice("sample-two").IsChecked==true && EnvironmentChoice("sample-one").IsChecked==false &&
+                EnvironmentChoice("sample-one").IsEnabled && Button("EnvironmentTab").ActualWidth>60 &&
+                Button("EnvironmentDirectories").ActualWidth>85,"checkbox controls available at minimum width");
             project.toolEnvironment = null;
             previewBindingProject = null;
             window.Width = 1000;
@@ -1428,6 +1482,25 @@ namespace ForgeDesktop
                     Check(jdk("build-test") == args[4] && jdk("build-second") == args[3],"persisted independent project JDKs");
                 }
                 Console.WriteLine("PASS inventory reload in fresh process");
+                return 0;
+            }
+            if (args.Length == 2 && args[0] == "--p4-reopen")
+            {
+                string home=Path.GetFullPath(args[1]);
+                string prefix=Path.Combine(Path.GetFullPath(Path.GetTempPath()),"ForgeMCP-Panel-");
+                Check(home.StartsWith(prefix,StringComparison.OrdinalIgnoreCase) &&
+                    home.EndsWith(@"\ForgeMCP-v4",StringComparison.OrdinalIgnoreCase),"P4 private fixture only");
+                var fixture=new Installation(Path.GetDirectoryName(home),Path.Combine(home,"StartMenu"));
+                var panel=new AppWindow(fixture,false);
+                var listing=panel.json.Deserialize<ProjectListing>(Commands.Execute(fixture,"list","--json","--include-environments"));
+                panel.projects=listing.projects;
+                panel.environments=listing.environments;
+                panel.PrepareTools(listing.projects.Single(p=>p.alias=="binding-project"),true);
+                panel.SelectToolPage(false,true);
+                Check(panel.EnvironmentChoice("android-gradle").IsChecked==false &&
+                    new[]{"node-npm","go","rust-cargo"}.All(id=>panel.EnvironmentChoice(id).IsChecked==true) &&
+                    !panel.Button("SaveBuildChoices").IsEnabled,"fresh panel restores all saved choices, no new draft");
+                Console.WriteLine("PASS saved P4 checkboxes in a fresh panel");
                 return 0;
             }
             if (args.Length == 4 && args[0] == "--tray-peer") return TrayPeer(args);

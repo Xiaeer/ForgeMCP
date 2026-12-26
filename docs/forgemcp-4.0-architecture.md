@@ -207,9 +207,9 @@ Core 在一次只读 MXC 查询中使用 `Get-Command -CommandType Application -
 
 JSON 按环境标识、依赖键组织。每项都要提供 `path`，用 `path: null` 明确省略可选缓存。面板用 `version: null` 表示确认时版本未知，保存前若检测到版本需重新确认。命令行省略 `version` 字段时由 Core 检测。Core 复核登记身份、目录和标志、版本、禁止项、重叠及最小只读范围，任何一项失败均不发布本次更改。详情只可经本机 `project tools <alias> bindings --project-id <UUID>` 读取，不新增 MCP 工具或普通列表字段。
 
-`project tools <alias> env <内置标识>|<setup.ps1>|off` 仅变更环境。单一内置环境沿用原标识，多项用逗号连接，在同一个写入型 Shell 中按顺序独立执行，初始化脚本合计最多 16 KiB。自定义脚本独占该设置，仅保存导入时的 UTF-8 快照。不要导入含凭据或未经审核的脚本。停用或切换环境保留只读授权，如需撤销请到目录权限页。降级到不支持新标识的版本前先停用环境。
+`project tools <alias> env <内置标识>|<setup.ps1>|off` 仅变更环境。`env` 支持单一内置标识；多项改用 `prepare <逗号分隔的标识列表>`，无需增加授权时不传目录。在同一个写入型 Shell 中各项按顺序独立执行，初始化脚本合计最多 16 KiB。自定义脚本独占该设置，仅保存导入时的 UTF-8 快照。不要导入含凭据或未经审核的脚本。停用或切换环境保留只读授权，如需撤销请到目录权限页。降级到不支持新标识的版本前先停用环境。
 
-Core 编译时嵌入[内置环境清单](../crates/forgemcp-server/src/project_registry/environments.rs)和对应脚本。内置环境记录保存稳定标识（如 `android-gradle`），显式选择单独记录在同一项目登记内。Core 拒绝未知标识。普通 `project list --json` 保持项目数组格式。面板使用 `project list --json --include-environments` 同时读取 `projects` 和 `environments`，按清单顺序生成卡片、切换按钮与确认提示。清单只返回展示信息，不返回初始化脚本。此接口仅供本机管理使用。
+Core 编译时嵌入[内置环境清单](../crates/forgemcp-server/src/project_registry/environments.rs)和对应脚本。内置环境记录保存稳定标识（如 `android-gradle`），显式选择单独记录在同一项目登记内。Core 拒绝未知标识。普通 `project list --json` 保持项目数组格式。面板使用 `project list --json --include-environments` 同时读取 `projects` 和 `environments`，按清单顺序生成共用的环境复选框、状态和逐项配置入口。管理项目时还原全部启用项；启停、改选的工具和新增授权统一预览，确认后写入；取消不提交草稿。清单只返回展示信息，不返回初始化脚本。此接口仅供本机管理使用。
 
 执行写入型 Shell 时，Core 将配置传给单次辅助进程。初始化脚本在同一个禁网 MXC 内、用户命令之前以单独的 PowerShell 作用域运行。用 `$env:` 设置子进程环境，遇到不可恢复的初始化错误用 `throw` 中止。只读 Shell、健康检查和受控 Git 不加载这个脚本。配置不能扩大工具目录授权。已绑定环境的路径与已知版本作为结构化数据传入，不拼成脚本文本；仅在工作目录标志匹配后，复核所需目录是否获准、标志是否可读，以及已知版本是否一致。拒绝时不会执行用户命令或静默换用其他候选。
 

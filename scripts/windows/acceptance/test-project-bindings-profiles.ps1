@@ -1,7 +1,41 @@
 # Run in a fresh PowerShell process (5.1 or 7). Synthetic profile/launcher
 # checks only; this does not replace the new Core's real MXC acceptance.
+param([switch]$P4Probe,[string]$Fixture,[string]$Cwd,[string]$Groups,[string]$Expected,[ValidateSet('none','seed','verify')][string]$KeyCheck='none')
 $ErrorActionPreference = 'Stop'
 $profiles = Join-Path (Split-Path $PSScriptRoot) 'environments'
+if ($P4Probe) {
+    # New process on every probe, just as independent write-shell calls do not
+    # inherit activation from an earlier cwd. No access to real tool caches.
+    $Fixture=[IO.Path]::GetFullPath($Fixture)
+    if ([IO.Path]::GetDirectoryName($Fixture) -ne ([IO.Path]::GetTempPath()).TrimEnd('\') -or
+        [IO.Path]::GetFileName($Fixture) -notmatch '^forge-p3-[a-f0-9]{32}$' -or
+        $env:FORGEMCP_TOOL_HOME -ne (Join-Path $Fixture 'private') -or
+        $Cwd -notin @('android','web','server','rust','mixed','docs') -or
+        @($Groups.Split(',') | Where-Object { $_ -notin @('android-gradle','node-npm','go','rust-cargo') }).Count) {
+        throw 'P4 fresh-process probes are limited to this test fixture and shipped profiles.'
+    }
+    Set-Location -LiteralPath (Join-Path $Fixture $Cwd)
+    $env:HOME = Join-Path $Fixture ('h-'+[Guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($env:HOME)
+    . "$profiles\project-bindings.ps1"
+    foreach ($group in $Groups.Split(',')) { & "$profiles\$group.ps1" }
+    $actual=@()
+    if ($env:JAVA_HOME -eq (Join-Path $Fixture jdk-a) -and $env:ANDROID_USER_HOME -eq (Join-Path $Fixture 'private\android')) { $actual+='android' }
+    if ($env:npm_config_cache -eq (Join-Path $Fixture npm-b)) { $actual+='node' }
+    if ($env:GOROOT -eq (Join-Path $Fixture go-b)) { $actual+='go' }
+    if ($env:CARGO_HOME -eq (Join-Path $Fixture 'private\cargo') -and $env:PATH.Split(';') -contains (Join-Path $Fixture 'rust-b\bin')) { $actual+='rust' }
+    if (!$actual.Count) { $actual=@('none') }
+    if (($actual -join ',') -ne $Expected) { throw "P4 cwd=$Cwd expected $Expected got $($actual -join ',')" }
+    if ($KeyCheck -ne 'none') {
+        if ($actual -notcontains 'android') { throw 'Key check requires Android to be active' }
+        $keyFile=Join-Path $env:ANDROID_USER_HOME 'debug.keystore'
+        if ($KeyCheck -eq 'seed') { [IO.File]::WriteAllBytes($keyFile,[byte[]](7,34,91,16)) }
+        elseif ([Convert]::ToBase64String([IO.File]::ReadAllBytes($keyFile)) -ne 'ByJbEA==') { throw 'Persistent debug key marker changed' }
+        else { Write-Output 'PASS P4 private Android key marker unchanged after fresh disable/restore processes' }
+    }
+    Write-Output "PASS P4 fresh process cwd=$Cwd activated=$Expected"
+    return
+}
 $base = Join-Path ([IO.Path]::GetTempPath()) ('forge-p3-' + [Guid]::NewGuid().ToString('N'))
 $oldLocation = Get-Location
 function P($path) { Join-Path $base $path }
@@ -97,6 +131,22 @@ try {
     }
     SetRoots $allRoots
     SetBindings $bindings
+    F 'mixed\package.json' '{}'; F 'mixed\go.work' 'go 1.26'
+    F 'mixed\gradlew.bat'
+    F 'mixed\gradle\wrapper\gradle-wrapper.properties' "distributionUrl=$url"
+    $exe=(Get-Process -Id $PID).Path
+    $all='android-gradle,node-npm,go,rust-cargo'
+    $others='node-npm,go,rust-cargo'
+    foreach ($scenario in @(
+        @{cwd='android';ids=$all;want='android';key='seed'},@{cwd='web';ids=$all;want='node'},@{cwd='server';ids=$all;want='go'},
+        @{cwd='rust';ids=$all;want='rust'},@{cwd='mixed';ids=$all;want='android,node,go'},@{cwd='docs';ids=$all;want='none'},
+        @{cwd='android';ids=$others;want='none'},@{cwd='mixed';ids=$others;want='node,go'},
+        @{cwd='rust';ids=$others;want='rust'},@{cwd='android';ids=$all;want='android';key='verify'},
+        @{cwd='mixed';ids="$others,android-gradle";want='android,node,go'})) {
+        $keyCheck=if ($scenario.ContainsKey('key')) { $scenario.key } else { 'none' }
+        & $exe -NoProfile -NonInteractive -File $PSCommandPath -P4Probe -Fixture $base -Cwd $scenario.cwd -Groups $scenario.ids -Expected $scenario.want -KeyCheck $keyCheck
+        if ($LASTEXITCODE -ne 0) { throw "P4 profile probe failed: $($scenario.cwd)/$($scenario.ids)" }
+    }
     . "$profiles\project-bindings.ps1"
     Set-Location (P web)
     & "$profiles\node-npm.ps1"

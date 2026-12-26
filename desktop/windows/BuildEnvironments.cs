@@ -419,7 +419,7 @@ namespace ForgeDesktop
                 var existing = granted.Where(dep.Matches).ToArray();
                 if (existing.Length > 1) {
                     plan.Incomplete = true;
-                    plan.Lines.Add(dep.label + " · 多个已授权目录，请在目录权限中只保留一个\n" + String.Join("\n",existing));
+                    plan.Lines.Add(dep.label + " · 多个已授权目录，请在逐项配置中明确选择\n" + String.Join("\n",existing));
                     continue;
                 }
                 string root = existing.FirstOrDefault() ?? defaults.Resolve(profile.id,dep);
@@ -610,21 +610,21 @@ namespace ForgeDesktop
             if (!buildInventory.Save(install.Home,json))
                 throw new IOException("未能保存本机工具清单，请检查清单大小和偏好设置目录。");
             if (returnFromBuild == "add")
-            {
-                // Fill previously missing inputs in the visible draft only.
-                // Preserve explicit choices, including an omitted cache.
                 foreach (var profile in environments.Where(p => addEnabled.Contains(p.id)))
-                {
-                    var draft = addBindings[profile.id];
-                    foreach (var dep in profile.dependencies.Where(d => !draft.ContainsKey(d.key)))
-                    {
-                        string path = buildInventory.Resolve(profile.id,dep);
-                        if (path != null) draft[dep.key] = Binding(path,dep);
-                    }
-                }
-            }
+                    FillMissingDefaults(profile,addBindings[profile.id],buildInventory);
             CloseBuildPaths();
             if (!Visible("Shade")) Notify("已保存本机默认值。已有项目的配置和目录权限保持不变。",false);
+        }
+
+        // A missing required input can be filled after editing local defaults.
+        // A previously selected path or explicit cache omission must survive.
+        private static void FillMissingDefaults(EnvironmentDefinition profile,Dictionary<string,ToolBinding> draft,BuildInventory inventory)
+        {
+            foreach (var dep in profile.dependencies.Where(d => !draft.ContainsKey(d.key)))
+            {
+                string path = inventory.Resolve(profile.id,dep);
+                if (path != null) draft[dep.key] = Binding(path,dep);
+            }
         }
 
         private void CloseBuildPaths()
@@ -636,7 +636,7 @@ namespace ForgeDesktop
                 Show("AddSheet",true);
                 Text("SheetTitle","添加项目");
                 Text("SheetError","");
-                PreviewBuildChoices();
+                ShowBuildChoices();
             }
             else if (returnFromBuild == "tools")
             {
@@ -674,45 +674,68 @@ namespace ForgeDesktop
             {
                 bool recommended = BuildDependency.Local(root) && (profile.signals ?? new string[0]).Any(signal =>
                     BuildDependency.Present(root,signal) || Directory.Exists(Path.Combine(root,signal)));
-                // The checkbox stays a direct child for keyboard and automation navigation.
-                var check = new CheckBox { Tag=profile, Content=profile.title + (recommended ? "   ·   检测到项目特征" : ""),
-                    Margin=new Thickness(0,5,0,5), IsChecked=addEnabled.Contains(profile.id) };
-                var configure = new Button { Content="逐项配置 " + profile.title, HorizontalAlignment=HorizontalAlignment.Left,
-                    Margin=new Thickness(25,0,0,8), Visibility=check.IsChecked == true ? Visibility.Visible : Visibility.Collapsed };
-                check.Checked += delegate {
-                    try
-                    {
+                AppendEnvironmentRow(choices,profile,addEnabled.Contains(profile.id),true,recommended,
+                    () => {
                         if (!addBindings.ContainsKey(profile.id)) addBindings[profile.id] = NewAddBindings(profile);
-                        addEnabled.Add(profile.id);
-                        configure.Visibility = Visibility.Visible;
-                        PreviewBuildChoices();
-                    }
-                    catch (Exception error)
-                    {
-                        check.IsChecked = false;
-                        Notify(error.Message,true);
-                    }
-                };
-                check.Unchecked += delegate {
-                    addEnabled.Remove(profile.id);
-                    configure.Visibility = Visibility.Collapsed;
-                    PreviewBuildChoices();
-                };
-                configure.Click += delegate {
-                    try
-                    {
-                        var draft = ChooseProjectBindings(profile,LoadBuildInventory(),null,addBindings[profile.id]);
-                        if (draft != null) {
-                            addBindings[profile.id] = draft;
-                            PreviewBuildChoices();
-                        }
-                    }
-                    catch (Exception error) { Notify(error.Message,true); }
-                };
-                choices.Children.Add(check);
-                choices.Children.Add(configure);
+                        return addBindings[profile.id];
+                    },enabled => {
+                        if (enabled) addEnabled.Add(profile.id); else addEnabled.Remove(profile.id);
+                    },values => addBindings[profile.id] = values,
+                    null,PreviewBuildChoices);
             }
             PreviewBuildChoices();
+        }
+
+        // Both project screens use the same keyboard-accessible row, binding
+        // editor, directory precheck and version summary. Callbacks edit only
+        // the owning screen's draft; they never grant access.
+        private void AppendEnvironmentRow(StackPanel rows,EnvironmentDefinition profile,bool enabled,bool editable,
+            bool recommended,Func<Dictionary<string,ToolBinding>> get,Action<bool> toggle,
+            Action<Dictionary<string,ToolBinding>> set,Project project,Action preview,BuildPlan legacy = null,bool canConfigure = true)
+        {
+            var check = new CheckBox {Tag=profile,Content=profile.title + (recommended ? "   ·   检测到项目特征" : ""),
+                Margin=new Thickness(0,6,0,2),IsEnabled=editable,IsChecked=enabled};
+            var status = new TextBlock {Margin=new Thickness(25,0,0,4),TextWrapping=TextWrapping.Wrap};
+            var configure = new Button {Content="逐项配置 " + profile.title,HorizontalAlignment=HorizontalAlignment.Left,
+                Margin=new Thickness(25,0,0,8),IsEnabled=editable && canConfigure};
+            Action refresh = () => {
+                bool on = check.IsChecked == true;
+                configure.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+                if (!on) {status.Text="未勾选"; status.ToolTip=null; return;}
+                if (legacy != null) {
+                    status.Text="旧版解析（尚未绑定） · " +
+                        (legacy.Incomplete || legacy.Grants.Count>0 ? "请逐项核对工具和授权" : "目录预检通过");
+                    status.ToolTip=legacy.Preview;
+                    return;
+                }
+                var picks = get();
+                var plan = PlanBoundBuild(profile,picks,project);
+                var versions = profile.dependencies.Select(d => {
+                    ToolBinding choice;
+                    return !picks.TryGetValue(d.key,out choice) ? d.label+"：未选择" :
+                        d.label+"："+(choice.path == null ? "不使用缓存" : (choice.version ?? "版本未知"));
+                });
+                status.Text=(plan.Incomplete ? "需配置" : plan.Grants.Count > 0 ?
+                    (ActiveProfile(project,profile) ? "待授权，请逐项配置后保存" : "目录预检通过 · 待授权") : "目录预检通过")+
+                    " · "+String.Join("；",versions);
+                status.ToolTip=plan.Preview;
+            };
+            Action changed = () => {
+                try {toggle(check.IsChecked == true); refresh(); preview();}
+                catch (Exception error) { Notify(error.Message,true); }
+            };
+            check.Checked += delegate {changed();};
+            check.Unchecked += delegate {changed();};
+            configure.Click += delegate {
+                try {
+                    var values=ChooseProjectBindings(profile,LoadBuildInventory(),project,get());
+                    if (values != null) {set(values);legacy=null;refresh();preview();}
+                } catch (Exception error) {Notify(error.Message,true);}
+            };
+            rows.Children.Add(check);
+            rows.Children.Add(status);
+            rows.Children.Add(configure);
+            refresh();
         }
 
         private void PreviewBuildChoices()

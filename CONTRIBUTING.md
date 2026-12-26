@@ -46,6 +46,7 @@ git diff -- crates/forgemcp-protocol/src/tool-catalog.json
 
 ```powershell
 pwsh -NoProfile -File scripts/windows/build-desktop.ps1 -TestOnly -TestPanel
+pwsh -NoProfile -File scripts/windows/build-desktop.ps1 -TestOnly -TestPanelBindings
 pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -WithRust -RepositoryCheck
 pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -PanelScratch
 pwsh -NoProfile -File scripts/architecture/test-core-tunnel-decoupling.ps1
@@ -62,6 +63,7 @@ pwsh -NoProfile -File adapters/remote/test-remote-local.ps1 -WithMxc
 
 ```powershell
 pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -ProjectBindings
+pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -MultiEnvironment
 ```
 
 可用 Windows PowerShell 5.1 和 PowerShell 7 分别运行以下合成测试，检查绑定数据、版本复核和各环境初始化。真实隔离效果仍需通过上述 MXC 用例验证。
@@ -70,6 +72,8 @@ pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -Proj
 pwsh -NoProfile -File scripts/windows/acceptance/test-project-binding-helper.ps1
 pwsh -NoProfile -File scripts/windows/acceptance/test-project-bindings-profiles.ps1
 ```
+
+`-MultiEnvironment` 在同一临时项目验证四个子目录、标志共存、零匹配、停用 Android 后重启 Core 以及恢复原 JBR、目录授权和私有调试密钥槽内的测试字节。它不代替真实签名。`test-project-bindings-profiles.ps1` 另在独立 PowerShell 进程运行同一组脚本；它不验证 MXC 隔离。
 
 `-PanelScratch` 使用 `-TestOnly -TestPanel` 生成的桌面测试程序。在深层登记目录下，先通过真实 MXC 的只读和写入型 Shell 验证深层工作目录中的子进程启动，再运行新建项目、管理项目绑定和托盘测试。全程沿用 Core 分配的临时目录，无需手动设置 `TEMP` 或新增目录授权。
 
@@ -138,7 +142,7 @@ pwsh -NoProfile -File scripts/windows/acceptance/test-v4-upgrade-local.ps1 -Prev
 
 将初始化脚本放在 `scripts/windows/environments/`，在[环境清单](crates/forgemcp-server/src/project_registry/environments.rs)中增加一条定义，用 `include_str!` 嵌入脚本。标识使用小写字母开头的短名称，可含数字和连字符。标识会写入项目登记，发布后请保持稳定。用 `signals` 声明推荐环境的项目特征，用 `dependencies` 声明本机候选目录、文件标志和最小授权范围。目录标志以反斜杠结尾。不要从项目文件提取授权路径。桌面按定义生成表单和确认提示。
 
-新增环境应使用已授权的只读工具与项目专属目录，在临时项目中验证构建、拒绝路径和授权恢复。通过工作目录标志判断脚本是否适用，组合时各脚本单独执行，合计上限为 16 KiB。运行桌面测试检查选择、切换、组合和停用。安装包需重新构建才能包含新定义。
+新增环境应使用已授权的只读工具与项目专属目录，在临时项目中验证构建、拒绝路径和授权恢复。通过工作目录标志判断脚本是否适用，组合时各脚本单独执行，合计上限为 16 KiB。运行桌面测试检查四项并选、撤销草稿、独立停用和恢复。安装包需重新构建才能包含新定义。
 
 ## 提交前
 

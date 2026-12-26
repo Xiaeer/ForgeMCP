@@ -2,7 +2,7 @@
 # A private release snapshot and synthetic projects only. No deployment,
 # elevation, product state, ACL updates, external network or Tunnel connection.
 [CmdletBinding()]
-param([switch]$DoctorOnly, [switch]$WithRust, [switch]$RepositoryCheck, [switch]$Benchmark, [switch]$PanelScratch, [switch]$ProjectBindings,
+param([switch]$DoctorOnly, [switch]$WithRust, [switch]$RepositoryCheck, [switch]$Benchmark, [switch]$PanelScratch, [switch]$ProjectBindings, [switch]$MultiEnvironment,
       [string]$ViteFixture, [string]$GoSdk, [string]$RustFixture,
       [string]$GradleDistribution, [string]$JbrSdk, [string]$AndroidSdk, [string]$AndroidMaven)
 
@@ -649,6 +649,90 @@ function Test-ProjectBindings {
     Assert-ExitSuccess (Invoke-AcceptanceTool 'execute_project_shell_write' $probe.Clone() 'binding-b') 'confirmed replacement version'
   } finally { Stop-AcceptanceCore }
   Write-Host 'PASS two project-pinned JDKs, restart, revocation, recovery and in-place replacement'
+}
+
+function Test-MultiEnvironment {
+  # Synthetic, marker-only selections. Exercise the real registered Core,
+  # MXC initialization, and persistent per-project tool data, not compilers.
+  $toolsRoot = Join-Path $lab 'p4 tools'
+  $jdk = "$toolsRoot\Android Studio\jbr"; $sdk = "$toolsRoot\sdk"; $gradle = "$toolsRoot\gradle"
+  $node = "$toolsRoot\node"; $npm = "$toolsRoot\npm"; $go = "$toolsRoot\go"; $rust = "$toolsRoot\rust"
+  $dist = "$gradle\wrapper\dists\gradle-9.6.1-bin\4ticwg1pgcbps2hj28r8so764"
+  foreach ($path in @("$jdk\bin","$sdk\platforms","$sdk\build-tools\36.0.0","$gradle\caches\modules-2",
+      "$dist\gradle-9.6.1\bin",$node,"$npm\_cacache","$go\bin","$go\src\runtime","$go\pkg\tool","$rust\bin",
+      "$rust\lib\rustlib\x86_64-pc-windows-msvc\lib","$repo\web","$repo\server","$repo\rust","$repo\mixed","$repo\docs")) {
+    [void][IO.Directory]::CreateDirectory($path)
+  }
+  foreach ($path in @("$jdk\bin\java.exe","$jdk\bin\javac.exe","$jdk\bin\jar.exe","$sdk\build-tools\36.0.0\aapt2.exe",
+      "$dist\gradle-9.6.1-bin.zip.ok","$dist\gradle-9.6.1\bin\gradle.bat","$node\node.exe","$node\npm.cmd","$go\bin\go.exe",
+      "$rust\bin\rustc.exe","$rust\bin\cargo.exe","$repo\web\package.json","$repo\server\go.mod",
+      "$repo\rust\Cargo.toml","$repo\mixed\package.json","$repo\mixed\go.work")) {
+    [IO.File]::WriteAllText($path,'marker')
+  }
+  [IO.File]::WriteAllLines("$jdk\release",[string[]]@('JAVA_VERSION="21.0.1"','IMPLEMENTOR="JetBrains"'))
+  [IO.File]::WriteAllText("$go\VERSION",'go1.26.0')
+  foreach ($cwd in 'android','mixed') {
+    [void][IO.Directory]::CreateDirectory("$repo\$cwd\gradle\wrapper")
+    [IO.File]::WriteAllText("$repo\$cwd\gradlew.bat",'marker')
+    [IO.File]::WriteAllText("$repo\$cwd\gradle\wrapper\gradle-wrapper.properties",'distributionUrl=https://services.gradle.org/distributions/gradle-9.6.1-bin.zip')
+  }
+  $bindings = @{
+    'android-gradle'=@{jdk=@{path=$jdk;version='21.0.1'};sdk=@{path=$sdk};gradle=@{path=$gradle}}
+    'node-npm'=@{node=@{path=$node};npm=@{path=$npm}}
+    'go'=@{goroot=@{path=$go;version='go1.26.0'};gomodcache=@{path=$null}}
+    'rust-cargo'=@{rust=@{path=$rust};cargo=@{path=$null}}
+  }
+  $all='android-gradle,node-npm,go,rust-cargo'
+  Set-FixtureBinding 'alpha' $all $bindings
+  function P4-Project { Invoke-ProjectCommand @('list','--json') | ConvertFrom-Json | Where-Object alias -eq 'alpha' }
+  $initial=P4-Project
+  $grants=@($initial.toolRoots | Sort-Object) -join '|'
+  Assert-Acceptance ($initial.toolEnvironment -eq $all -and @($initial.toolRoots).Count -eq 8) 'four profiles and exactly eight read-only grants'
+  $probe=@'
+[ordered]@{jdk=$env:JAVA_HOME; android=$env:ANDROID_USER_HOME; npm=$env:npm_config_cache; go=$env:GOROOT; cargo=$env:CARGO_HOME; firstPath=$env:PATH.Split(';')[0]} | ConvertTo-Json -Compress
+'@
+  function P4-Probe($cwd,$active) {
+    $result=Invoke-AcceptanceShell -Cwd $cwd -Write -Command $probe
+    Assert-ExitSuccess $result "P4 initialization in $cwd"
+    $v=$result.stdout.Trim() | ConvertFrom-Json
+    $actual=@()
+    if ($v.jdk -or $v.android) {
+      Assert-Acceptance ($v.jdk -eq $jdk -and $v.android) "selected JBR and private Android home in $cwd"
+      $actual+='android'
+    }
+    if ($v.npm) { Assert-Acceptance ($v.npm -eq $npm) "selected npm cache in $cwd"; $actual+='node' }
+    if ($v.go) { Assert-Acceptance ($v.go -eq $go) "selected GOROOT in $cwd"; $actual+='go' }
+    if ($v.cargo) { Assert-Acceptance ($v.firstPath -eq "$rust\bin") "selected Rust in $cwd"; $actual+='rust' }
+    Assert-Acceptance (($actual -join ',') -eq $active) "in $cwd expected '$active', saw '$($actual -join ',')'"
+  }
+  try {
+    Start-AcceptanceCore
+    P4-Probe android android; P4-Probe web node; P4-Probe server go; P4-Probe rust rust
+    P4-Probe mixed 'android,node,go'; P4-Probe docs ''
+    # Write known bytes into this disposable project's debug.keystore slot.
+    # Verify its identity across disable/restart; this is not an APK signing test.
+    $mark=Invoke-AcceptanceShell -Cwd android -Write -Command '[IO.File]::WriteAllBytes((Join-Path $env:ANDROID_USER_HOME debug.keystore),[byte[]](7,34,91,16))'
+    Assert-ExitSuccess $mark 'write fixture key only inside private Android home'
+    $null=Invoke-ProjectCommand @('tools','alpha','prepare','node-npm,go,rust-cargo','--project-id',$initial.projectId)
+    Stop-AcceptanceCore; Start-AcceptanceCore
+    P4-Probe android ''; P4-Probe web node; P4-Probe server go; P4-Probe rust rust; P4-Probe mixed 'node,go'
+    $after=P4-Project
+    Assert-Acceptance ((@($after.toolRoots | Sort-Object) -join '|') -eq $grants) 'disable and restart preserve exact grants'
+    $saved=Invoke-ProjectCommand @('tools','alpha','bindings','--project-id',$initial.projectId) | ConvertFrom-Json
+    $android=$saved.'android-gradle'
+    Assert-Acceptance ($after.toolEnvironment -eq 'node-npm,go,rust-cargo' -and $android.jdk.path -eq $jdk -and
+      $android.jdk.version -eq '21.0.1' -and $android.sdk.path -eq $sdk -and $android.gradle.path -eq $gradle) 'disabled Android selections survive restart'
+    # The panel appends the restored group and resubmits its saved choices.
+    Set-FixtureBinding 'alpha' 'node-npm,go,rust-cargo,android-gradle' @{'android-gradle'=$android}
+    P4-Probe android android
+    P4-Probe mixed 'android,node,go'
+    $key=Invoke-AcceptanceShell -Cwd android -Write -Command '[Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $env:ANDROID_USER_HOME debug.keystore)))'
+    Assert-ExitSuccess $key 'read private key marker after re-enable'
+    Assert-Acceptance ($key.stdout.Trim() -eq 'ByJbEA==') 'same private key marker after restart and re-enable'
+    $after=P4-Project
+    Assert-Acceptance ((@($after.toolRoots | Sort-Object) -join '|') -eq $grants) 'restore does not grant anything extra'
+  } finally { Stop-AcceptanceCore }
+  Write-Host 'PASS four cwd profiles, mixed and unmatched markers, independent disable/restart/restore, exact JBR, grants and private key bytes'
 }
 
 function Test-OfflineRust {
@@ -1329,6 +1413,10 @@ try {
   Write-Host 'PASS redirect rejected before registering any project'
   $null = Invoke-ProjectCommand @('add',$repo,'--alias','alpha','--enable-shell')
   $null = Invoke-ProjectCommand @('add',$other,'--alias','beta')
+  if ($MultiEnvironment) {
+    Test-MultiEnvironment
+    return
+  }
   if ($ProjectBindings) {
     Test-ProjectBindings
     return
