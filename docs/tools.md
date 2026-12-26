@@ -61,5 +61,6 @@ ForgeMCP 4.0 提供 28 个工具。客户端应读取 `tools/list` 的所有页�
 - Go 构建将 `cwd` 设为含 `go.mod` 或 `go.work` 的起始目录（例如 `server`）。可运行 `go test ./...` 和 `go build ./...`。只使用本地工具链，外部模块从只读下载缓存导入项目私有缓存。缺包时报告模块和版本，请本机用户补齐。
 - 对 Vite 6.1 至 7.x 的常规 `vite build`，将 `cwd` 设为同时包含 `package.json` 和 `vite.config.ts` 的目录。内置 Node.js / npm 环境为此命令补充 `--configLoader runner`。指定其他配置文件时可自行传入兼容的加载器。无需开放父目录。
 - `wait` 模式同步等待最多 30 秒。远程 MCP 调用要保留同一 `Mcp-Session-Id`，并在每次请求上携带有效的 Bearer 令牌。收到 `taskId` 后，在同一连接查询原任务，避免重复启动。任务自身仍受 `timeoutSeconds` 限制。已取消的任务可能没有输出。
+- 只读和写入型 Shell 每次调用都有独享的 `HOME`、`TEMP`、`TMP` 和 `TMPDIR`，指向同一短路径。命令结束后清理，请勿将其作为跨命令缓存或将其覆盖为项目目录。
 - 写入型 Shell 的 `changes` 记录有数量上限，无法通过文件历史回滚。运行构建或测试前，先用版本控制保存重要修改。
 - 使用最新的 HEAD、索引和文件版本进行暂存。提交前立即调用 `git_diff` 并设 `staged=true`，检查完整暂存区。提交包含其全部变更。Git 专用工具只操作本地仓库。

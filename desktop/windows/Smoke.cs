@@ -475,8 +475,23 @@ namespace ForgeDesktop
                 new System.Collections.Generic.Dictionary<string,string>{{"jdk",legacyJdk}})),"seed legacy build preferences");
             string old = PanelPreferences.BuildPaths(install.Home);
             EditBuildPaths("list");
-            Check(buildInventory.Preferred("jdk") == legacyJdk &&
+            Check(buildInventory.Preferred("android-gradle","jdk") == legacyJdk &&
                 PanelPreferences.BuildInventory(install.Home) == null,"legacy read retains choice without rewriting preferences");
+
+            Func<Expander[]> groups = () => Find<StackPanel>("BuildPaths").Children.OfType<Expander>().ToArray();
+            Func<string,Expander> group = id => groups().Single(g => (string)g.Tag == id);
+            Func<string,string> header = id => ((TextBlock)group(id).Header).Text;
+            Check(groups().Select(g => (string)g.Tag).SequenceEqual(new[]{"android-gradle","node-npm","go","rust-cargo"}) &&
+                groups().All(g => !g.IsExpanded) && header("android-gradle").Contains("缺失：Android SDK"),
+                "four collapsed groups expose missing dependencies");
+            // Save a genuine P1-shaped inventory (unscoped preference keys).
+            string p1 = json.Serialize(new {schema=1, preferred=buildInventory.preferred, tools=buildInventory.tools});
+            CloseBuildPaths();
+            Check(PanelPreferences.SaveBuildInventory(install.Home,p1),"seed P1 encrypted inventory");
+            EditBuildPaths("list");
+            Check(buildInventory.Resolve("android-gradle",jdkDep) == legacyJdk &&
+                PanelPreferences.BuildInventory(install.Home) == p1,"P1 selection inherited without a migration write");
+            group("android-gradle").IsExpanded = true;
 
             Func<string,string> jdkHints = h => h == "%JAVA_HOME%" ? legacyJdk :
                 h.Replace("%ProgramFiles%",Path.Combine(root,"Programs"));
@@ -514,18 +529,22 @@ namespace ForgeDesktop
             buildInventory.Merge(jdkDep,detectedJdks);
             buildInventory.Merge(goDep,detectedGo);
             buildInventory.Merge(nodeDep,detectedNode);
-            foreach (var dep in Dependencies()) AddBuildLocation(dep,Path.Combine(root,dep.key));
-            AddBuildLocation(jdkDep,extraJdk);
-            AddBuildLocation(jdkDep,legacyJdk.ToUpperInvariant().Replace('\\','/') + "/");
+            foreach (var env in environments)
+                foreach (var dep in env.dependencies) AddBuildLocation(env.id,dep,Path.Combine(root,dep.key));
+            AddBuildLocation("android-gradle",jdkDep,extraJdk);
+            AddBuildLocation("android-gradle",jdkDep,legacyJdk.ToUpperInvariant().Replace('\\','/') + "/");
             Check(buildInventory.VisibleEntries("jdk").Count() == 3,"manual and automatic roots deduplicated");
-            Check(buildEditors["jdk"].Items.OfType<BuildChoice>().Count(c => c.Entry != null && c.Version == "21.0.5") == 3,
+            Check(buildEditors["android-gradle/jdk"].Items.OfType<BuildChoice>().Count(c => c.Entry != null && c.Version == "21.0.5") == 3,
                 "same-version JDKs separately selectable");
-            Check(buildEditors["node"].SelectedItem.ToString().Contains("版本未知"),"unknown version clearly displayed");
+            Check(buildEditors["node-npm/node"].SelectedItem.ToString().Contains("版本未知"),"unknown version clearly displayed");
             buildInventory.Merge(jdkDep,detectedJdks);
             ShowBuildEditors();
-            Check(buildInventory.Preferred("jdk") == legacyJdk &&
+            Check(buildInventory.Preferred("android-gradle","jdk") == legacyJdk &&
                 buildInventory.VisibleEntries("jdk").Single(e => e.path == legacyJdk).sources.Contains("手动添加"),
                 "redetection preserves merged manual entry and selected default");
+            Check(group("android-gradle").IsExpanded && groups().Count(g => g.IsExpanded) == 1 &&
+                groups().All(g => ((TextBlock)g.Header).Text.Contains("目录预检就绪")),
+                "editing keeps the active group expanded and refreshes all directory prechecks");
             // Simulate an older inventory that accepted arbitrary product text.
             buildInventory.VisibleEntries("node").Single().version = "built by test@example.invalid 22";
             SaveBuildLocations();
@@ -539,26 +558,28 @@ namespace ForgeDesktop
             var reloaded = BuildInventory.Load(install.Home,json,Dependencies());
             Check(reloaded.VisibleEntries("node").Single().version == null,
                 "do not redisplay unrelated product text from a saved inventory");
-            Check(reloaded.Preferred("jdk") == legacyJdk &&
+            Check(reloaded.Preferred("android-gradle","jdk") == legacyJdk &&
                 reloaded.VisibleEntries("jdk").Single(e => e.path == extraJdk).sources.Contains("手动添加"),
                 "manual entries and default survive persisted reread");
             Check(!PanelPreferences.SaveBuildInventory(install.Home,new string('x',256*1024+1)) &&
                 File.ReadAllBytes(encrypted).SequenceEqual(snapshot),"oversize save preserves prior inventory");
             EditBuildPaths("list");
-            AddBuildLocation(jdkDep,studio);
-            RemoveBuildLocation(jdkDep);
+            AddBuildLocation("android-gradle",jdkDep,studio);
+            RemoveBuildLocation("android-gradle",jdkDep);
             CloseBuildPaths();
             Check(File.ReadAllBytes(encrypted).SequenceEqual(snapshot),"cancel selection/removal preserves previous inventory");
 
             File.WriteAllText(Path.Combine(extraJdk,"release"),"JAVA_VERSION=\"25.0.5\"\n");
             File.Delete(Path.Combine(node,"node.exe"));
             EditBuildPaths("list");
-            var changed = buildEditors["jdk"].Items.OfType<BuildChoice>().Single(c => c.Path == extraJdk);
+            var changed = buildEditors["android-gradle/jdk"].Items.OfType<BuildChoice>().Single(c => c.Path == extraJdk);
             Check(changed.Version == "25.0.5" && changed.Entry.version == "21.0.5" &&
                 changed.Detail.Contains("清单原记录版本：21.0.5"),"version drift retains original metadata");
-            var missing = (BuildChoice)buildEditors["node"].SelectedItem;
+            var missing = (BuildChoice)buildEditors["node-npm/node"].SelectedItem;
             Check(!missing.Available && missing.ToString().Contains("不可用") &&
-                buildInventory.Resolve(nodeDep) == node,"missing explicit default is not silently replaced");
+                buildInventory.Resolve("node-npm",nodeDep) == node,"missing explicit default is not silently replaced");
+            Check(header("node-npm").Contains("缺失：Node.js") && header("android-gradle").Contains("就绪"),
+                "missing selected tool changes only its group status");
             CloseBuildPaths();
             create(nodeDep,node);
 
@@ -584,9 +605,73 @@ namespace ForgeDesktop
                 "add and authorize together without enabling shell");
             string registration = Commands.Execute(install,"list","--json");
             EditBuildPaths("list");
-            var jdkChoice = buildEditors["jdk"];
+            var cacheDep = Dependencies().Single(d => d.key == "gomodcache");
+            var goEnv = environments.Single(e => e.id == "go");
+            string goCache = Path.Combine(root,"gomodcache");
+            var cacheCandidate = cacheDep.Discover(h => h == "%GOMODCACHE%" ? goCache : "","").ToArray();
+            group("android-gradle").IsExpanded = true;
+            var jbrEditor = buildEditors["android-gradle/jdk"];
+            jbrEditor.SelectedItem = jbrEditor.Items.OfType<BuildChoice>().Single(c => c.Path == studio);
+            ((StackPanel)group("android-gradle").Content).Children.OfType<Button>().Single()
+                .RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            Check(group("android-gradle").IsExpanded && buildInventory.Preferred("android-gradle","jdk") == studio,
+                "group redetection keeps edited JBR and open state");
+            Button("SaveBuildPaths").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            Check(Commands.Run(install.Panel,"--build-inventory-reload",install.Home,studio,extraJdk).Trim() ==
+                "PASS inventory reload in fresh process","new JBR and other groups' defaults persist independently");
+            Check(Commands.Execute(install,"list","--json") == registration,"changing default JBR keeps project and grants unchanged");
+            EditBuildPaths("list");
+            var cacheEditor = buildEditors["go/gomodcache"];
+            Func<string> goScope = () => ((StackPanel)group("go").Content).Children.OfType<TextBlock>()
+                .Single(t => t.Text.StartsWith("项目确认时的只读授权范围",StringComparison.Ordinal)).Text;
+            Check(goScope().Contains(@"cache\download"),"selected Go cache explains narrow grant");
+            cacheEditor.SelectedItem = cacheEditor.Items.OfType<BuildChoice>().Single(c => c.Omitted);
+            Check(goScope().Contains("GOROOT") && !goScope().Contains("缓存"),"Go scope changes immediately on opt-out");
+            buildInventory.Merge(cacheDep,cacheCandidate);
+            ShowBuildEditors();
+            var omitted = PlanBuild(goEnv,buildInventory,null);
+            Check(cacheCandidate.Length == 1 && header("go").Contains("就绪") &&
+                buildInventory.Resolve("go",cacheDep) == null && !omitted.Incomplete &&
+                omitted.Grants.SequenceEqual(new[]{go}) && omitted.Preview.Contains("不新增授权") &&
+                goScope().EndsWith(omitted.Directories,StringComparison.Ordinal) && !omitted.Confirmation.Contains("模块下载缓存"),
+                "no-cache choice ignores detected candidate and requests only GOROOT");
+            SaveBuildLocations();
+            EditBuildPaths("list");
+            Check(((BuildChoice)buildEditors["go/gomodcache"].SelectedItem).Omitted && !goScope().Contains("缓存"),
+                "explicit no-cache and matching scope survive reopening");
+            // Reusing the P1 inventory in another environment must not share a default override.
+            buildInventory.Select("example-env","jdk",extraJdk);
+            Check(buildInventory.Preferred("android-gradle","jdk") == studio,"scoped choices can share inventory without changing siblings");
+            AddBuildLocation("go",cacheDep,Path.Combine(root,"unavailable-cache"));
+            Check(header("go").Contains("缺失：") && PlanBuild(goEnv,buildInventory,null).Incomplete,
+                "explicit missing cache is not treated as a valid opt-out");
+            cacheEditor = buildEditors["go/gomodcache"];
+            cacheEditor.SelectedItem = cacheEditor.Items.OfType<BuildChoice>().Single(c => c.Path == goCache);
+            Check(goScope().Contains(@"cache\download"),"reselecting a Go cache restores narrow grant explanation");
+            Button("CloseSheet").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            Check(LoadBuildInventory().Preferred("go","gomodcache") == BuildInventory.NoCache &&
+                LoadBuildInventory().Preferred("example-env","jdk") == legacyJdk &&
+                Commands.Execute(install,"list","--json") == registration,"cancel leaves saved defaults, project and grants intact");
+            string goOnly = Path.Combine(root,"go only");
+            Directory.CreateDirectory(goOnly);
+            File.WriteAllText(Path.Combine(goOnly,"go.mod"),"module example.invalid/stdlib");
+            Sheet(true,"添加项目");
+            Box("ProjectPath").Text = goOnly;
+            Box("Alias").Text = "go-no-cache";
+            Find<CheckBox>("AllowShell").IsChecked = false;
+            Find<StackPanel>("BuildChoices").Children.OfType<CheckBox>()
+                .Single(c => ((EnvironmentDefinition)c.Tag).id == "go").IsChecked = true;
+            Check(!addPlan.Incomplete && addPlan.Grants.SequenceEqual(new[]{go}),"add sheet requests only GOROOT for Go");
+            await Register();
+            var goProject = projects.Single(p => p.alias == "go-no-cache");
+            Check(goProject.toolEnvironment == "go" && goProject.toolRoots.SequenceEqual(new[]{go}) && goProject.Disabled,
+                "Core registered only the Go toolchain, not the cache or Shell access");
+            Commands.Execute(install,"remove",goProject.alias,"--confirm","--project-id",goProject.projectId);
+            await ReadProjects();
+            EditBuildPaths("list");
+            var jdkChoice = buildEditors["android-gradle/jdk"];
             jdkChoice.SelectedItem = jdkChoice.Items.OfType<BuildChoice>().Single(c => c.Path == legacyJdk);
-            RemoveBuildLocation(jdkDep);
+            RemoveBuildLocation("android-gradle",jdkDep);
             buildInventory.Merge(jdkDep,detectedJdks);
             ShowBuildEditors();
             Check(!buildInventory.VisibleEntries("jdk").Any(e => e.path == legacyJdk) &&
@@ -600,18 +685,19 @@ namespace ForgeDesktop
             removed.Merge(jdkDep,detectedJdks);
             Check(!removed.VisibleEntries("jdk").Any(e => e.path == legacyJdk),"removal survives persisted reread and redetection");
             EditBuildPaths("list");
-            AddBuildLocation(jdkDep,legacyJdk);
+            AddBuildLocation("android-gradle",jdkDep,legacyJdk);
             SaveBuildLocations();
             Check(Commands.Execute(install,"list","--json") == registration,"manual re-add does not change project registration or grants");
-            var goPlan = PlanBuild(environments.Single(e => e.id == "go"),BuildLocations(),fixture);
-            Check(!goPlan.Incomplete && goPlan.Grants.Count == 0,"reuse narrow Go download grant");
-            var rustPlan = PlanBuild(environments.Single(e => e.id == "rust-cargo"),BuildLocations(),fixture);
+            var goPlan = PlanBuild(environments.Single(e => e.id == "go"),LoadBuildInventory(),fixture);
+            Check(!goPlan.Incomplete && goPlan.Grants.Count == 0 && goPlan.Directories.Contains(@"cache\download") &&
+                goPlan.Confirmation == goEnv.confirmation,"existing Go download grant remains visible after default opt-out");
+            var rustPlan = PlanBuild(environments.Single(e => e.id == "rust-cargo"),LoadBuildInventory(),fixture);
             Check(!rustPlan.Incomplete && rustPlan.Grants.Count == 0,"reuse narrow Cargo registry grants");
             var android = environments.Single(e => e.id == "android-gradle");
             string jdk = Path.Combine(root,"jdk");
             Commands.Execute(install,"tools",fixture.alias,"remove",jdk);
             await ReadProjects();
-            var plan = PlanBuild(android,BuildLocations(),projects.Single());
+            var plan = PlanBuild(android,LoadBuildInventory(),projects.Single());
             Check(plan.Incomplete && plan.Grants.Count == 0 && plan.Preview.Contains("已禁止"),"respect exclusions");
             Commands.Execute(install,"tools",fixture.alias,"restore",jdk);
             await ReadProjects();
@@ -624,6 +710,7 @@ namespace ForgeDesktop
             Commands.Execute(install,"remove",fixture.alias,"--confirm","--project-id",fixture.projectId);
             await ReadProjects();
             Check(PanelPreferences.SaveBuildInventory(install.Home,json.Serialize(new BuildInventory())),"clear fixture inventory");
+            Console.WriteLine("PASS P2 grouped defaults, independent JBR restart, Go optional cache, cancellation and unchanged project grants");
             Console.WriteLine("PASS P1 multi-location inventory, version/source discovery, persistence, cancellation, removal and unchanged project grants");
             Console.WriteLine("PASS reusable build paths, multi-profile add, blocked grant and one-step repair");
         }
@@ -1079,10 +1166,17 @@ namespace ForgeDesktop
                     "inventory restart fixture boundary");
                 var inventory = BuildInventory.Load(home,new System.Web.Script.Serialization.JavaScriptSerializer(),
                     new BuildDependency[0]);
-                Check(inventory.Preferred("jdk") == args[2] &&
+                Check(inventory.Preferred("android-gradle","jdk") == args[2] &&
                     inventory.VisibleEntries("jdk").Any(e => e.path == args[3] &&
                     e.version == "21.0.5" && e.sources.Contains("手动添加")),
                     "fresh process reload of preferred and manually added JDK");
+                string root = Path.GetDirectoryName(args[3]);
+                foreach (string field in new[]{"android-gradle/sdk","android-gradle/gradle","node-npm/node","node-npm/npm",
+                    "go/goroot","go/gomodcache","rust-cargo/rust","rust-cargo/cargo"})
+                {
+                    string[] ids = field.Split('/');
+                    Check(inventory.Preferred(ids[0],ids[1]) == Path.Combine(root,ids[1]),"fresh process retained " + field);
+                }
                 Console.WriteLine("PASS inventory reload in fresh process");
                 return 0;
             }

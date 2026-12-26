@@ -6,6 +6,7 @@ use super::*;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Launch {
     project_root: Boundary,
+    project_storage: PathBuf,
     scratch_root: PathBuf,
     tool_roots: Vec<PathBuf>,
     excluded_tool_roots: Vec<PathBuf>,
@@ -161,12 +162,16 @@ impl RuntimeConfig {
     pub(super) fn prepare(launch: Launch) -> Result<(Self, Request), String> {
         let Launch {
             project_root,
+            project_storage,
             scratch_root,
             tool_roots,
             excluded_tool_roots,
             request,
         } = launch;
         if !project_root.path.is_absolute()
+            || !project_storage.is_absolute()
+            || project_storage.parent().is_none()
+            || paths_overlap(&project_root.path, &project_storage)
             || !scratch_root.is_absolute()
             || paths_overlap(&project_root.path, &scratch_root)
             || tool_roots.len() > MAX_TOOL_ROOTS
@@ -302,10 +307,10 @@ impl RuntimeConfig {
             if access != "workspace-write" || script.len() > 16 * 1024 || script.contains('\0') {
                 return Err("Invalid MXC tool environment".into());
             }
-            let home = scratch_root
-                .parent()
-                .ok_or("Missing project storage")?
-                .join("tools");
+            // Per-call scratch can be outside the project UUID directory.
+            // Only the controller's project storage owns persistent tool data.
+            locks.push(pin_directory(&project_storage)?);
+            let home = project_storage.join("tools");
             if paths_overlap(&home, &project_root.path)
                 || paths_overlap(&home, &scratch_root)
                 || roots.iter().any(|p| paths_overlap(p, &home))

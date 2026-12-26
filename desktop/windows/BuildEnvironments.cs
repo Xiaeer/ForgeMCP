@@ -36,6 +36,8 @@ namespace ForgeDesktop
             return marker.Length == 0 || marker.EndsWith("\\",StringComparison.Ordinal) ? Directory.Exists(path) : File.Exists(path);
         }
 
+        internal bool Optional { get { return key == "gomodcache"; } }
+
         internal bool Matches(string root) { return markers.All(m => Present(root,m)); }
 
         // Normalize directory spelling (including slash and case variants) for
@@ -290,28 +292,43 @@ namespace ForgeDesktop
             return Entries(key).Where(e => !e.removed);
         }
 
-        internal string Preferred(string key)
+        // P1 keyed preferred paths by dependency. Unedited groups inherit that
+        // choice. A scoped override is a path, null (auto) or "" (no Go cache).
+        internal const string NoCache = "";
+        internal static string Slot(string profile,string key) { return profile + "/" + key; }
+
+        internal string Preferred(string profile,string key)
         {
             string path;
-            return preferred.TryGetValue(key,out path) ? path : null;
+            return preferred.TryGetValue(Slot(profile,key),out path) || preferred.TryGetValue(key,out path) ? path : null;
         }
 
-        internal void Select(string key,string path)
+        internal void Select(string profile,string key,string path)
         {
-            if (path == null) preferred.Remove(key);
-            else preferred[key] = path;
+            string inherited;
+            preferred.TryGetValue(key,out inherited);
+            string slot = Slot(profile,key);
+            if (String.Equals(path,inherited,StringComparison.OrdinalIgnoreCase)) preferred.Remove(slot);
+            else preferred[slot] = path;
         }
 
         internal void Remove(string key,string path)
         {
-            var item = Entry(key,path);
-            item.removed = true;
-            if (String.Equals(Preferred(key),path,StringComparison.OrdinalIgnoreCase)) preferred.Remove(key);
+            Entry(key,path).removed = true;
+            // Clear each affected group's choice without exposing an older
+            // inherited path. Unrelated tools, even at the same path, stay put.
+            foreach (var slot in preferred.Keys.Where(k => k.EndsWith("/" + key,StringComparison.Ordinal) &&
+                String.Equals(preferred[k],path,StringComparison.OrdinalIgnoreCase)).ToArray())
+                preferred[slot] = null;
+            string legacy;
+            if (preferred.TryGetValue(key,out legacy) && String.Equals(legacy,path,StringComparison.OrdinalIgnoreCase))
+                preferred.Remove(key);
         }
 
-        internal string Resolve(BuildDependency dep)
+        internal string Resolve(string profile,BuildDependency dep)
         {
-            string path = Preferred(dep.key);
+            string path = Preferred(profile,dep.key);
+            if (dep.Optional && path == NoCache) return null;
             if (path != null) return path; // missing explicit selections never silently change
             string[] paths;
             return automatic.TryGetValue(dep.key,out paths) ? paths.FirstOrDefault(p =>
@@ -324,10 +341,12 @@ namespace ForgeDesktop
         internal readonly BuildToolEntry Entry;
         internal readonly bool Available;
         internal readonly string Version;
-        internal string Path { get { return Entry == null ? null : Entry.path; } }
+        internal readonly bool Omitted;
+        internal string Path { get { return Omitted ? BuildInventory.NoCache : Entry == null ? null : Entry.path; } }
 
-        internal BuildChoice(BuildDependency dep,BuildToolEntry entry)
+        internal BuildChoice(BuildDependency dep,BuildToolEntry entry,bool omitted = false)
         {
+            Omitted = omitted;
             Entry = entry;
             Available = entry != null && dep.Matches(entry.path);
             Version = Available ? dep.ReadVersion(entry.path) : null;
@@ -336,14 +355,14 @@ namespace ForgeDesktop
 
         public override string ToString()
         {
-            return Entry == null ? "使用自动检测" : (Version ?? "版本未知") + " · " +
+            return Entry == null ? (Omitted ? "不使用模块缓存" : "使用自动检测") : (Version ?? "版本未知") + " · " +
                 (Available ? "已找到" : "不可用") + " · " + Entry.path;
         }
 
         internal string Detail
         {
             get {
-                if (Entry == null) return "使用自动检测";
+                if (Entry == null) return ToString();
                 string detail = ToString() + "\n来源：" + String.Join("、",Entry.sources);
                 if (Entry.version != null && !String.Equals(Version,Entry.version,StringComparison.Ordinal))
                     detail += "\n清单原记录版本：" + Entry.version + "；请核对工具变化。";
@@ -354,6 +373,8 @@ namespace ForgeDesktop
 
     internal sealed class BuildPlan
     {
+        public string Directories;
+        public string Confirmation;
         public readonly List<string> Grants = new List<string>();
         public readonly List<string> Lines = new List<string>();
         public bool Incomplete;
@@ -382,20 +403,14 @@ namespace ForgeDesktop
             return inventory;
         }
 
-        private Dictionary<string,string> BuildLocations()
-        {
-            var inventory = LoadBuildInventory();
-            return Dependencies().ToDictionary(d => d.key,d => inventory.Resolve(d));
-        }
-
         private static bool UnderBuildPath(string path,string root)
         {
             return (ToolDirectory.Key(path) + "\\").StartsWith(ToolDirectory.Key(root) + "\\",StringComparison.OrdinalIgnoreCase);
         }
 
-        private BuildPlan PlanBuild(EnvironmentDefinition profile,Dictionary<string,string> locations,Project project)
+        private BuildPlan PlanBuild(EnvironmentDefinition profile,BuildInventory defaults,Project project)
         {
-            var plan = new BuildPlan();
+            var plan = new BuildPlan { Directories=profile.directories, Confirmation=profile.confirmation };
             string[] granted = project == null ? new string[0] : project.toolRoots ?? new string[0];
             string[] blocked = project == null ? new string[0] : project.excludedToolRoots ?? new string[0];
             foreach (var dep in profile.dependencies ?? new BuildDependency[0])
@@ -407,7 +422,7 @@ namespace ForgeDesktop
                     plan.Lines.Add(dep.label + " · 多个已授权目录，请在目录权限中只保留一个\n" + String.Join("\n",existing));
                     continue;
                 }
-                string root = existing.FirstOrDefault() ?? locations[dep.key];
+                string root = existing.FirstOrDefault() ?? defaults.Resolve(profile.id,dep);
                 foreach (string child in dep.grants)
                 {
                     string label = child.Length == 0 ? dep.label : dep.label + " · " + child;
@@ -421,6 +436,13 @@ namespace ForgeDesktop
                         string saved = granted.FirstOrDefault(p => p.EndsWith("\\" + suffix,StringComparison.OrdinalIgnoreCase)
                             && markers.All(m => BuildDependency.Present(p,m.Substring(child.Length).TrimStart('\\'))));
                         if (saved != null) path = saved;
+                    }
+                    if (path == null && dep.Optional)
+                    {
+                        plan.Directories = "仅 Go 安装目录（GOROOT）。";
+                        plan.Confirmation = "Go 安装目录（GOROOT）只读。此项目的编译缓存单独保存。";
+                        plan.Lines.Add(dep.label + " · 未选缓存，不新增授权（标准库或完整 vendor）");
+                        continue;
                     }
                     string state;
                     if (path != null && blocked.Any(p => UnderBuildPath(p,path) || UnderBuildPath(path,p)))
@@ -472,71 +494,112 @@ namespace ForgeDesktop
             Show("ManageSheet",false);
             Show("BuildSheet",true);
             buildInventory = LoadBuildInventory();
+            Find<StackPanel>("BuildPaths").Children.Clear(); // open collapsed, independent of last visit
             ShowBuildEditors();
         }
 
         private void ShowBuildEditors()
         {
             var list = Find<StackPanel>("BuildPaths");
+            var opened = new HashSet<string>(list.Children.OfType<Expander>().Where(g => g.IsExpanded).Select(g => (string)g.Tag));
             list.Children.Clear();
             buildEditors.Clear();
-            foreach (var dep in Dependencies())
+            foreach (var profile in environments)
             {
-                list.Children.Add(new TextBlock {Text=dep.label,Style=(Style)window.FindResource("Field")});
-                var line = new DockPanel();
-                var browse = new Button { Content="浏览添加", Margin=new Thickness(8,0,0,0) };
-                var remove = new Button { Content="移除", Margin=new Thickness(8,0,0,0), IsEnabled=false,
-                    ToolTip="仅从本机工具清单移除，不删除文件、不撤销项目授权" };
-                DockPanel.SetDock(remove,Dock.Right);
-                DockPanel.SetDock(browse,Dock.Right);
-                line.Children.Add(remove);
-                line.Children.Add(browse);
-                var choices = new ComboBox { MinWidth=120, MaxDropDownHeight=250, ClipToBounds=true };
-                buildEditors.Add(dep.key,choices);
-                var status = new TextBlock { Style=(Style)window.FindResource("Caption"), TextWrapping=TextWrapping.Wrap, Margin=new Thickness(0,5,0,0) };
-                foreach (var entry in buildInventory.VisibleEntries(dep.key))
-                    choices.Items.Add(new BuildChoice(dep,entry));
-                var auto = new BuildChoice(dep,null);
-                choices.Items.Add(auto);
-                string preferred = buildInventory.Preferred(dep.key);
-                choices.SelectionChanged += delegate {
-                    var choice = choices.SelectedItem as BuildChoice;
-                    if (choice == null || buildInventory == null) return;
-                    buildInventory.Select(dep.key,choice.Path);
-                    string path = buildInventory.Resolve(dep);
-                    status.Text = choice.Entry != null ? choice.Detail : path == null ?
-                        "自动检测未找到，请浏览添加目录" :
-                        "自动检测 · " + new BuildChoice(dep,buildInventory.VisibleEntries(dep.key).First(e =>
-                            String.Equals(e.path,path,StringComparison.OrdinalIgnoreCase))).Detail;
-                    choices.ToolTip = path;
-                    remove.IsEnabled = choice.Entry != null;
+                var deps = profile.dependencies ?? new BuildDependency[0];
+                var fields = new StackPanel { Margin=new Thickness(14,4,0,12) };
+                var group = new Expander { Tag=profile.id, Content=fields, IsExpanded=opened.Contains(profile.id),
+                    HorizontalContentAlignment=HorizontalAlignment.Stretch, Margin=new Thickness(0,8,0,0) };
+                var header = new TextBlock { FontWeight=FontWeights.SemiBold, TextWrapping=TextWrapping.Wrap };
+                group.Header = header;
+                list.Children.Add(group);
+                var scope = new TextBlock { Style=(Style)window.FindResource("Caption"), TextWrapping=TextWrapping.Wrap };
+                if (!String.IsNullOrEmpty(profile.directories)) fields.Children.Add(scope);
+                Action summary = () => {
+                    var missing = deps.Where(d => {
+                        string path = buildInventory.Resolve(profile.id,d);
+                        return path == null ? !d.Optional : !d.Matches(path);
+                    }).Select(d => d.label).ToArray();
+                    header.Text = profile.title + " · " + (missing.Length == 0 ? "目录预检就绪" : "缺失：" + String.Join("、",missing));
+                    string directories = deps.Any(d => d.Optional) ? PlanBuild(profile,buildInventory,null).Directories : profile.directories;
+                    scope.Text = "项目确认时的只读授权范围：" + directories;
                 };
-                choices.SelectedItem = choices.Items.OfType<BuildChoice>().FirstOrDefault(c =>
-                    String.Equals(c.Path,preferred,StringComparison.OrdinalIgnoreCase)) ?? auto;
-                browse.Click += delegate {
-                    try {
-                        string path = FolderPicker.Choose(window,"选择 " + dep.label);
-                        if (path != null) AddBuildLocation(dep,path);
-                    }
-                    catch (Exception e) { Notify(e.Message,true); }
+                foreach (var dep in deps) AddBuildEditor(fields,profile.id,dep,summary);
+                summary();
+                var detect = new Button { Content="重新检测此环境", HorizontalAlignment=HorizontalAlignment.Left,
+                    Margin=new Thickness(0,9,0,0) };
+                detect.Click += delegate {
+                    foreach (var dep in deps) buildInventory.Merge(dep,dep.Candidates());
+                    ShowBuildEditors();
                 };
-                remove.Click += delegate { RemoveBuildLocation(dep); };
-                line.Children.Add(choices);
-                list.Children.Add(line);
-                list.Children.Add(status);
+                fields.Children.Add(detect);
             }
         }
 
-        private void AddBuildLocation(BuildDependency dep,string path)
+        private void AddBuildEditor(StackPanel list,string profile,BuildDependency dep,Action summary)
+        {
+            list.Children.Add(new TextBlock {Text=dep.label + (dep.Optional ? "（可选）" : ""),Style=(Style)window.FindResource("Field")});
+            var line = new DockPanel();
+            var browse = new Button { Content="浏览添加", Margin=new Thickness(8,0,0,0) };
+            var remove = new Button { Content="移除", Margin=new Thickness(8,0,0,0), IsEnabled=false,
+                ToolTip="仅从本机工具清单移除，不删除文件、不撤销项目授权" };
+            DockPanel.SetDock(remove,Dock.Right);
+            DockPanel.SetDock(browse,Dock.Right);
+            line.Children.Add(remove);
+            line.Children.Add(browse);
+            var choices = new ComboBox { MinWidth=100, MaxDropDownHeight=250, ClipToBounds=true };
+            System.Windows.Automation.AutomationProperties.SetName(choices,dep.label);
+            buildEditors.Add(BuildInventory.Slot(profile,dep.key),choices);
+            var status = new TextBlock { Style=(Style)window.FindResource("Caption"), TextWrapping=TextWrapping.Wrap, Margin=new Thickness(0,5,0,0) };
+            foreach (var entry in buildInventory.VisibleEntries(dep.key))
+                choices.Items.Add(new BuildChoice(dep,entry));
+            var auto = new BuildChoice(dep,null);
+            choices.Items.Add(auto);
+            if (dep.Optional) choices.Items.Add(new BuildChoice(dep,null,true));
+            choices.SelectedItem = choices.Items.OfType<BuildChoice>().FirstOrDefault(c =>
+                String.Equals(c.Path,buildInventory.Preferred(profile,dep.key),StringComparison.OrdinalIgnoreCase)) ?? auto;
+            Action show = () => {
+                var choice = (BuildChoice)choices.SelectedItem;
+                string path = buildInventory.Resolve(profile,dep);
+                status.Text = choice.Omitted ? "仅用标准库或已备齐 vendor 时无需模块缓存。不会申请缓存权限。" :
+                    choice.Entry != null ? choice.Detail : path == null ?
+                    (dep.Optional ? "未检测到可选缓存；标准库或完整 vendor 项目可以继续。" : "自动检测未找到，请浏览添加目录") :
+                    "自动检测 · " + new BuildChoice(dep,buildInventory.VisibleEntries(dep.key).First(e =>
+                        String.Equals(e.path,path,StringComparison.OrdinalIgnoreCase))).Detail;
+                choices.ToolTip = path;
+                remove.IsEnabled = choice.Entry != null;
+            };
+            show();
+            choices.SelectionChanged += delegate {
+                var choice = choices.SelectedItem as BuildChoice;
+                if (choice == null || buildInventory == null) return;
+                buildInventory.Select(profile,dep.key,choice.Path);
+                show();
+                summary();
+            };
+            browse.Click += delegate {
+                try {
+                    string path = FolderPicker.Choose(window,"选择 " + dep.label);
+                    if (path != null) AddBuildLocation(profile,dep,path);
+                }
+                catch (Exception e) { Notify(e.Message,true); }
+            };
+            remove.Click += delegate { RemoveBuildLocation(profile,dep); };
+            line.Children.Add(choices);
+            list.Children.Add(line);
+            list.Children.Add(status);
+        }
+
+        private void AddBuildLocation(string profile,BuildDependency dep,string path)
         {
             var entry = buildInventory.AddManual(dep,path);
-            buildInventory.Select(dep.key,entry.path);
+            buildInventory.Select(profile,dep.key,entry.path);
             ShowBuildEditors();
         }
 
-        private void RemoveBuildLocation(BuildDependency dep)
+        private void RemoveBuildLocation(string profile,BuildDependency dep)
         {
-            var choice = buildEditors[dep.key].SelectedItem as BuildChoice;
+            var choice = buildEditors[BuildInventory.Slot(profile,dep.key)].SelectedItem as BuildChoice;
             if (choice == null || choice.Entry == null) return;
             buildInventory.Remove(dep.key,choice.Path);
             ShowBuildEditors();
@@ -547,7 +610,7 @@ namespace ForgeDesktop
             if (!buildInventory.Save(install.Home,json))
                 throw new IOException("未能保存本机工具清单，请检查清单大小和偏好设置目录。");
             CloseBuildPaths();
-            if (!Visible("Shade")) Notify("已保存本机工具清单。各项目的目录权限保持不变。",false);
+            if (!Visible("Shade")) Notify("已保存本机默认值。已有项目的配置和目录权限保持不变。",false);
         }
 
         private void CloseBuildPaths()
@@ -596,7 +659,7 @@ namespace ForgeDesktop
             addPlan = new BuildPlan();
             if (profiles.Length > 0)
             {
-                var locations = BuildLocations();
+                var locations = LoadBuildInventory();
                 foreach (var profile in profiles)
                 {
                     var plan = PlanBuild(profile,locations,null);

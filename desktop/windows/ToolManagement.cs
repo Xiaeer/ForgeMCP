@@ -233,12 +233,12 @@ namespace ForgeDesktop
                 "仅影响此项目的写入型 Shell。只读命令和受控 Git 保持不变。");
             Show("DisableEnvironment",active);
             Button("DisableEnvironment").IsEnabled = !scanning;
-            var paths = BuildLocations();
+            var paths = LoadBuildInventory();
             Find<ItemsControl>("EnvironmentCards").ItemsSource = environments.Select(item => {
                 bool enabled = (selected.toolEnvironment ?? "").Split(',').Contains(item.id);
                 var plan = PlanBuild(item,paths,selected);
                 return new {
-                    Profile = item, Preview = plan.Preview, CanSet = canSet,
+                    Profile = item, Directories = plan.Directories, Preview = plan.Preview, CanSet = canSet,
                     Repair = enabled && plan.Grants.Count > 0 ? Visibility.Visible : Visibility.Collapsed,
                     Combine = !enabled && active && !custom ? Visibility.Visible : Visibility.Collapsed,
                     CanEnable = canSet && !enabled,
@@ -267,12 +267,12 @@ namespace ForgeDesktop
             bool builtIn = profile != null;
             bool repair = operation == "repair";
             bool combine = operation == "combine";
-            var plan = builtIn ? PlanBuild(profile,BuildLocations(),project) : new BuildPlan();
+            var plan = builtIn ? PlanBuild(profile,LoadBuildInventory(),project) : new BuildPlan();
             string expected = disable ? null : builtIn ? profile.id : "custom";
             if (repair) expected = project.toolEnvironment;
             if (combine) expected = project.toolEnvironment + "," + profile.id;
             string message = disable ? "后续命令将不再加载此环境。已保存的工具数据和调试密钥会保留。" :
-                builtIn ? profile.confirmation :
+                builtIn ? plan.Confirmation :
                 "将保存脚本当前内容，在每次写入型命令前于沙箱中执行。脚本能修改项目文件，请确认来源可信且不含凭据。";
             if (!disable && !repair && !combine && !String.IsNullOrEmpty(project.toolEnvironment))
                 message += "\n将替换当前环境「" + EnvironmentName(project) + "」。";

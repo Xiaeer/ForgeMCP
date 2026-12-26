@@ -1896,11 +1896,11 @@
           <ScrollViewer x:Name="ProjectPaneScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <Grid Margin="0,0,6,0">
               <StackPanel x:Name="BuildSheet" Visibility="Collapsed">
-                <TextBlock Style="{StaticResource Caption}" Text="每种工具可保存多个位置。下拉选择首选项，浏览添加或移除清单条目后保存。移除不删除文件或撤销已有授权；如需恢复，请重新浏览添加。Gradle 请选择用户目录，仅申请缓存和 Wrapper 子目录。Go 模块缓存请选择 go env GOMODCACHE 对应的目录，仅申请 cache\download。"/>
+                <TextBlock Style="{StaticResource Caption}" Text="展开环境以选择默认工具和缓存。目录预检只检查标志文件，不代表离线依赖齐全或构建成功。保存仅更新本机默认值，不修改已有项目或授予目录权限。"/>
                 <StackPanel x:Name="BuildPaths"/>
                 <WrapPanel HorizontalAlignment="Right" Margin="0,18,0,0">
-                  <Button x:Name="DetectBuildPaths" Content="重新检测" Margin="0,0,8,0"/>
-                  <Button x:Name="SaveBuildPaths" Content="保存配置" Style="{StaticResource Primary}"/>
+                  <Button x:Name="DetectBuildPaths" Content="重新检测全部" Margin="0,0,8,0"/>
+                  <Button x:Name="SaveBuildPaths" Content="保存本机默认值" Style="{StaticResource Primary}"/>
                 </WrapPanel>
               </StackPanel>
               <StackPanel x:Name="AddSheet">
@@ -2220,7 +2220,7 @@
                               <Button Tag="{Binding Profile}" CommandParameter="directories" DockPanel.Dock="Right" Content="查看目录权限" Margin="14,0,0,0" VerticalAlignment="Center" Padding="12,5" MinHeight="32"/>
                               <StackPanel>
                                 <TextBlock Text="需要只读授权的目录" Foreground="{StaticResource Ink}" FontWeight="SemiBold" FontSize="13"/>
-                                <TextBlock Style="{StaticResource Caption}" Margin="0,3,0,0" Text="{Binding Profile.directories}"/>
+                                <TextBlock Style="{StaticResource Caption}" Margin="0,3,0,0" Text="{Binding Directories}"/>
                                 <TextBlock Style="{StaticResource Caption}" Margin="0,6,0,0" Text="{Binding Preview}" TextWrapping="Wrap"/>
                               </StackPanel>
                             </DockPanel>

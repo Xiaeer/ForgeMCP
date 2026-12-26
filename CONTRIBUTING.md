@@ -47,6 +47,7 @@ git diff -- crates/forgemcp-protocol/src/tool-catalog.json
 ```powershell
 pwsh -NoProfile -File scripts/windows/build-desktop.ps1 -TestOnly -TestPanel
 pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -WithRust -RepositoryCheck
+pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -PanelScratch
 pwsh -NoProfile -File scripts/architecture/test-core-tunnel-decoupling.ps1
 pwsh -NoProfile -File adapters/tunnel/test-tunnel-adapter.ps1
 pwsh -NoProfile -File adapters/tunnel/test-client-updates.ps1
@@ -54,6 +55,8 @@ pwsh -NoProfile -File adapters/remote/test-remote-local.ps1 -WithMxc
 ```
 
 `-TestOnly` 仅在 `target/desktop` 生成测试构建及对应的 `.sha256` 校验文件，保留已有 `dist` 文件。实际 MXC 测试需要普通用户和支持该后端的 Windows，不能用宿主命令代替。使用 `-Benchmark -WithRust` 复测启动、PATH、大仓库和增量构建时，请与完整功能验收分开运行。
+
+`-PanelScratch` 使用 `-TestOnly -TestPanel` 生成的桌面测试程序。在深层登记目录下，先通过真实 MXC 的只读和写入型 Shell 验证深层工作目录中的子进程启动，再运行构建环境和托盘测试。全程沿用 Core 分配的临时目录，无需手动设置 `TEMP` 或新增目录授权。
 
 单独验证 Rust / Cargo 时，在临时目录下准备 `toolchain` 和 `registry`。前者为本仓库固定的 x64 MSVC 工具链副本（含 rustfmt 和 Clippy）。后者保留 Cargo 的目录布局，仅需 crates.io 的稀疏索引配置、`itoa` 索引记录和与本仓库锁文件校验值相符的 `itoa-1.0.18.crate`。用例在四个内置环境同时启用时验证缺包、只读授权、私有缓存、格式检查、编译、测试、Clippy、撤销和恢复。资源编译用例需要 Windows SDK 的 `rc.exe` 已在 MXC 的 PATH 中可用，验证 `RC_PATH` 自动发现、保留有效值、实际编译并链接资源，以及无资源编译器时构建普通程序。
 

@@ -1,8 +1,10 @@
 //! Local, user-selected project policy. The helper is a sibling binary,
 //! never resolved through PATH or the registered project's working tree.
 use crate::project_registry::{
-    ProjectRecord, ProjectRegistry, ProjectShellState, acquire_project_lease,
+    ProjectRecord, ProjectRegistry, ProjectRegistrySnapshot, ProjectShellState,
+    acquire_project_lease, paths_overlap,
 };
+use crate::root_authorization::authorize_real_directory;
 use anyhow::{Context, Result, bail};
 use forgemcp_runner::{
     IsolatedRunner, MxcRunner, MxcRunnerConfiguration, NativeShellAccess, RunnerLimits,
@@ -49,6 +51,47 @@ pub(crate) fn controlled_git_available(project: &ProjectRecord) -> bool {
             .is_some())
 }
 
+// Neither the project nor its build setup supplies a scratch path. Normally
+// dropping the UUID component is enough. A custom registry can itself be
+// very deep, so also consider a reserved directory in the user's local Temp.
+fn short_shell_parent(data_root: &Path, local: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    if !matches!(local.components().next(), Some(std::path::Component::Prefix(p))
+        if matches!(p.kind(), std::path::Prefix::Disk(_)))
+    {
+        return None;
+    }
+    let candidate = local.join(crate::config::SHELL_TEMP);
+    let temp = candidate.parent()?;
+    if !local.is_absolute()
+        || candidate.to_str()?.encode_utf16().count() >= data_root.to_str()?.encode_utf16().count()
+        || paths_overlap(&candidate, data_root)
+    {
+        return None;
+    }
+    // Older registries may predate the reservation. Never use a location
+    // already accessible to a project, including through a manual tool grant.
+    let snapshot = ProjectRegistrySnapshot::load(data_root).ok()?;
+    if snapshot.projects().iter().any(|project| {
+        paths_overlap(&candidate, &project.project_root)
+            || project
+                .tool_roots
+                .iter()
+                .chain(&project.excluded_tool_roots)
+                .any(|root| paths_overlap(&candidate, root))
+    }) {
+        return None;
+    }
+    authorize_real_directory(temp, "Local temporary directory").ok()?;
+    match fs::create_dir(&candidate) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(_) => return None,
+    }
+    let canonical = authorize_real_directory(&candidate, "Shell scratch parent").ok()?;
+    Some(runtime_compatible_path(&canonical))
+}
+
 pub(crate) fn configuration(
     data_root: &Path,
     record: &ProjectRecord,
@@ -64,6 +107,10 @@ pub(crate) fn configuration(
         .context("MXC helper missing. Reinstall the ForgeMCP package.")?;
     let mut digest = Sha256::new();
     std::io::copy(&mut helper, &mut digest)?;
+    let registry = runtime_compatible_path(data_root);
+    let shell_scratch_parent = std::env::var_os("LOCALAPPDATA")
+        .and_then(|local| short_shell_parent(&registry, Path::new(&local)))
+        .unwrap_or(registry);
     Ok(MxcRunnerConfiguration {
         helper_path: helper_path.to_path_buf(),
         helper_sha256: format!("{:x}", digest.finalize()),
@@ -71,6 +118,7 @@ pub(crate) fn configuration(
         project_device: record.root_identity.device,
         project_file: record.root_identity.file,
         private_root: runtime_compatible_path(&data_root.join(record.project_id.to_string())),
+        shell_scratch_parent,
         tool_setup: record
             .tool_environment
             .as_ref()
@@ -311,4 +359,52 @@ pub(crate) async fn change_shell(
         );
     }
     registry.set_sandbox_state(alias, ProjectShellState::Ready)
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_shorter_separate_local_temp_is_eligible() {
+        let lab = std::env::temp_dir().join(format!("forge-scratch-{}", Uuid::new_v4()));
+        fs::create_dir(&lab).unwrap();
+        let lab = runtime_compatible_path(&fs::canonicalize(lab).unwrap());
+        let local = lab.join("user");
+        let data = lab.join("long-private-registry-directory");
+        let temp = local.join("Temp");
+        let reserved = local.join(crate::config::SHELL_TEMP);
+        fs::create_dir(&data).unwrap();
+        assert!(short_shell_parent(&data, &local).is_none());
+        fs::create_dir_all(&temp).unwrap();
+        assert!(short_shell_parent(&lab.join("db"), &local).is_none());
+        assert!(short_shell_parent(&reserved.join("registry"), &local).is_none());
+        assert!(!reserved.exists());
+        fs::write(&reserved, "occupied").unwrap();
+        assert!(short_shell_parent(&data, &local).is_none());
+        assert_eq!(fs::read_to_string(&reserved).unwrap(), "occupied");
+        fs::remove_file(&reserved).unwrap();
+        for _ in 0..2 {
+            assert_eq!(short_shell_parent(&data, &local).unwrap(), reserved);
+        }
+        fs::remove_dir_all(lab).unwrap();
+    }
+
+    #[test]
+    fn existing_project_covering_the_candidate_keeps_its_files_private() {
+        let lab = std::env::temp_dir().join(format!("forge-scratch-{}", Uuid::new_v4()));
+        fs::create_dir(&lab).unwrap();
+        let lab = runtime_compatible_path(&fs::canonicalize(lab).unwrap());
+        let local = lab.join("user");
+        let data = lab.join("long-private-registry-directory");
+        let temp = local.join("Temp");
+        fs::create_dir_all(&temp).unwrap();
+        ProjectRegistry::open(&data)
+            .unwrap()
+            .add(&temp, Some("prior"), false, &Default::default())
+            .unwrap();
+        assert!(short_shell_parent(&data, &local).is_none());
+        assert!(!local.join(crate::config::SHELL_TEMP).exists());
+        fs::remove_dir_all(lab).unwrap();
+    }
 }

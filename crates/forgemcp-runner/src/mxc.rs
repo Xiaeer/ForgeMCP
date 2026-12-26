@@ -63,34 +63,43 @@ fn flexible_path_regex(value: &str) -> String {
     expression
 }
 
-fn build_project_root_redaction_patterns(
-    project_root: &str,
-    case_insensitive: bool,
-) -> RunnerResult<Vec<Regex>> {
+enum RedactionRoot {
+    Project,
+    ScratchParent,
+}
+
+fn root_redaction_pattern(root: &Path, kind: RedactionRoot) -> RunnerResult<Regex> {
+    let project_root = root.to_string_lossy();
     let project_root = project_root
         .strip_prefix("\\\\?\\")
         .or_else(|| project_root.strip_prefix("//?/"))
-        .unwrap_or(project_root);
+        .unwrap_or(&project_root);
     if project_root.is_empty() {
         return Err(RunnerError::denied(
             "MXC sandbox path redaction root is empty.",
         ));
     }
+    // A scratch parent can have similarly named siblings in the user's Temp.
+    // Preserve the delimiter and leave those unrelated tool paths intact.
+    let boundary = match kind {
+        RedactionRoot::Project => "",
+        RedactionRoot::ScratchParent => r#"(?P<end>[\\/\s"'<>|:;,)]|$)"#,
+    };
     let expression = format!(
-        r"(?:[\\/][\\/]\?[\\/])?{}",
+        r"(?:[\\/][\\/]\?[\\/])?{}{boundary}",
         flexible_path_regex(project_root)
     );
     RegexBuilder::new(&expression)
-        .case_insensitive(case_insensitive)
+        .case_insensitive(cfg!(windows))
         .build()
-        .map(|pattern| vec![pattern])
         .map_err(|_| RunnerError::denied("MXC sandbox path redaction could not be initialized."))
 }
 
 fn redact_with_patterns(value: &str, patterns: &[Regex]) -> String {
+    let replacement = format!("{REDACTED_PROJECT_ROOT}$end");
     patterns.iter().fold(value.to_owned(), |current, pattern| {
         pattern
-            .replace_all(&current, REDACTED_PROJECT_ROOT)
+            .replace_all(&current, replacement.as_str())
             .into_owned()
     })
 }
@@ -393,6 +402,8 @@ pub struct MxcRunnerConfiguration {
     pub project_device: u64,
     pub project_file: u64,
     pub private_root: PathBuf,
+    /// Trusted parent for per-call Shell scratch. Never granted to the guest.
+    pub shell_scratch_parent: PathBuf,
     pub tool_setup: Option<String>,
     pub tool_roots: Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
     pub excluded_tool_roots: Vec<PathBuf>,
@@ -407,10 +418,40 @@ pub struct MxcRunnerConfiguration {
 
 /// One unique scratch directory per invocation, including queued commands.
 /// The controller owns it so cancellation of the helper also cleans up.
-struct Scratch(PathBuf);
+struct Scratch {
+    path: PathBuf,
+    // Do not allow the parent to be renamed while cleanup still uses it.
+    _parent: std::fs::File,
+}
 
 impl Scratch {
+    fn for_shell(preferred: &Path, registry: &Path) -> RunnerResult<Self> {
+        // The user's Temp cleaner can remove the empty parent between calls.
+        // The registry is already private and pinned before we write there.
+        match Self::create(preferred) {
+            Err(_) if preferred != registry => Self::create(registry),
+            other => other,
+        }
+    }
+
     fn create(parent: &Path) -> RunnerResult<Self> {
+        let invalid = || RunnerError::denied("MXC scratch parent is unavailable or redirected.");
+        let pin = forgemcp_platform::open_directory_no_follow(parent).map_err(|_| invalid())?;
+        let info = forgemcp_platform::file_inspection(&pin).map_err(|_| invalid())?;
+        if !info.is_directory || info.identity.reparse_point {
+            return Err(invalid());
+        }
+        #[cfg(windows)]
+        {
+            let canonical = std::fs::canonicalize(parent).map_err(|_| invalid())?;
+            let canonical = canonical.to_string_lossy();
+            let actual = canonical.strip_prefix(r"\\?\").unwrap_or(&canonical);
+            let requested = parent.to_string_lossy();
+            let requested = requested.strip_prefix(r"\\?\").unwrap_or(&requested);
+            if !actual.eq_ignore_ascii_case(&requested.replace('/', "\\")) {
+                return Err(invalid());
+            }
+        }
         // HOME and TEMP are inherited by Windows tools that still limit path
         // lengths at startup. Keep this component short and exclusive.
         let mut nonce = [0u8; 12];
@@ -419,12 +460,12 @@ impl Scratch {
         let path = parent.join(format!("s{}", hex::encode(nonce)));
         std::fs::create_dir(&path)
             .map_err(|_| RunnerError::denied("Cannot create private MXC scratch directory."))?;
-        Ok(Self(path))
+        Ok(Self { path, _parent: pin })
     }
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -527,6 +568,13 @@ impl MxcRunner {
         if !configuration.helper_path.is_absolute()
             || !configuration.project_root.is_absolute()
             || !configuration.private_root.is_absolute()
+            || configuration
+                .private_root
+                .parent()
+                .and_then(Path::parent)
+                .is_none()
+            || !configuration.shell_scratch_parent.is_absolute()
+            || configuration.shell_scratch_parent.parent().is_none()
             || configuration.helper_sha256.len() != 64
             || configuration.revision_salt.is_empty()
             || configuration.network != "none"
@@ -534,14 +582,24 @@ impl MxcRunner {
             return Err(RunnerError::denied("MXC runner configuration is invalid."));
         }
         verify_helper(&configuration.helper_path, &configuration.helper_sha256)?;
-        let mut project_root_patterns = build_project_root_redaction_patterns(
-            &configuration.project_root.to_string_lossy(),
-            cfg!(windows),
-        )?;
-        project_root_patterns.extend(build_project_root_redaction_patterns(
-            &configuration.private_root.to_string_lossy(),
-            cfg!(windows),
-        )?);
+        let mut project_root_patterns = vec![
+            root_redaction_pattern(&configuration.project_root, RedactionRoot::Project)?,
+            root_redaction_pattern(&configuration.private_root, RedactionRoot::Project)?,
+            root_redaction_pattern(
+                &configuration.shell_scratch_parent,
+                RedactionRoot::ScratchParent,
+            )?,
+        ];
+        let registry = configuration
+            .private_root
+            .parent()
+            .expect("validated project storage");
+        if registry != configuration.shell_scratch_parent {
+            project_root_patterns.push(root_redaction_pattern(
+                registry,
+                RedactionRoot::ScratchParent,
+            )?);
+        }
         let git_available = configuration.git_available;
         Ok(Self {
             configuration,
@@ -583,15 +641,14 @@ impl MxcRunner {
         sanitize_error_text(value, &self.project_root_patterns)
     }
 
-    async fn request<T, R, V>(
+    async fn request<R, V>(
         &self,
-        request: &T,
+        request: &HelperRequest<'_>,
         cancellation: CancellationToken,
         invalid_response: &'static str,
         validate: V,
     ) -> RunnerResult<R>
     where
-        T: Serialize + ?Sized,
         R: DeserializeOwned,
         V: FnOnce(R) -> RunnerResult<R>,
     {
@@ -606,13 +663,25 @@ impl MxcRunner {
         let config = &self.configuration;
         verify_helper(&config.helper_path, &config.helper_sha256)
             .inspect_err(|_| self.quarantine())?;
-        let scratch = Scratch::create(&config.private_root)?;
+        // Keep Git's private index and object files on the original volume.
+        // Shell needs the shortest available prefix for child process startup.
+        let scratch = match request {
+            HelperRequest::Shell { .. } => Scratch::for_shell(
+                &config.shell_scratch_parent,
+                config
+                    .private_root
+                    .parent()
+                    .expect("validated project storage"),
+            ),
+            _ => Scratch::create(&config.private_root),
+        }?;
         let frame = serde_json::json!({
             "projectRoot": {
                 "path": config.project_root,
                 "identity": { "device": config.project_device, "file": config.project_file },
             },
-            "scratchRoot": scratch.0,
+            "scratchRoot": scratch.path,
+            "projectStorage": config.private_root,
             "toolRoots": (config.tool_roots)(),
             "excludedToolRoots": config.excluded_tool_roots,
             "request": request
@@ -1102,19 +1171,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scratch_redaction_preserves_sibling_names_and_delimiters() {
+        let patterns = [
+            root_redaction_pattern(Path::new("C:/src"), RedactionRoot::Project).unwrap(),
+            root_redaction_pattern(Path::new("C:/Temp/private"), RedactionRoot::ScratchParent)
+                .unwrap(),
+        ];
+        assert_eq!(
+            redact_with_patterns(
+                r#"C:\src\file "C:/Temp/private" C:\Temp\private-tools\jbr C:\Temp\private\s1 C:/Temp/private"#,
+                &patterns
+            ),
+            r#"[redacted-project-root]\file "[redacted-project-root]" C:\Temp\private-tools\jbr [redacted-project-root]\s1 [redacted-project-root]"#
+        );
+    }
+
+    #[test]
+    fn shell_scratch_falls_back_only_to_the_private_registry() {
+        let registry = std::env::temp_dir().join(format!("mxc-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&registry).unwrap();
+        let preferred = registry.join("missing");
+        let scratch = Scratch::for_shell(&preferred, &registry).unwrap();
+        assert_eq!(scratch.path.parent(), Some(registry.as_path()));
+        let path = scratch.path.clone();
+        drop(scratch);
+        assert!(!path.exists());
+        std::fs::remove_dir(&registry).unwrap();
+        assert!(Scratch::for_shell(&preferred, &registry).is_err());
+    }
+
+    #[test]
     fn simultaneous_scratch_directories_are_private_and_cleaned_independently() {
         let parent = std::env::temp_dir().join(format!("mxc-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&parent).unwrap();
         let first = Scratch::create(&parent).unwrap();
         let second = Scratch::create(&parent).unwrap();
-        assert_ne!(first.0, second.0);
-        assert_eq!(first.0.parent(), Some(parent.as_path()));
-        assert!(first.0.file_name().unwrap().len() <= 25);
-        let path = first.0.clone();
+        assert_ne!(first.path, second.path);
+        assert_eq!(first.path.parent(), Some(parent.as_path()));
+        assert!(first.path.file_name().unwrap().len() <= 25);
+        let path = first.path.clone();
         std::fs::write(path.join("temporary"), b"test").unwrap();
         drop(first);
         assert!(!path.exists());
-        assert!(second.0.is_dir());
+        assert!(second.path.is_dir());
         drop(second);
         std::fs::remove_dir(parent).unwrap();
     }
@@ -1171,8 +1270,11 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn helper_nonzero_exit_rejects_valid_frame_and_redacts_bounded_diagnostics() {
-        let patterns = build_project_root_redaction_patterns("C:/private/project", true)
-            .expect("project path redaction patterns");
+        let patterns =
+            [
+                root_redaction_pattern(Path::new("C:/private/project"), RedactionRoot::Project)
+                    .expect("project path redaction pattern"),
+            ];
         let error = run_helper_process_fixture(
             r"[Console]::OpenStandardInput().CopyTo([IO.Stream]::Null)
               [Console]::OpenStandardOutput().Write([byte[]](2,0,0,0,123,125),0,6)

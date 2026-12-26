@@ -2,7 +2,7 @@
 # A private release snapshot and synthetic projects only. No deployment,
 # elevation, product state, ACL updates, external network or Tunnel connection.
 [CmdletBinding()]
-param([switch]$DoctorOnly, [switch]$WithRust, [switch]$RepositoryCheck, [switch]$Benchmark,
+param([switch]$DoctorOnly, [switch]$WithRust, [switch]$RepositoryCheck, [switch]$Benchmark, [switch]$PanelScratch,
       [string]$ViteFixture, [string]$GoSdk, [string]$RustFixture,
       [string]$GradleDistribution, [string]$JbrSdk, [string]$AndroidSdk, [string]$AndroidMaven)
 
@@ -452,6 +452,43 @@ function Start-AcceptanceCore([string]$FixturePrograms) {
   $script:Stderr = $script:Core.StandardError.ReadToEndAsync()
 }
 
+function Test-PanelScratch {
+  # Use the unmodified desktop test binary. In particular, do not override
+  # TEMP or TMP to point at the project to make child processes start.
+  $panelTest = Join-Path $repositoryRoot 'target\desktop\ForgeMCP-PanelTest.exe'
+  if (!(Test-Path -LiteralPath $panelTest -PathType Leaf)) { throw 'Build with -TestOnly -TestPanel first.' }
+  Copy-Item -LiteralPath $panelTest -Destination $repo
+  try {
+    Start-AcceptanceCore
+    # Reproduce the child working-directory failure independently of WPF.
+    $probe = @'
+$nested = Join-Path $env:TEMP ('s' * 110)
+[void][IO.Directory]::CreateDirectory($nested)
+$start = [Diagnostics.ProcessStartInfo]::new("$env:SystemRoot\System32\cmd.exe", '/D /C exit 0')
+$start.UseShellExecute = $false
+$start.CreateNoWindow = $true
+$start.WorkingDirectory = $nested
+$child = [Diagnostics.Process]::Start($start)
+$child.WaitForExit()
+if ($child.ExitCode -ne 0) { exit 2 }
+Write-Output "temp=$($env:TEMP.Length) cwd=$($nested.Length)"
+'@
+    foreach ($write in $false,$true) {
+      $result = Invoke-AcceptanceShell -Write:$write -Command $probe
+      Assert-ExitSuccess $result "MXC nested child process (write=$write)"
+      Assert-Acceptance ($result.stdout.Trim() -match '^temp=\d+ cwd=\d+$') 'child completed'
+      Write-Host "PASS MXC nested child process (write=$write) $($result.stdout.Trim())"
+    }
+    foreach ($mode in '--build-environments','--tray-only') {
+      $result = Invoke-AcceptanceShell -Write -Timeout 180 -Command ".\ForgeMCP-PanelTest.exe $mode"
+      Assert-ExitSuccess $result "MXC panel $mode"
+      $expected = if ($mode -eq '--tray-only') { 'PASS busy refusal' } else { 'PASS P2 grouped defaults' }
+      Assert-Acceptance ($result.stdout.Contains($expected)) "MXC panel $mode completed"
+      Write-Host "PASS MXC panel $mode with controller-assigned scratch"
+    }
+  } finally { Stop-AcceptanceCore }
+}
+
 function Test-ToolEnvironment {
   $setup = Join-Path $lab 'setup.ps1'
   [IO.File]::WriteAllText($setup, '$env:TEST_PROFILE="selected"')
@@ -463,9 +500,17 @@ function Test-ToolEnvironment {
     Assert-ExitSuccess (Invoke-AcceptanceShell $absent) 'read shell has no setup or storage'
     $seed = Invoke-AcceptanceShell -Write -Command @'
 if ($env:TEST_PROFILE -ne 'selected' -or $env:FORGEMCP_TOOL_SETUP -or $env:FORGEMCP_TOOL_ROOTS) { exit 4 }
+if ($env:HOME -ne $env:TEMP -or $env:TMP -ne $env:TEMP -or $env:TMPDIR -ne $env:TEMP) { exit 8 }
+if ([IO.Path]::GetDirectoryName($env:TEMP) -eq [IO.Path]::GetDirectoryName($env:FORGEMCP_TOOL_HOME)) { exit 9 }
+try { [void][IO.Directory]::GetFileSystemEntries([IO.Path]::GetDirectoryName($env:TEMP)); exit 10 } catch [UnauthorizedAccessException] {}
 [IO.File]::WriteAllText((Join-Path $env:FORGEMCP_TOOL_HOME 'marker'),$env:TEMP)
+Write-Output $env:TEMP
 '@
     Assert-ExitSuccess $seed 'local setup snapshot'
+    Assert-Acceptance ($seed.stdout.Contains('[redacted-project-root]')) 'scratch prefix redaction'
+    $id = ((Invoke-ProjectCommand @('list','--json') | ConvertFrom-Json) | Where-Object alias -eq 'alpha').projectId
+    $lastScratch = [IO.File]::ReadAllText((Join-Path $data "$id\tools\marker"))
+    Assert-Acceptance ($lastScratch.Length -le $data.Length + 26 -and !(Test-Path -LiteralPath $lastScratch)) 'short scratch cleaned, project tool data retained'
     $reuse = Invoke-AcceptanceShell -Write -Command @'
 if ([IO.File]::ReadAllText((Join-Path $env:FORGEMCP_TOOL_HOME 'marker')) -eq $env:TEMP) { exit 5 }
 try { [IO.File]::WriteAllText((Join-Path $env:FORGEMCP_TOOL_HOME '..\denied'),'x'); exit 6 } catch {}
@@ -1164,6 +1209,10 @@ try {
   Write-Host 'PASS redirect rejected before registering any project'
   $null = Invoke-ProjectCommand @('add',$repo,'--alias','alpha','--enable-shell')
   $null = Invoke-ProjectCommand @('add',$other,'--alias','beta')
+  if ($PanelScratch) {
+    Test-PanelScratch
+    return
+  }
   if ($RustFixture) {
     Test-OfflineRust
     return

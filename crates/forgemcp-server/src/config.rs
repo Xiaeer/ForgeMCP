@@ -179,6 +179,10 @@ pub(crate) fn environment_directory<'a>(
         .filter(|value| !value.is_empty())
 }
 
+// Relative to the current user's local application data, never an arbitrary
+// TEMP supplied by a launcher or a project.
+pub(crate) const SHELL_TEMP: &str = "Temp/ForgeMCP-v4";
+
 pub fn assert_safe_authorization_root(
     configured_path: &Path,
     label: &str,
@@ -282,6 +286,7 @@ fn check_root(
             [
                 "ForgeMCP",
                 "ForgeMCP-v4",
+                SHELL_TEMP,
                 "ForgeMCP-TunnelAdapter",
                 "ForgeMCP-TunnelAdapter-v4",
             ]
@@ -568,6 +573,8 @@ mod tests {
             "C:/Windows/System32",
             "C:/Users/test",
             "C:/Users/test/AppData/Local/ForgeMCP/projects",
+            "C:/Users/test/AppData/Local/Temp",
+            "C:/Users/test/AppData/Local/Temp/ForgeMCP-v4/child",
             r"\\?\C:\Users\test",
             r"\\?\C:\Users\test\AppData\Local\ForgeMCP-v4\core",
             r"\\?\C:\Users\test\AppData\Local\ForgeMCP-TunnelAdapter-v4\state",
