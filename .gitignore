@@ -20,6 +20,13 @@ dist/
 *.pfx
 *.p12
 *.snk
+*.jks
+*.keystore
+local.properties
+.npmrc
+**/.cargo/credentials
+**/preferences/build.inventory
+**/preferences/build.paths
 credentials.json
 credentials.toml
 *.bundle

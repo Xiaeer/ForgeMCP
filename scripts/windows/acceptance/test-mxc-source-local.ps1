@@ -3,7 +3,7 @@
 # elevation, product state, ACL updates, external network or Tunnel connection.
 [CmdletBinding()]
 param([switch]$DoctorOnly, [switch]$WithRust, [switch]$RepositoryCheck, [switch]$Benchmark,
-      [string]$ViteFixture, [string]$GoSdk,
+      [string]$ViteFixture, [string]$GoSdk, [string]$RustFixture,
       [string]$GradleDistribution, [string]$JbrSdk, [string]$AndroidSdk, [string]$AndroidMaven)
 
 Set-StrictMode -Version Latest
@@ -529,6 +529,131 @@ function Test-BuildProfiles {
   Write-Host 'PASS MXC profile initialization with synthetic nested JBR, explicit JDK, revocation and offline npm markers'
 }
 
+function Test-OfflineRust {
+  $fixture = (Resolve-Path -LiteralPath $RustFixture).Path
+  $sdk = Join-Path $fixture 'toolchain'
+  $cargo = Join-Path $lab '离线 Cargo'
+  $index = Join-Path $cargo 'registry\index'
+  $cache = Join-Path $cargo 'registry\cache'
+  [void][IO.Directory]::CreateDirectory($cargo)
+  Copy-Item -LiteralPath "$fixture\registry" -Destination $cargo -Recurse
+  [IO.File]::WriteAllText("$cargo\credentials.toml",'synthetic')
+  [IO.File]::WriteAllText("$cargo\config.toml",'invalid TOML')
+  [void][IO.Directory]::CreateDirectory("$repo\src")
+  [IO.File]::WriteAllText("$repo\Cargo.toml",@'
+[package]
+name = "offline-example"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+itoa = "=1.0.18"
+
+[workspace]
+members = ["resources"]
+'@)
+  # Keep the build script's package separate from the root-level junction
+  # that deliberately points at another, inaccessible test project.
+  [void][IO.Directory]::CreateDirectory("$repo\resources\src")
+  [IO.File]::WriteAllText("$repo\resources\Cargo.toml",@'
+[package]
+name = "resource-example"
+version = "0.1.0"
+edition = "2021"
+include = ["src/**", "build.rs", "fixture.rc"]
+'@)
+  [IO.File]::WriteAllText("$repo\resources\src\main.rs",'fn main() {}' + [Environment]::NewLine)
+  [IO.File]::WriteAllText("$repo\src\main.rs",@'
+fn main() {
+    println!("{}", itoa::Buffer::new().format(42));
+}
+
+#[test]
+fn check_number() {
+    assert_eq!(itoa::Buffer::new().format(42), "42");
+}
+
+'@)
+  $ids = 'android-gradle,node-npm,go,rust-cargo'
+  $null = Invoke-ProjectCommand @('tools','alpha','prepare',$ids,$sdk)
+  try {
+    Start-AcceptanceCore
+    $missing = Invoke-AcceptanceShell -Write -Command 'cargo generate-lockfile'
+    Assert-Acceptance ($missing.exitCode -ne 0 -and $missing.stderr -match 'itoa' -and $missing.stderr -match 'offline') "missing offline dependency: $($missing.stderr)"
+    $null = Invoke-ProjectCommand @('tools','alpha','prepare',$ids,$index,$cache)
+    $probe = Invoke-AcceptanceShell -Write -Command @'
+if ($env:CARGO_NET_OFFLINE -ne 'true' -or $env:CARGO_HOME -ne "$env:FORGEMCP_TOOL_HOME\cargo") { exit 3 }
+if ([IO.File]::Exists("$env:CARGO_HOME\config.toml") -or [IO.File]::Exists("$env:CARGO_HOME\credentials.toml")) { exit 4 }
+try { [void][IO.File]::ReadAllText('..\离线 Cargo\credentials.toml'); exit 5 } catch [UnauthorizedAccessException] {}
+try { [IO.File]::WriteAllText('..\离线 Cargo\registry\cache\bad','bad'); exit 6 } catch [UnauthorizedAccessException] {}
+rustc --print sysroot
+'@
+    Assert-ExitSuccess $probe 'Cargo private home and read-only input'
+    Assert-Acceptance ($probe.stdout.Trim() -eq $sdk) 'Rust sysroot selected'
+    $rc = Invoke-AcceptanceShell -Write -Command @'
+$compiler = Get-Command rc.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+if (!$env:RC_PATH) { throw 'rc.exe is on MXC PATH but RC_PATH is missing' }
+if ($compiler.Source -ne $env:RC_PATH) { throw 'RC_PATH does not match the selected SDK' }
+'@
+    Assert-ExitSuccess $rc 'Windows SDK resource compiler discovery'
+    foreach ($cmd in @('cargo generate-lockfile','cargo fmt --all -- --check','cargo check --workspace --all-targets --locked',
+        'cargo test --workspace --locked','cargo clippy --workspace --all-targets --locked -- -D warnings','cargo build --release --locked')) {
+      Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Timeout 90 -Command $cmd) $cmd
+    }
+    Assert-Acceptance ([IO.File]::Exists("$repo\target\release\offline-example.exe")) 'Cargo release in project'
+    # Exercise the same setup inside MXC with an explicit override and with
+    # the SDK removed from PATH. Never modify the host's compiler settings.
+    $profileText = [IO.File]::ReadAllText("$PSScriptRoot\..\environments\rust-cargo.ps1")
+    $setup = Join-Path $lab 'rust-rc.ps1'
+    $preset = @'
+$compiler = (Get-Command rc.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+$env:RC_PATH = [IO.Path]::GetDirectoryName($compiler) + '\.\rc.exe'
+'@
+    [IO.File]::WriteAllText($setup,$preset + [Environment]::NewLine + $profileText)
+    $null = Invoke-ProjectCommand @('tools','alpha','env',$setup)
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Command 'if ($env:RC_PATH -notlike "*\.\rc.exe") { exit 9 }') 'preserve explicit RC_PATH'
+    $noRc = @'
+$env:PATH = ($env:PATH.Split(';') | Where-Object { ![IO.File]::Exists("$_\rc.exe") }) -join ';'
+$env:RC_PATH = "$env:HOME\missing\rc.exe"
+'@
+    [IO.File]::WriteAllText($setup,$noRc + [Environment]::NewLine + $profileText)
+    $null = Invoke-ProjectCommand @('tools','alpha','env',$setup)
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Timeout 90 -Command 'if ($env:RC_PATH) { exit 10 }; cargo build --locked') 'ordinary Rust build without rc.exe'
+    $null = Invoke-ProjectCommand @('tools','alpha','prepare',$ids)
+    # Like mxc-sdk, pass RC_PATH directly to Command without a registry lookup.
+    [IO.File]::WriteAllText("$repo\resources\fixture.rc",'1 RCDATA { 42 }' + [Environment]::NewLine)
+    [IO.File]::WriteAllText("$repo\resources\build.rs",@'
+use std::{env, path::PathBuf, process::Command};
+
+fn main() {
+    println!("cargo:rerun-if-changed=fixture.rc");
+    println!("cargo:rerun-if-env-changed=RC_PATH");
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("fixture.res");
+    let result = Command::new(env::var_os("RC_PATH").expect("missing RC_PATH"))
+        .arg("/nologo")
+        .arg(format!("/fo{}", output.display()))
+        .arg("fixture.rc")
+        .status()
+        .unwrap();
+    assert!(result.success() && output.metadata().unwrap().len() > 0);
+    println!("cargo:rustc-link-arg={}", output.display());
+}
+'@)
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Timeout 90 -Command 'cargo build --workspace --release --locked --offline') 'compile and link Windows resource'
+    Assert-Acceptance (Test-Path -Path "$repo\target\release\build\resource-example-*\out\fixture.res") 'resource compiler ran'
+    $null = Invoke-ProjectCommand @('tools','alpha','remove',$sdk)
+    $denied = Invoke-AcceptanceShell -Write -Command 'Set-Content forbidden.txt bad'
+    Assert-Acceptance ($denied.exitCode -ne 0 -and $denied.stderr -match 'Rust MSVC' -and ![IO.File]::Exists("$repo\forbidden.txt")) 'Rust revoked'
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Cwd '子目录' -Command 'if ($env:CARGO_HOME -or $env:RC_PATH) { exit 7 }') 'no Rust setup without manifest'
+    $null = Invoke-ProjectCommand @('tools','alpha','restore',$sdk)
+    $null = Invoke-ProjectCommand @('tools','alpha','add',$sdk)
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Command 'cargo check --locked') 'Rust restored'
+    $null = Invoke-ProjectCommand @('tools','alpha','env','off')
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Command 'if ($env:CARGO_HOME -or $env:CARGO_NET_OFFLINE -or $env:RC_PATH) { exit 8 }') 'Rust disabled'
+  } finally { Stop-AcceptanceCore }
+  Write-Host 'PASS Rust / Cargo offline dependency, fmt, check, test, Clippy, RC_PATH, resource linking, isolation and revocation'
+}
+
 function Test-OfflineGo {
   $sdk = (Resolve-Path -LiteralPath $GoSdk).Path
   $server = Join-Path $repo 'server'
@@ -1039,6 +1164,10 @@ try {
   Write-Host 'PASS redirect rejected before registering any project'
   $null = Invoke-ProjectCommand @('add',$repo,'--alias','alpha','--enable-shell')
   $null = Invoke-ProjectCommand @('add',$other,'--alias','beta')
+  if ($RustFixture) {
+    Test-OfflineRust
+    return
+  }
   if ($GoSdk) {
     Test-OfflineGo
     return

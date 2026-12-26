@@ -147,6 +147,10 @@ $core = Join-Path $env:LOCALAPPDATA 'ForgeMCP-v4\core\forgemcp.exe'
 
 管理进程需要实际取得项目独占锁才会变更授权。网关检查初始化、已分派的文件工作、命令及后台任务的持有者。1.5 秒内无法拿到锁时，管理操作报忙并保持原授权。等待任务结束或取消后再操作。缓存被释放后，该项目在下一次工具调用时按新授权重新加载。已完成任务的内存结果不会跨授权变更保留。
 
+## 项目文件写入
+
+工作区先在目标目录写入临时文件并同步数据。替换已有文件时，先将旧文件移到同目录的临时位置并复核版本。新建、替换和恢复都使用平台的 `rename_noreplace`，目标名称已被占用时不会覆盖该文件。若并发写入阻止旧文件恢复，错误信息会给出旧文件的项目相对路径。文件系统不支持这一重命名操作时，写入失败。整个流程无需创建硬链接，对已有硬链接的边界检查保持不变。
+
 ## MXC 策略
 
 固定使用微软 MXC SDK 的 Windows ProcessContainer，要求系统探测结果为 `base-container` 且不需要补充 DACL。每次构造明确的读写目录、网络和 UI 策略。项目路径直接传给进程，不建立盘符或目录联接。启用项目隔离命令不需要 ForgeMCP 修改项目、工具目录、用户目录或系统设备的 ACL。Windows 和 MXC 的内部实现由微软维护。
@@ -189,15 +193,15 @@ Core 在一次只读 MXC 查询中使用 `Get-Command -CommandType Application -
 
 手动授权覆盖所选目录及子目录，权限为只读。`remove` 撤销手动授权并添加排除记录，`block` 可直接禁止可选目录。`restore` 仅解除排除，之后重新按规则判断。`auto off` 关闭个人安装的自动识别，保留手动授权。每次运行会重新计算自动范围。排除系统安装的子目录时，也会抑制覆盖该子目录的整套产品授权。受控 Git 仅使用获准安装目录内的 Git for Windows。
 
-不满足自动规则的工具可按项目手动添加。例如为 Rust 选择具体的 `.rustup\toolchains\<工具链>` 目录。Core 不共享宿主的 Cargo 凭据或包缓存。MSVC 通过已安装的编译工具发现 link.exe、库和 Windows SDK。Cargo 默认构建位置仍为项目的 target。Shell 不提供在线下载依赖的能力。
+不满足自动规则的工具可按项目手动添加。例如为 Rust 选择具体的 `.rustup\toolchains\<工具链>` 目录。Core 不自动共享宿主的 Cargo 凭据或包缓存。MSVC 通过已安装的编译工具发现 link.exe、库和 Windows SDK。Cargo 默认构建位置仍为项目的 target。Shell 不提供在线下载依赖的能力。
 
 ### 项目构建环境
 
-本节描述当前实现。按环境分类、多版本工具清单、项目独立选择和默认值继承规则见[构建环境设计方案](build-environment-design.md)。
+本节描述当前实现。按环境分类、项目独立选择和默认值继承规则见[构建环境设计方案](build-environment-design.md)。
 
-**项目管理 → 构建环境** 将本机路径偏好用当前用户 DPAPI 加密保存在 `preferences/build.paths`。探测只使用内置定义声明的环境变量、常见路径、PATH 和标志文件。项目中的 `gradlew.bat`、`android`、`package.json` 等只影响推荐，不提供授权路径。确认前面板逐项展示目录。保存本机偏好不会更新任何项目。已有项目优先保留已授权的工具位置，遇到重复 JDK 需先整理授权。
+**项目管理 → 构建环境** 将本机多位置工具清单和首选路径用当前用户 DPAPI 加密保存在 `preferences/build.inventory`。首次读取兼容旧 `preferences/build.paths`，确认保存时才写入新文件，保留旧文件。探测只使用内置定义声明的环境变量、常见路径、PATH 和标志文件，按规范化路径合并来源。JDK 的 release、Go 的 VERSION、node.exe 和 rustc.exe 的 PE 版本信息用于静态识别版本，探测不执行程序。清单记录已知版本，显示当前版本及目录预检状态；移除只影响后续选择，重新浏览添加可恢复。项目中的 `gradlew.bat`、`android`、`package.json` 等只影响推荐，不提供授权路径。确认前面板逐项展示目录。保存本机偏好不会更新任何项目。已有项目优先保留已授权的工具位置，遇到重复 JDK 需先整理授权。
 
-添加项目可携带 `--environment android-gradle,node-npm,go` 和多个 `--tool-root <绝对目录>`。已有项目用 `project tools <alias> prepare <内置标识列表> [目录...] --project-id <UUID>` 在一次登记写入中同时保存环境、补充只读目录。每个新增目录都经过手动授权检查，遇到禁止、重叠或无效路径会拒绝整批变更。Shell 仍需单独选择并通过 MXC 验证。`Program Files` 下只允许为符合文件检查的具体 JDK、JBR、nodejs 或 Go 工具目录添加显式授权。项目根目录限制不变，显式授权不会连带新增其上级的产品授权。
+添加项目可携带 `--environment android-gradle,node-npm,go,rust-cargo` 和多个 `--tool-root <绝对目录>`。已有项目用 `project tools <alias> prepare <内置标识列表> [目录...] --project-id <UUID>` 在一次登记写入中同时保存环境、补充只读目录。每个新增目录都经过手动授权检查，遇到禁止、重叠或无效路径会拒绝整批变更。Shell 仍需单独选择并通过 MXC 验证。`Program Files` 下只允许为符合文件检查的具体 JDK、JBR、nodejs 或 Go 工具目录添加显式授权。项目根目录限制不变，显式授权不会连带新增其上级的产品授权。
 
 `project tools <alias> env <内置标识>|<setup.ps1>|off` 仅变更环境。单一内置环境沿用原标识，多项用逗号连接，在同一个写入型 Shell 中按顺序独立执行，初始化脚本合计最多 16 KiB。自定义脚本独占该设置，仅保存导入时的 UTF-8 快照。不要导入含凭据或未经审核的脚本。停用或切换环境保留只读授权，如需撤销请到目录权限页。降级到不支持新标识的版本前先停用环境。
 
@@ -226,6 +230,12 @@ Vite 默认使用 esbuild 打包配置时，可能因枚举项目上级目录被
 [Go 配置](../scripts/windows/environments/go.ps1) 在起始目录有 `go.mod` 或 `go.work` 时生效。面板从 GOROOT、常见安装位置及 PATH 检测工具链，从 GOMODCACHE、GOPATH 或用户默认路径检测模块缓存。仅申请 Go 安装目录和模块缓存下的 `cache\download`。脚本使用唯一获准的本地工具链，关闭用户 Go 配置、自动工具链下载、VCS 拉取和构建时的版本库信息采集。
 
 按 [Go 模块缓存布局](https://go.dev/ref/mod#module-cache) 将下载目录作为只读 `file://` 代理。没有该目录时设置 `GOPROXY=off`，已导入的模块仍可使用。遇到多份工具链或下载缓存会停止初始化。GOPATH、GOMODCACHE 和 GOCACHE 位于项目专属工具目录，保留 Go 自身的模块校验。依赖版本、校验信息或本地工具链不满足要求时，需要本机用户另行准备。
+
+[Rust / Cargo 配置](../scripts/windows/environments/rust-cargo.ps1) 在起始目录含 `Cargo.toml` 时生效。面板检查 rustup 的工具链目录和 PATH 中的 bin，要求同一根目录含 rustc、Cargo 及 x64 MSVC 标准库目录。直接把唯一获准的工具链 bin 放在 PATH 首位，跳过 rustup 代理。工具链版本由本机用户核对，项目的 `rust-toolchain.toml` 不会自动触发下载或授权。
+
+对于 `mxc-sdk` 等支持 `RC_PATH` 的依赖，Rust 初始化保留沙箱中已有且文件可见的本地绝对路径。若值缺失或失效，则在加入 Rust 工具链之前按 MXC 已过滤的 PATH 顺序查找 `rc.exe`，仅检查本地绝对目录。未找到时保持变量未设置，普通 Rust 构建仍可继续。此过程不读取宿主的同名环境变量，不增加目录授权或修改系统配置。
+
+面板仅申请 [Cargo 用户目录](https://doc.rust-lang.org/cargo/guide/cargo-home.html)中的 `registry\index` 和 `registry\cache` 两个子目录。每次初始化在 MXC 中用系统 robocopy 增量复制这两棵目录树，跳过联接点。不会导入宿主根目录的配置、凭据、bin 或 Git 检出。设置 `CARGO_NET_OFFLINE=true`，将 `CARGO_HOME` 指向项目专属工具目录下的 cargo，供 Cargo 写锁、解压依赖和复用索引。撤销来源目录后已复制的依赖仍会保留。
 
 该兼容逻辑依赖 JDK 内部实现，已验证 JBRSDK 25.0.5.1。旧版 Java 或不支持该转换的运行时保留自身的路径解析行为。升级 JDK 时需重跑离线 Android 验收，检查构建结果、错误流和 APK 签名。
 

@@ -110,9 +110,9 @@ Windows x64 本地多项目 MCP 服务器与桌面管理面板。把本机代码
 
 ### 项目构建环境
 
-在 **项目管理 → 构建环境** 配置本机通用的工具位置。工具位置按当前 Windows 用户保存，各项目的目录授权彼此独立。重新检测可从环境变量、PATH 和常见安装目录查找候选项。有多个 JDK 时可选 Android Studio 自带的 `jbr`，也可以浏览选择其他 JDK 根目录。
+在 **项目管理 → 构建环境** 配置本机通用的工具位置。工具位置按当前 Windows 用户保存，各项目的目录授权彼此独立。每种工具可保存多个位置，下拉列表显示版本、目录预检状态及完整路径，选择后可查看发现来源。重新检测合并环境变量、PATH 和常见安装目录的候选项，不覆盖已选的首选项。版本仅通过静态元数据识别，无法识别时显示“版本未知”。可浏览添加多个 JDK/JBR，移除条目不会删除文件或撤销项目授权；若需恢复该条目，请重新浏览添加并保存。
 
-1. **添加项目** 时勾选所需环境，检查待授权的完整路径后点击 **添加项目并授权**。可同时选择 Android Gradle、Node.js / npm 和 Go。项目特征只用于推荐，Shell 需单独勾选。
+1. **添加项目** 时勾选所需环境，检查待授权的完整路径后点击 **添加项目并授权**。可同时选择 Android Gradle、Node.js / npm、Go 和 Rust / Cargo。项目特征只用于推荐，Shell 需单独勾选。
 2. **已有项目** 从 **管理 → 构建环境** 或 **项目工具 → 构建环境** 进入。启用时可一起授权，已启用的环境可点 **一键补齐目录权限**。已禁止项需在 **目录权限** 中手动解除。更改本机默认值不会替换项目已授权的 JDK。
 
 Android 需要 JDK、Android SDK 和 Gradle 用户目录下的 `wrapper\dists`、`caches`。只申请这两个缓存子目录，已有的整个 Gradle 用户目录授权仍可使用。将写入型 Shell 的 `cwd` 设为 `gradlew.bat` 所在目录，执行 `.\gradlew.bat --offline :app:assembleOnline`，任务名按实际变体选择。需备好对应的已解压发行包和离线依赖。项目独享的调试密钥可能与原 APK 不同，无需授权宿主的 `.android`。
@@ -124,6 +124,10 @@ Android 需要 JDK、Android SDK 和 Gradle 用户目录下的 `wrapper\dists`�
 Go 项目选择 Go 安装目录和模块缓存根目录（通常为 `%USERPROFILE%\go\pkg\mod`）。已有 Android 或网页环境时，点击 Go 卡片的 **与当前环境同时启用**。面板仅申请安装目录和模块缓存下的 `cache\download` 只读权限。将写入型 Shell 的 `cwd` 设为含 `go.mod` 或 `go.work` 的目录，例如 `server`，执行 `go test ./...` 和 `go build ./...`。
 
 沙箱不会联网补包或安装新版 Go。缺包时请在可信的联网环境中为同一份模块清单运行 `go mod download`，保留匹配的 `go.sum`，并确认面板选择的路径与该环境的 `go env GOMODCACHE` 一致。下载缓存可能含私有模块源码，建议使用专用缓存。只依赖标准库或已有完整 `vendor` 的项目可省略缓存授权。
+
+Rust 项目选择 **Rust / Cargo**。核对 Windows x64 MSVC 工具链目录（`rustc --print sysroot`），例如本仓库使用 Rust `1.97.1`。面板检测 rustup 安装的工具链，沙箱直接使用所选版本，不通过 rustup 自动切换。请提前备好 MSVC、Windows SDK 以及所需的 rustfmt 和 Clippy 组件。需要编译 Windows 资源时，环境会自动把沙箱 PATH 中可用的 `rc.exe` 路径写入本次 Shell 的 `RC_PATH`。
+
+Cargo 用户目录通常为 `%USERPROFILE%\.cargo`。面板只申请其中的 `registry\index` 和 `registry\cache`。授权前确认里面没有需隔离的私有依赖。将写入型 Shell 的 `cwd` 设为包含 `Cargo.toml` 的目录，运行 `cargo check --locked`、`cargo test --locked` 或 `cargo build --release --locked`。首次导入可能较慢。缺包时在可信联网环境为对应锁文件运行 `cargo fetch --locked` 后重试。Git 依赖需另行准备，例如使用 vendor。
 
 Windows 推荐使用已验证的 JBRSDK 25.0.5.1。JDK 24 及以上会在沙箱内加载临时 Java agent，处理签名锁和 JAR 的真实路径解析。它依赖 JDK 内部实现，不修改已安装的 JDK。
 

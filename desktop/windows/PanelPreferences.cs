@@ -16,7 +16,32 @@ namespace ForgeDesktop
         public const string DefaultPort = "41746";
         private const string GeminiFile = "gemini.address";
         private const string CloseFile = "panel.close";
+        private const string BuildInventoryFile = "build.inventory";
+        private const int BuildInventoryBytes = 256 * 1024;
         public static string BuildPaths(string home) { return Read(home,"build.paths"); }
+        // The inventory and its preferred paths form a single atomic DPAPI
+        // document. Keep the old file untouched for migration and rollback.
+        public static string BuildInventory(string home)
+        {
+            string path = CheckedPath(home,BuildInventoryFile);
+            var file = new FileInfo(path);
+            if (!file.Exists) return null;
+            if (file.Length == 0 || file.Length > BuildInventoryBytes + 1024)
+                throw new IOException("本机工具清单大小异常。");
+            try {
+                var data = ProtectedData.Unprotect(File.ReadAllBytes(path),
+                    Purpose(BuildInventoryFile),DataProtectionScope.CurrentUser);
+                if (data.Length > BuildInventoryBytes) throw new IOException("本机工具清单大小异常。");
+                return new UTF8Encoding(false,true).GetString(data);
+            }
+            catch (CryptographicException e) { throw new IOException("无法解密本机工具清单。",e); }
+        }
+
+        public static bool SaveBuildInventory(string home,string json)
+        {
+            return json != null && Encoding.UTF8.GetByteCount(json) <= BuildInventoryBytes &&
+                Write(home,BuildInventoryFile,json);
+        }
         public static bool SaveBuildPaths(string home, string json)
         {
             return Encoding.UTF8.GetByteCount(json) <= 7168 && Write(home,"build.paths",json);

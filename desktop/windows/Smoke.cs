@@ -443,11 +443,13 @@ namespace ForgeDesktop
             Directory.CreateDirectory(Path.Combine(project,"android"));
             Directory.CreateDirectory(Path.Combine(project,"server"));
             File.WriteAllText(Path.Combine(project,@"server\go.mod"),"module example.invalid/app");
+            File.WriteAllText(Path.Combine(project,"Cargo.toml"),"[workspace]");
             File.WriteAllText(Path.Combine(project,"package.json"),"{}");
-            EditBuildPaths("list");
-            foreach (var dep in Dependencies())
-            {
-                string path = Path.Combine(root,dep.key);
+            string legacyJdk = Path.Combine(root,"jdk");
+            string studio = Path.Combine(root,@"Programs\Android\Android Studio\jbr");
+            string extraJdk = Path.Combine(root,"portable jdk");
+            var jdkDep = Dependencies().Single(d => d.key == "jdk");
+            Action<BuildDependency,string> create = (dep,path) => {
                 foreach (string marker in dep.markers)
                 {
                     string entry = Path.Combine(path,marker);
@@ -457,45 +459,154 @@ namespace ForgeDesktop
                         File.WriteAllText(entry,"fixture");
                     }
                 }
-                buildEditors[dep.key].Items.Add(path);
-                buildEditors[dep.key].SelectedItem = path;
-                if (dep.key == "goroot")
-                {
-                    var detected = dep.Discover(h => h == "%GOROOT%" ? path : "",Path.Combine(path,"bin"));
-                    Check(detected.SequenceEqual(new[]{path}),"Go installation and PATH deduplicated");
-                }
-                if (dep.key == "jdk")
-                {
-                    string studio = Path.Combine(root,@"Programs\Android\Android Studio\jbr");
-                    Directory.CreateDirectory(Path.Combine(studio,"bin"));
-                    foreach (string marker in dep.markers) File.WriteAllText(Path.Combine(studio,marker),"fixture");
-                    var detected = dep.Discover(h => h.Replace("%ProgramFiles%",Path.Combine(root,"Programs")),
-                        Path.Combine(path,"bin") + ";" + Path.Combine(studio,"bin")).ToArray();
-                    Check(detected.SequenceEqual(new[]{studio,path}),"Android Studio and PATH JDK deduplicated");
-                }
+            };
+            foreach (var dep in Dependencies()) create(dep,Path.Combine(root,dep.key));
+            foreach (string path in new[]{legacyJdk,studio,extraJdk})
+            {
+                create(jdkDep,path);
+                File.WriteAllText(Path.Combine(path,"release"),"JAVA_VERSION=\"21.0.5\"\r\n");
             }
+            string go = Path.Combine(root,"goroot");
+            File.WriteAllText(Path.Combine(go,"VERSION"),"go1.27.5\n");
+            var goDep = Dependencies().Single(d => d.key == "goroot");
+            var nodeDep = Dependencies().Single(d => d.key == "node");
+            string node = Path.Combine(root,"node");
+            Check(PanelPreferences.SaveBuildPaths(install.Home,json.Serialize(
+                new System.Collections.Generic.Dictionary<string,string>{{"jdk",legacyJdk}})),"seed legacy build preferences");
+            string old = PanelPreferences.BuildPaths(install.Home);
+            EditBuildPaths("list");
+            Check(buildInventory.Preferred("jdk") == legacyJdk &&
+                PanelPreferences.BuildInventory(install.Home) == null,"legacy read retains choice without rewriting preferences");
+
+            Func<string,string> jdkHints = h => h == "%JAVA_HOME%" ? legacyJdk :
+                h.Replace("%ProgramFiles%",Path.Combine(root,"Programs"));
+            string jdkPath = Path.Combine(legacyJdk,"bin") + ";" +
+                Path.Combine(studio,"bin").ToUpperInvariant().Replace('\\','/');
+            var detectedJdks = jdkDep.Discover(jdkHints,jdkPath).ToArray();
+            Check(detectedJdks.Select(e => e.path).SequenceEqual(new[]{legacyJdk,studio},StringComparer.OrdinalIgnoreCase) &&
+                detectedJdks.All(e => e.version == "21.0.5" && e.sources.Length == 2) &&
+                detectedJdks[0].sources.Contains("环境变量 JAVA_HOME") && detectedJdks[0].sources.Contains("PATH"),
+                "merge JDK environment, installation and PATH sources; same version distinct paths");
+            var detectedGo = goDep.Discover(h => h == "%GOROOT%" ? go : "",Path.Combine(go,"bin")).ToArray();
+            var rustDep = Dependencies().Single(d => d.key == "rust");
+            string rustup = Path.Combine(root,".rustup");
+            string rust = Path.Combine(rustup,@"toolchains\stable-x86_64-pc-windows-msvc");
+            create(rustDep,rust);
+            string cargoBin = Path.Combine(root,@"cargo\bin");
+            Directory.CreateDirectory(cargoBin);
+            foreach (string exe in new[]{"rustc.exe","cargo.exe"}) File.WriteAllText(Path.Combine(cargoBin,exe),"proxy");
+            var detectedRust = rustDep.Discover(h => h.Replace("%RUSTUP_HOME%",rustup),cargoBin+";"+Path.Combine(rust,"bin")).ToArray();
+            Check(detectedRust.Length == 1 && detectedRust[0].path == rust && detectedRust[0].sources.Length == 2,
+                "rustup and PATH detect one real sysroot, ignoring Cargo proxy bin");
+            Check(rustDep.Discover(h => h.Replace("%USERPROFILE%",root),"").Single().path == rust,
+                "default rustup home when RUSTUP_HOME is unset");
+            Check(detectedGo.Length == 1 && detectedGo[0].path == go &&
+                detectedGo[0].version == "go1.27.5" && detectedGo[0].sources.Length == 2,"Go static version and source deduplication");
+            File.WriteAllText(Path.Combine(go,"VERSION"),@"go1.27.5 built in D:\Projects\sample");
+            Check(goDep.ReadVersion(go) == null,"ignore tool metadata containing a build path");
+            File.WriteAllText(Path.Combine(go,"VERSION"),"go1.27.5\n");
+            File.WriteAllText(Path.Combine(extraJdk,"release"),"JAVA_VERSION=\"test@example.invalid 21\"\n");
+            Check(jdkDep.ReadVersion(extraJdk) == null,"ignore free-form text in version metadata");
+            File.WriteAllText(Path.Combine(extraJdk,"release"),"JAVA_VERSION=\"21.0.5\"\n");
+            var detectedNode = nodeDep.Discover(h => h.Replace("%ProgramFiles%",root),node).ToArray();
+            Check(detectedNode.Length == 1 && detectedNode[0].path == node && detectedNode[0].version == null,
+                "Node invalid executable is never run; unknown metadata remains unknown");
+            buildInventory.Merge(jdkDep,detectedJdks);
+            buildInventory.Merge(goDep,detectedGo);
+            buildInventory.Merge(nodeDep,detectedNode);
+            foreach (var dep in Dependencies()) AddBuildLocation(dep,Path.Combine(root,dep.key));
+            AddBuildLocation(jdkDep,extraJdk);
+            AddBuildLocation(jdkDep,legacyJdk.ToUpperInvariant().Replace('\\','/') + "/");
+            Check(buildInventory.VisibleEntries("jdk").Count() == 3,"manual and automatic roots deduplicated");
+            Check(buildEditors["jdk"].Items.OfType<BuildChoice>().Count(c => c.Entry != null && c.Version == "21.0.5") == 3,
+                "same-version JDKs separately selectable");
+            Check(buildEditors["node"].SelectedItem.ToString().Contains("版本未知"),"unknown version clearly displayed");
+            buildInventory.Merge(jdkDep,detectedJdks);
+            ShowBuildEditors();
+            Check(buildInventory.Preferred("jdk") == legacyJdk &&
+                buildInventory.VisibleEntries("jdk").Single(e => e.path == legacyJdk).sources.Contains("手动添加"),
+                "redetection preserves merged manual entry and selected default");
+            // Simulate an older inventory that accepted arbitrary product text.
+            buildInventory.VisibleEntries("node").Single().version = "built by test@example.invalid 22";
             SaveBuildLocations();
             Check(!Visible("Shade") && projects.Length == 0,"save paths never registers a project");
+            Check(PanelPreferences.BuildPaths(install.Home) == old,"legacy preference is not overwritten");
+            string encrypted = Path.Combine(install.Home,@"preferences\build.inventory");
+            byte[] snapshot = File.ReadAllBytes(encrypted);
+            Check(!System.Text.Encoding.UTF8.GetString(snapshot).Contains(extraJdk),"inventory protected with DPAPI");
+            Check(Commands.Run(install.Panel,"--build-inventory-reload",install.Home,legacyJdk,extraJdk).Trim() ==
+                "PASS inventory reload in fresh process","manual choices survive a separate panel process");
+            var reloaded = BuildInventory.Load(install.Home,json,Dependencies());
+            Check(reloaded.VisibleEntries("node").Single().version == null,
+                "do not redisplay unrelated product text from a saved inventory");
+            Check(reloaded.Preferred("jdk") == legacyJdk &&
+                reloaded.VisibleEntries("jdk").Single(e => e.path == extraJdk).sources.Contains("手动添加"),
+                "manual entries and default survive persisted reread");
+            Check(!PanelPreferences.SaveBuildInventory(install.Home,new string('x',256*1024+1)) &&
+                File.ReadAllBytes(encrypted).SequenceEqual(snapshot),"oversize save preserves prior inventory");
+            EditBuildPaths("list");
+            AddBuildLocation(jdkDep,studio);
+            RemoveBuildLocation(jdkDep);
+            CloseBuildPaths();
+            Check(File.ReadAllBytes(encrypted).SequenceEqual(snapshot),"cancel selection/removal preserves previous inventory");
+
+            File.WriteAllText(Path.Combine(extraJdk,"release"),"JAVA_VERSION=\"25.0.5\"\n");
+            File.Delete(Path.Combine(node,"node.exe"));
+            EditBuildPaths("list");
+            var changed = buildEditors["jdk"].Items.OfType<BuildChoice>().Single(c => c.Path == extraJdk);
+            Check(changed.Version == "25.0.5" && changed.Entry.version == "21.0.5" &&
+                changed.Detail.Contains("清单原记录版本：21.0.5"),"version drift retains original metadata");
+            var missing = (BuildChoice)buildEditors["node"].SelectedItem;
+            Check(!missing.Available && missing.ToString().Contains("不可用") &&
+                buildInventory.Resolve(nodeDep) == node,"missing explicit default is not silently replaced");
+            CloseBuildPaths();
+            create(nodeDep,node);
+
             Sheet(true,"添加项目");
             Box("ProjectPath").Text = project;
             Box("Alias").Text = "build-test";
             Find<CheckBox>("AllowShell").IsChecked = false;
             var choices = Find<StackPanel>("BuildChoices").Children.OfType<CheckBox>().ToArray();
-            Check(choices.Length >= 3 && choices.All(c => c.IsChecked == false && c.Content.ToString().Contains("检测到")),
+            Check(choices.Length >= 4 && choices.All(c => c.IsChecked == false && c.Content.ToString().Contains("检测到")),
                 "recommendations do not grant");
             foreach (var c in choices) c.IsChecked = true;
-            Check(!addPlan.Incomplete && addPlan.Grants.Count == 8 && !addPlan.Grants.Contains(Path.Combine(root,"gradle")) &&
+            Check(!addPlan.Incomplete && addPlan.Grants.Count == 11 && !addPlan.Grants.Contains(Path.Combine(root,"gradle")) &&
+                addPlan.Grants.Contains(Path.Combine(root,@"cargo\registry\index")) &&
+                addPlan.Grants.Contains(Path.Combine(root,@"cargo\registry\cache")) && !addPlan.Grants.Contains(Path.Combine(root,"cargo")) &&
                 addPlan.Grants.Contains(Path.Combine(root,@"gomodcache\cache\download")) && !addPlan.Grants.Contains(Path.Combine(root,"gomodcache")),
                 "narrow cache grants and combined profiles\n" + addPlan.Preview);
             EditBuildPaths("add");
             CloseBuildPaths();
-            Check(addPlan.Grants.Count == 8 && Visible("AddSheet"),"preserve add preview after editing defaults");
+            Check(addPlan.Grants.Count == 11 && Visible("AddSheet"),"preserve add preview after editing defaults");
             await Register();
             var fixture = projects.Single(p => p.alias == "build-test");
-            Check(fixture.Disabled && fixture.toolRoots.Length == 8 && fixture.toolEnvironment == "android-gradle,node-npm,go",
+            Check(fixture.Disabled && fixture.toolRoots.Length == 11 && fixture.toolEnvironment == "android-gradle,node-npm,go,rust-cargo",
                 "add and authorize together without enabling shell");
+            string registration = Commands.Execute(install,"list","--json");
+            EditBuildPaths("list");
+            var jdkChoice = buildEditors["jdk"];
+            jdkChoice.SelectedItem = jdkChoice.Items.OfType<BuildChoice>().Single(c => c.Path == legacyJdk);
+            RemoveBuildLocation(jdkDep);
+            buildInventory.Merge(jdkDep,detectedJdks);
+            ShowBuildEditors();
+            Check(!buildInventory.VisibleEntries("jdk").Any(e => e.path == legacyJdk) &&
+                File.Exists(Path.Combine(legacyJdk,"release")),"remove only affects inventory, even after redetection");
+            // Preserve the original preferred location for the existing repair
+            // test by explicitly restoring it via manual add after verifying
+            // the persisted removal.
+            SaveBuildLocations();
+            Check(Commands.Execute(install,"list","--json") == registration,"inventory removal does not change project registration or grants");
+            var removed = BuildInventory.Load(install.Home,json,Dependencies());
+            removed.Merge(jdkDep,detectedJdks);
+            Check(!removed.VisibleEntries("jdk").Any(e => e.path == legacyJdk),"removal survives persisted reread and redetection");
+            EditBuildPaths("list");
+            AddBuildLocation(jdkDep,legacyJdk);
+            SaveBuildLocations();
+            Check(Commands.Execute(install,"list","--json") == registration,"manual re-add does not change project registration or grants");
             var goPlan = PlanBuild(environments.Single(e => e.id == "go"),BuildLocations(),fixture);
             Check(!goPlan.Incomplete && goPlan.Grants.Count == 0,"reuse narrow Go download grant");
+            var rustPlan = PlanBuild(environments.Single(e => e.id == "rust-cargo"),BuildLocations(),fixture);
+            Check(!rustPlan.Incomplete && rustPlan.Grants.Count == 0,"reuse narrow Cargo registry grants");
             var android = environments.Single(e => e.id == "android-gradle");
             string jdk = Path.Combine(root,"jdk");
             Commands.Execute(install,"tools",fixture.alias,"remove",jdk);
@@ -508,11 +619,12 @@ namespace ForgeDesktop
             accessDialogChoice = "Accept";
             try { await ReviewEnvironment("android-gradle","repair"); }
             finally { accessDialogChoice = "Cancel"; }
-            Check(selected.toolRoots.Length == 8 && selected.toolEnvironment == fixture.toolEnvironment,"repair preserves all environments");
+            Check(selected.toolRoots.Length == 11 && selected.toolEnvironment == fixture.toolEnvironment,"repair preserves all environments");
             CloseSheet();
             Commands.Execute(install,"remove",fixture.alias,"--confirm","--project-id",fixture.projectId);
             await ReadProjects();
-            Check(PanelPreferences.SaveBuildPaths(install.Home,"{}"),"clear fixture choices");
+            Check(PanelPreferences.SaveBuildInventory(install.Home,json.Serialize(new BuildInventory())),"clear fixture inventory");
+            Console.WriteLine("PASS P1 multi-location inventory, version/source discovery, persistence, cancellation, removal and unchanged project grants");
             Console.WriteLine("PASS reusable build paths, multi-profile add, blocked grant and one-step repair");
         }
 
@@ -539,10 +651,10 @@ namespace ForgeDesktop
             PrepareTools(projects.Single(p => p.alias == "my-app"),true);
             click("EnvironmentTab");
             Check(selected.toolEnvironment == "android-gradle" && Visible("DisableEnvironment"),"environment persists after reload");
-            foreach (string id in new[]{"node-npm","go"})
+            foreach (string id in new[]{"node-npm","go","rust-cargo"})
                 await ChangeAccessInView(() => EnvironmentAction(id,"combine").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent)),"Accept");
-            Check(selected.toolEnvironment == "android-gradle,node-npm,go" && !EnvironmentAction("go").IsEnabled,
-                "combine Go with existing Android and npm profiles");
+            Check(selected.toolEnvironment == "android-gradle,node-npm,go,rust-cargo" && !EnvironmentAction("rust-cargo").IsEnabled,
+                "combine Rust with existing Android, npm and Go profiles");
             string file = Path.Combine(lab,"环境 setup.ps1");
             File.WriteAllText(file,"$env:FIXTURE='local'");
             accessDialogChoice = "Accept";
@@ -556,7 +668,7 @@ namespace ForgeDesktop
             Check(selected.toolEnvironment == null && !Visible("DisableEnvironment") &&
                 Find<TextBlock>("ToolsMessage").Text.Contains("已停用"),"disable environment");
             BackFromTools();
-            Console.WriteLine("PASS WPF build environment navigation, cancellation, Android Gradle, npm, Go, custom import and disable");
+            Console.WriteLine("PASS WPF build environment navigation, cancellation, Android Gradle, npm, Go, Rust, custom import and disable");
         }
 
         private async Task TestReplacedProject(string lab)
@@ -956,6 +1068,24 @@ namespace ForgeDesktop
 
         private static int Smoke(string[] args)
         {
+            if (args.Length == 4 && args[0] == "--build-inventory-reload")
+            {
+                // Check a fresh process, reading only the temporary panel
+                // fixture created by TestBuildLocations. Never read real preferences.
+                string home = Path.GetFullPath(args[1]);
+                string prefix = Path.Combine(Path.GetFullPath(Path.GetTempPath()),"ForgeMCP-Panel-");
+                Check(home.StartsWith(prefix,StringComparison.OrdinalIgnoreCase) &&
+                    home.EndsWith(@"\build-panel\ForgeMCP-v4",StringComparison.OrdinalIgnoreCase),
+                    "inventory restart fixture boundary");
+                var inventory = BuildInventory.Load(home,new System.Web.Script.Serialization.JavaScriptSerializer(),
+                    new BuildDependency[0]);
+                Check(inventory.Preferred("jdk") == args[2] &&
+                    inventory.VisibleEntries("jdk").Any(e => e.path == args[3] &&
+                    e.version == "21.0.5" && e.sources.Contains("手动添加")),
+                    "fresh process reload of preferred and manually added JDK");
+                Console.WriteLine("PASS inventory reload in fresh process");
+                return 0;
+            }
             if (args.Length == 4 && args[0] == "--tray-peer") return TrayPeer(args);
             int result = 1;
             SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());

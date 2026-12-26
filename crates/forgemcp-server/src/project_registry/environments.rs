@@ -154,6 +154,38 @@ pub(super) const CATALOG: &[Definition] = &[
         ],
         script: include_str!("../../../../scripts/windows/environments/go.ps1"),
     },
+    Definition {
+        id: "rust-cargo",
+        title: "Rust / Cargo",
+        signals: &["Cargo.toml", r"src-tauri\Cargo.toml", r"rust\Cargo.toml"],
+        description: "在含 Cargo.toml 的目录启动写入型 Shell，直接使用所选的 Windows x64 MSVC 工具链离线构建。",
+        directories: r"选择 rustc --print sysroot 对应的工具链目录和 Cargo 用户目录。仅申请工具链、registry\index 和 registry\cache 的只读权限。",
+        note: "请核对项目要求的 Rust 版本。格式化和 Clippy 需要工具链已安装对应组件。无外部依赖或已使用 vendor 时可省略缓存。",
+        confirmation: "所选工具链不经 rustup 切换版本。Cargo 索引和包缓存可能含私有依赖，将复制到本项目专属目录。请核对只读授权范围。",
+        dependencies: &[
+            Dependency {
+                key: "rust",
+                label: "Rust 工具链（含 Cargo）",
+                hints: &[r"%RUSTUP_HOME%\toolchains\*"],
+                markers: &[
+                    r"bin\rustc.exe",
+                    r"bin\cargo.exe",
+                    r"lib\rustlib\x86_64-pc-windows-msvc\lib\",
+                ],
+                path_parent: Some("bin"),
+                grants: &[""],
+            },
+            Dependency {
+                key: "cargo",
+                label: "Cargo 用户目录（CARGO_HOME）",
+                hints: &["%CARGO_HOME%", r"%USERPROFILE%\.cargo"],
+                markers: &[r"registry\index\", r"registry\cache\"],
+                path_parent: None,
+                grants: &[r"registry\index", r"registry\cache"],
+            },
+        ],
+        script: include_str!("../../../../scripts/windows/environments/rust-cargo.ps1"),
+    },
 ];
 
 pub(super) fn compose(ids: &str) -> Result<String> {

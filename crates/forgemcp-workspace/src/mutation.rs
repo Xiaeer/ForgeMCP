@@ -303,7 +303,13 @@ impl SafeFs {
         let created = existing.is_none();
         // A no-op must also preserve the inode and its other project aliases.
         if existing.as_deref() != Some(data) {
-            atomic_install(self, &parent, leaf, data, existing.as_deref().map(sha256))?;
+            atomic_install(
+                self,
+                &parent,
+                leaf,
+                data,
+                expected_revision.map(|revision| (&parent_path, revision)),
+            )?;
         }
         let installed = read_required_file(self, &parent, leaf, max_bytes)?;
         let revision = sha256(&installed);
@@ -1466,6 +1472,7 @@ enum CopyCheckpoint {
     Quarantined,
     Validated,
     Published,
+    WriteValidated,
 }
 
 #[cfg(test)]
@@ -1633,7 +1640,7 @@ fn atomic_install(
     parent: &Dir,
     leaf: &str,
     data: &[u8],
-    previous_revision: Option<String>,
+    replacement: Option<(&ProjectPath, &str)>,
 ) -> WorkspaceResult<()> {
     let temporary = temporary_name(".forgemcp-write");
     let mut options = OpenOptions::new();
@@ -1644,75 +1651,94 @@ fn atomic_install(
     let mut file = parent.open_with(&temporary, &options).map_err(|error| {
         WorkspaceError::io("Temporary project file could not be created.", error)
     })?;
-    file.write_all(data)
-        .and_then(|()| file.sync_all())
-        .map_err(|error| {
-            WorkspaceError::io("Temporary project file could not be persisted.", error)
-        })?;
-    drop(file);
-    let result = if let Some(previous_revision) = previous_revision {
+    let result = (|| {
+        file.write_all(data)
+            .and_then(|()| file.sync_all())
+            .map_err(|error| {
+                WorkspaceError::io("Temporary project file could not be persisted.", error)
+            })?;
+        drop(file);
+
+        // Publish by a single no-replace rename. MXC allows same-directory
+        // renames but can deny hard links even between two writable paths.
+        let Some((parent_path, revision)) = replacement else {
+            rename_copy_entry(parent, &temporary, leaf).map_err(|error| {
+                WorkspaceError::io("Project file appeared while it was being created.", error)
+            })?;
+            return Ok(None);
+        };
         let previous = temporary_name(".forgemcp-previous");
-        parent.rename(leaf, parent, &previous).map_err(|error| {
+        rename_copy_entry(parent, leaf, &previous).map_err(|error| {
             WorkspaceError::io("Previous project file could not be quarantined.", error)
         })?;
+        let restore = |error| restore_copy_destination(parent, parent_path, leaf, &previous, error);
         let moved = read_required_file(
             workspace,
             parent,
             &previous,
             MAX_IMAGE_BYTES.max(MAX_FILE_BYTES),
-        );
-        if moved.as_ref().map(|data| sha256(data)).ok().as_deref() != Some(&previous_revision) {
-            let _ = parent.rename(&previous, parent, leaf);
-            Err(WorkspaceError::denied(
+        )
+        .map_err(restore)?;
+        if sha256(&moved) != revision {
+            return Err(restore(WorkspaceError::denied(
                 "File revision changed; refresh the file before writing.",
-            ))
-        } else {
-            match parent.hard_link(&temporary, parent, leaf) {
-                Ok(()) => {
-                    let _ = parent.remove_file(&temporary);
-                    if let Err(error) = parent.remove_file(&previous) {
-                        let installed_matches = read_required_file(
-                            workspace,
-                            parent,
-                            leaf,
-                            MAX_IMAGE_BYTES.max(MAX_FILE_BYTES),
-                        )
-                        .is_ok_and(|installed| sha256(&installed) == sha256(data));
-                        if installed_matches {
-                            let _ = parent.remove_file(leaf);
-                            let _ = parent.rename(&previous, parent, leaf);
-                        }
-                        Err(WorkspaceError::io(
-                            "Previous project file could not be removed.",
-                            error,
-                        ))
-                    } else {
-                        Ok(())
-                    }
-                }
-                Err(error) => {
-                    let _ = parent.rename(&previous, parent, leaf);
-                    Err(WorkspaceError::io(
-                        "Replacement project file could not be installed.",
-                        error,
-                    ))
-                }
-            }
+            )));
         }
-    } else {
-        parent
-            .hard_link(&temporary, parent, leaf)
-            .map_err(|error| {
-                WorkspaceError::io("Project file appeared while it was being created.", error)
-            })
-            .and_then(|()| {
-                parent.remove_file(&temporary).map_err(|error| {
-                    WorkspaceError::io("Temporary project file could not be removed.", error)
-                })
-            })
+        #[cfg(test)]
+        copy_checkpoint(CopyCheckpoint::WriteValidated);
+        rename_copy_entry(parent, &temporary, leaf).map_err(|error| {
+            restore(WorkspaceError::io(
+                "Replacement project file could not be installed.",
+                error,
+            ))
+        })?;
+        Ok(Some((parent_path, previous)))
+    })();
+
+    // A successful rename consumes the staging name. Never unlink that name
+    // afterwards: a concurrent writer may already have reused it.
+    let (parent_path, previous) = match result {
+        Err(error) => {
+            let _ = parent.remove_file(&temporary);
+            return Err(error);
+        }
+        Ok(None) => return Ok(()),
+        Ok(Some(old)) => old,
     };
-    let _ = parent.remove_file(&temporary);
-    result
+    if let Err(error) = parent.remove_file(&previous) {
+        // Isolate and verify the published bytes before undoing the write.
+        // If another writer won the name, preserve both versions.
+        let failure = WorkspaceError::io("Previous project file could not be removed.", error);
+        if rename_copy_entry(parent, leaf, &temporary).is_err() {
+            return Err(WorkspaceError::denied(format!(
+                "{failure} Previous file preserved at {}.",
+                copy_relative_path(parent_path, &previous)
+            )));
+        }
+        if !read_required_file(
+            workspace,
+            parent,
+            &temporary,
+            MAX_IMAGE_BYTES.max(MAX_FILE_BYTES),
+        )
+        .is_ok_and(|installed| installed == data)
+        {
+            return Err(restore_copy_destination(
+                parent,
+                parent_path,
+                leaf,
+                &temporary,
+                WorkspaceError::denied(format!(
+                    "{failure} Previous file preserved at {}.",
+                    copy_relative_path(parent_path, &previous)
+                )),
+            ));
+        }
+        let failure = restore_copy_destination(parent, parent_path, leaf, &previous, failure);
+        let _ = parent.remove_file(&temporary);
+        return Err(failure);
+    }
+    Ok(())
 }
 
 fn open_child_directory(parent: &Dir, leaf: &str) -> WorkspaceResult<Dir> {
@@ -2316,6 +2342,46 @@ mod tests {
             !error.message().contains(root.to_str().unwrap()),
             "Recovery diagnostics must use project-relative paths: {error}"
         );
+    }
+
+    #[test]
+    fn write_preserves_concurrent_destination_and_exposes_recovery_path() {
+        with_copy_fixture(false, |workspace, root, _, target| {
+            let destination = root.join("nested/target");
+            let hook_target = destination.clone();
+            let _hook = install_copy_hook(move |phase| {
+                if phase == CopyCheckpoint::WriteValidated {
+                    fs::write(&hook_target, b"editor change").unwrap();
+                }
+            });
+            let error = workspace
+                .write_text_file("nested/target", "ours", Some(target))
+                .unwrap_err();
+            assert_eq!(fs::read(destination).unwrap(), b"editor change");
+            let previous = single_copy_quarantine(root);
+            assert_eq!(fs::read(&previous).unwrap(), b"original target");
+            assert_copy_recovery_path(&error, root, &previous);
+            assert_eq!(fs::read_dir(root.join("nested")).unwrap().count(), 2);
+        });
+    }
+
+    #[test]
+    fn install_refuses_existing_file_and_restores_changed_revision() {
+        with_copy_fixture(false, |workspace, root, _, target| {
+            let path = ProjectPath::parse("nested").unwrap();
+            let parent = workspace.open_directory_unverified(&path).unwrap();
+            let destination = root.join("nested/target");
+            atomic_install(workspace, &parent, "target", b"ours", None).unwrap_err();
+            assert_eq!(fs::read(&destination).unwrap(), b"original target");
+
+            fs::write(&destination, b"editor change").unwrap();
+            let error =
+                atomic_install(workspace, &parent, "target", b"ours", Some((&path, target)))
+                    .unwrap_err();
+            assert!(error.message().contains("revision changed"), "{error}");
+            assert_eq!(fs::read(destination).unwrap(), b"editor change");
+            assert_eq!(fs::read_dir(root.join("nested")).unwrap().count(), 1);
+        });
     }
 
     #[test]

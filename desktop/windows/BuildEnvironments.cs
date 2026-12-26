@@ -1,7 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Security;
+using System.Text.RegularExpressions;
+using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Controls;
 
@@ -34,47 +38,317 @@ namespace ForgeDesktop
 
         internal bool Matches(string root) { return markers.All(m => Present(root,m)); }
 
-        internal IEnumerable<string> Candidates()
+        // Normalize directory spelling (including slash and case variants) for
+        // comparison. Do not resolve links or grant any additional directories.
+        internal static string Normalize(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) return null;
+            path = path.Trim().Trim('"').Replace('/','\\').TrimEnd('\\');
+            if (!Local(path) || path.IndexOfAny(new[]{'*','?','<','>','|','"'}) >= 0 ||
+                path.IndexOf(':',2) >= 0) return null;
+            try { return ToolDirectory.Key(Path.GetFullPath(path)); }
+            catch (ArgumentException) { return null; }
+            catch (NotSupportedException) { return null; }
+            catch (PathTooLongException) { return null; }
+            catch (SecurityException) { return null; }
+        }
+
+        internal IEnumerable<BuildToolEntry> Candidates()
         {
 #if PANEL_TEST
             // Never inspect installed tools or profile caches in smoke tests.
-            return new string[0];
+            return new BuildToolEntry[0];
 #else
             return Discover(Environment.ExpandEnvironmentVariables,Environment.GetEnvironmentVariable("PATH") ?? "");
 #endif
         }
 
-        internal IEnumerable<string> Discover(Func<string,string> expand, string searchPath)
+        internal IEnumerable<BuildToolEntry> Discover(Func<string,string> expand, string searchPath)
         {
-            var results = new List<string>();
+            var results = new List<BuildToolEntry>();
+            var seen = new Dictionary<string,BuildToolEntry>(StringComparer.OrdinalIgnoreCase);
+            Action<string,string> add = (candidate,source) => {
+                string path = Normalize(candidate);
+                if (path == null || !Matches(path)) return;
+                BuildToolEntry entry;
+                if (!seen.TryGetValue(path,out entry))
+                {
+                    entry = new BuildToolEntry { path=path, version=ReadVersion(path) };
+                    seen.Add(path,entry);
+                    results.Add(entry);
+                }
+                entry.AddSource(source);
+            };
             foreach (string hint in hints)
             {
                 string path = expand(hint);
-                if (!Local(path)) continue;
-                if (!path.EndsWith("*",StringComparison.Ordinal)) results.Add(path);
+                // rustup uses the per-user directory only when RUSTUP_HOME is unset.
+                if (key == "rust" && path == hint && hint.StartsWith("%RUSTUP_HOME%\\",StringComparison.Ordinal))
+                    path = expand(hint.Replace("%RUSTUP_HOME%",@"%USERPROFILE%\.rustup"));
+                if (String.IsNullOrEmpty(path)) continue;
+                string source = Regex.IsMatch(hint,@"^%[^%]+%$") ? "环境变量 " + hint.Trim('%') :
+                    "常见安装位置 " + hint;
+                if (!path.EndsWith("*",StringComparison.Ordinal)) add(path,source);
                 else
                 {
+                    if (!Local(path)) continue;
                     try {
                         string parent = Path.GetDirectoryName(path);
                         if (Directory.Exists(parent) && (File.GetAttributes(parent) & FileAttributes.ReparsePoint) == 0)
-                            results.AddRange(Directory.EnumerateDirectories(parent,Path.GetFileName(path)).Take(32));
+                            foreach (string candidate in Directory.EnumerateDirectories(parent,Path.GetFileName(path)).Take(32))
+                                add(candidate,source);
                     }
                     catch (IOException) {}
                     catch (UnauthorizedAccessException) {}
+                    catch (SecurityException) {}
                 }
             }
             if (path_parent != null)
             {
                 foreach (string item in searchPath.Split(';').Take(256))
                 {
-                    string path = item.Trim().Trim('"').TrimEnd('\\');
-                    if (!Local(path)) continue;
-                    if (path_parent.Length == 0) results.Add(path);
+                    string path = Normalize(item);
+                    if (path == null) continue;
+                    if (path_parent.Length == 0) add(path,"PATH");
                     else if (String.Equals(Path.GetFileName(path),path_parent,StringComparison.OrdinalIgnoreCase))
-                        results.Add(Path.GetDirectoryName(path));
+                        add(Path.GetDirectoryName(path),"PATH");
                 }
             }
-            return results.Select(ToolDirectory.Key).Distinct(StringComparer.OrdinalIgnoreCase).Where(Matches);
+            return results;
+        }
+
+        // Only inspect static metadata. Never launch a candidate or a
+        // project script to determine a version. Bound the metadata read.
+        internal string ReadVersion(string root)
+        {
+            if (!Matches(root)) return null;
+            try
+            {
+                string metadata;
+                switch (key)
+                {
+                    case "node": metadata = "node.exe"; break;
+                    case "rust": metadata = @"bin\rustc.exe"; break;
+                    case "jdk": metadata = "release"; break;
+                    case "goroot": metadata = "VERSION"; break;
+                    default: return null;
+                }
+                string path = Path.Combine(root,metadata);
+                Installation.CheckDirectory(Path.GetDirectoryName(path));
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return null;
+                if (key == "node" || key == "rust")
+                {
+                    var info = FileVersionInfo.GetVersionInfo(path);
+                    return CleanVersion(info.ProductVersion) ?? CleanVersion(info.FileVersion);
+                }
+                using (var stream = File.Open(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite | FileShare.Delete))
+                {
+                    if (stream.Length > 64 * 1024) return null;
+                    // Read at most the initial bounded size even if a tool is
+                    // being updated while the panel is open.
+                    var bytes = new byte[(int)stream.Length];
+                    int count = 0, read;
+                    while (count < bytes.Length && (read = stream.Read(bytes,count,bytes.Length-count)) > 0)
+                        count += read;
+                    string contents = System.Text.Encoding.UTF8.GetString(bytes,0,count);
+                    if (key == "goroot") return CleanVersion(contents.Split('\n')[0].TrimStart('\uFEFF'));
+                    var match = Regex.Match(contents.TrimStart('\uFEFF'),@"(?m)^JAVA_VERSION=""([^""\r\n]+)""\r?$");
+                    return match.Success ? CleanVersion(match.Groups[1].Value) : null;
+                }
+            }
+            catch (IOException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+            catch (SecurityException) { return null; }
+            catch (ArgumentException) { return null; }
+            catch (System.ComponentModel.Win32Exception) { return null; }
+        }
+
+        internal string CleanVersion(string value)
+        {
+            if (String.IsNullOrWhiteSpace(value)) return null;
+            value = value.Trim();
+            // Only persist the version, never a free-form metadata line or a build path.
+            if (value.Length > 128) return null;
+            if (key == "goroot")
+                return Regex.IsMatch(value,@"\Ago[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:(?:beta|rc)[0-9]+)?\z") ? value : null;
+            var match = Regex.Match(value,@"\A(v?[0-9]+(?:[._][0-9]+)*(?:[-+][0-9A-Za-z.+-]+)?)(?: \([0-9a-f]+ [0-9-]+\))?\z");
+            return match.Success ? match.Groups[1].Value : null;
+        }
+    }
+
+    internal sealed class BuildToolEntry
+    {
+        public string path { get; set; }
+        public string[] sources { get; set; }
+        // Last known version in the saved inventory, not a project binding.
+        public string version { get; set; }
+        public bool removed { get; set; }
+        public BuildToolEntry() { sources = new string[0]; }
+
+        internal void AddSource(string source)
+        {
+            if (!sources.Contains(source,StringComparer.Ordinal)) sources = sources.Concat(new[]{source}).ToArray();
+        }
+    }
+
+    internal sealed class BuildInventory
+    {
+        public int schema { get; set; }
+        public Dictionary<string,string> preferred { get; set; }
+        public Dictionary<string,List<BuildToolEntry>> tools { get; set; }
+        // Discovery order is per scan, not a change to the user's preference.
+        private readonly Dictionary<string,string[]> automatic = new Dictionary<string,string[]>();
+
+        public BuildInventory()
+        {
+            schema = 1;
+            preferred = new Dictionary<string,string>();
+            tools = new Dictionary<string,List<BuildToolEntry>>();
+        }
+
+        internal static BuildInventory Load(string home,JavaScriptSerializer json,IEnumerable<BuildDependency> dependencies)
+        {
+            string saved = PanelPreferences.BuildInventory(home);
+            if (saved != null)
+            {
+                var inventory = json.Deserialize<BuildInventory>(saved);
+                if (inventory == null || inventory.schema != 1 || inventory.preferred == null || inventory.tools == null)
+                    throw new InvalidDataException("本机工具清单格式异常。");
+                foreach (var dep in dependencies)
+                {
+                    List<BuildToolEntry> entries;
+                    if (!inventory.tools.TryGetValue(dep.key,out entries)) continue;
+                    foreach (var item in entries) item.version = dep.CleanVersion(item.version);
+                }
+                return inventory;
+            }
+            var result = new BuildInventory();
+            string legacy = PanelPreferences.BuildPaths(home);
+            if (legacy != null)
+            {
+                var paths = json.Deserialize<Dictionary<string,string>>(legacy);
+                foreach (var pair in paths)
+                {
+                    string path = BuildDependency.Normalize(pair.Value);
+                    if (path == null) continue;
+                    var dep = dependencies.FirstOrDefault(d => d.key == pair.Key);
+                    result.Entry(pair.Key,path).AddSource("旧版首选项");
+                    if (dep != null) result.Entry(pair.Key,path).version = dep.ReadVersion(path);
+                    result.preferred[pair.Key] = path;
+                }
+            }
+            return result;
+        }
+
+        internal bool Save(string home,JavaScriptSerializer json)
+        {
+            return PanelPreferences.SaveBuildInventory(home,json.Serialize(this));
+        }
+
+        private List<BuildToolEntry> Entries(string key)
+        {
+            List<BuildToolEntry> entries;
+            if (!tools.TryGetValue(key,out entries)) tools.Add(key,entries = new List<BuildToolEntry>());
+            return entries;
+        }
+
+        private BuildToolEntry Entry(string key,string path)
+        {
+            var entries = Entries(key);
+            var item = entries.FirstOrDefault(e => String.Equals(e.path,path,StringComparison.OrdinalIgnoreCase));
+            if (item == null) entries.Add(item = new BuildToolEntry { path=path });
+            return item;
+        }
+
+        internal void Merge(BuildDependency dep,IEnumerable<BuildToolEntry> discovered)
+        {
+            var paths = new List<string>();
+            foreach (var candidate in discovered)
+            {
+                var item = Entry(dep.key,candidate.path);
+                if (item.removed) continue; // explicit removal survives rediscovery
+                foreach (string source in candidate.sources) item.AddSource(source);
+                if (item.version == null) item.version = candidate.version;
+                paths.Add(item.path);
+            }
+            automatic[dep.key] = paths.ToArray();
+        }
+
+        internal BuildToolEntry AddManual(BuildDependency dep,string path)
+        {
+            path = BuildDependency.Normalize(path);
+            if (path == null) throw new InvalidDataException("请选择本机磁盘上的工具目录。");
+            var item = Entry(dep.key,path);
+            item.removed = false;
+            item.AddSource("手动添加");
+            if (item.version == null) item.version = dep.ReadVersion(path);
+            return item;
+        }
+
+        internal IEnumerable<BuildToolEntry> VisibleEntries(string key)
+        {
+            return Entries(key).Where(e => !e.removed);
+        }
+
+        internal string Preferred(string key)
+        {
+            string path;
+            return preferred.TryGetValue(key,out path) ? path : null;
+        }
+
+        internal void Select(string key,string path)
+        {
+            if (path == null) preferred.Remove(key);
+            else preferred[key] = path;
+        }
+
+        internal void Remove(string key,string path)
+        {
+            var item = Entry(key,path);
+            item.removed = true;
+            if (String.Equals(Preferred(key),path,StringComparison.OrdinalIgnoreCase)) preferred.Remove(key);
+        }
+
+        internal string Resolve(BuildDependency dep)
+        {
+            string path = Preferred(dep.key);
+            if (path != null) return path; // missing explicit selections never silently change
+            string[] paths;
+            return automatic.TryGetValue(dep.key,out paths) ? paths.FirstOrDefault(p =>
+                !Entry(dep.key,p).removed && dep.Matches(p)) : null;
+        }
+    }
+
+    internal sealed class BuildChoice
+    {
+        internal readonly BuildToolEntry Entry;
+        internal readonly bool Available;
+        internal readonly string Version;
+        internal string Path { get { return Entry == null ? null : Entry.path; } }
+
+        internal BuildChoice(BuildDependency dep,BuildToolEntry entry)
+        {
+            Entry = entry;
+            Available = entry != null && dep.Matches(entry.path);
+            Version = Available ? dep.ReadVersion(entry.path) : null;
+            if (entry != null && entry.version == null) entry.version = Version;
+        }
+
+        public override string ToString()
+        {
+            return Entry == null ? "使用自动检测" : (Version ?? "版本未知") + " · " +
+                (Available ? "已找到" : "不可用") + " · " + Entry.path;
+        }
+
+        internal string Detail
+        {
+            get {
+                if (Entry == null) return "使用自动检测";
+                string detail = ToString() + "\n来源：" + String.Join("、",Entry.sources);
+                if (Entry.version != null && !String.Equals(Version,Entry.version,StringComparison.Ordinal))
+                    detail += "\n清单原记录版本：" + Entry.version + "；请核对工具变化。";
+                return detail;
+            }
         }
     }
 
@@ -99,13 +373,19 @@ namespace ForgeDesktop
                 .GroupBy(d => d.key).Select(g => g.First());
         }
 
+        private BuildInventory buildInventory;
+
+        private BuildInventory LoadBuildInventory()
+        {
+            var inventory = BuildInventory.Load(install.Home,json,Dependencies());
+            foreach (var dependency in Dependencies()) inventory.Merge(dependency,dependency.Candidates());
+            return inventory;
+        }
+
         private Dictionary<string,string> BuildLocations()
         {
-            string stored = PanelPreferences.BuildPaths(install.Home);
-            var paths = stored == null ? new Dictionary<string,string>() : json.Deserialize<Dictionary<string,string>>(stored);
-            foreach (var dependency in Dependencies())
-                if (!paths.ContainsKey(dependency.key)) paths[dependency.key] = dependency.Candidates().FirstOrDefault();
-            return paths;
+            var inventory = LoadBuildInventory();
+            return Dependencies().ToDictionary(d => d.key,d => inventory.Resolve(d));
         }
 
         private static bool UnderBuildPath(string path,string root)
@@ -174,7 +454,10 @@ namespace ForgeDesktop
             Click("AddBuildPaths",() => EditBuildPaths("add"));
             Click("EditBuildPaths",() => EditBuildPaths("tools"));
             Click("RefreshBuildPaths",DisplayEnvironment);
-            Click("DetectBuildPaths",() => ShowBuildEditors(SelectedBuildLocations(false)));
+            Click("DetectBuildPaths",() => {
+                foreach (var dependency in Dependencies()) buildInventory.Merge(dependency,dependency.Candidates());
+                ShowBuildEditors();
+            });
             Click("SaveBuildPaths",SaveBuildLocations);
             Box("ProjectPath").TextChanged += delegate {
                 if (Visible("Shade") && Visible("AddSheet")) ShowBuildChoices();
@@ -188,10 +471,11 @@ namespace ForgeDesktop
             Sheet(false,"本机构建环境");
             Show("ManageSheet",false);
             Show("BuildSheet",true);
-            ShowBuildEditors(BuildLocations());
+            buildInventory = LoadBuildInventory();
+            ShowBuildEditors();
         }
 
-        private void ShowBuildEditors(Dictionary<string,string> saved)
+        private void ShowBuildEditors()
         {
             var list = Find<StackPanel>("BuildPaths");
             list.Children.Clear();
@@ -200,65 +484,76 @@ namespace ForgeDesktop
             {
                 list.Children.Add(new TextBlock {Text=dep.label,Style=(Style)window.FindResource("Field")});
                 var line = new DockPanel();
-                var browse = new Button { Content="浏览", Margin=new Thickness(8,0,0,0) };
+                var browse = new Button { Content="浏览添加", Margin=new Thickness(8,0,0,0) };
+                var remove = new Button { Content="移除", Margin=new Thickness(8,0,0,0), IsEnabled=false,
+                    ToolTip="仅从本机工具清单移除，不删除文件、不撤销项目授权" };
+                DockPanel.SetDock(remove,Dock.Right);
                 DockPanel.SetDock(browse,Dock.Right);
+                line.Children.Add(remove);
                 line.Children.Add(browse);
                 var choices = new ComboBox { MinWidth=120, MaxDropDownHeight=250, ClipToBounds=true };
                 buildEditors.Add(dep.key,choices);
                 var status = new TextBlock { Style=(Style)window.FindResource("Caption"), TextWrapping=TextWrapping.Wrap, Margin=new Thickness(0,5,0,0) };
+                foreach (var entry in buildInventory.VisibleEntries(dep.key))
+                    choices.Items.Add(new BuildChoice(dep,entry));
+                var auto = new BuildChoice(dep,null);
+                choices.Items.Add(auto);
+                string preferred = buildInventory.Preferred(dep.key);
                 choices.SelectionChanged += delegate {
-                    string path = choices.SelectedItem as string;
-                    status.Text = path == null ? "未找到，请浏览选择目录" :
-                        (dep.Matches(path) ? "已找到" : "目录无效或缺少必要文件") + " · " + path;
+                    var choice = choices.SelectedItem as BuildChoice;
+                    if (choice == null || buildInventory == null) return;
+                    buildInventory.Select(dep.key,choice.Path);
+                    string path = buildInventory.Resolve(dep);
+                    status.Text = choice.Entry != null ? choice.Detail : path == null ?
+                        "自动检测未找到，请浏览添加目录" :
+                        "自动检测 · " + new BuildChoice(dep,buildInventory.VisibleEntries(dep.key).First(e =>
+                            String.Equals(e.path,path,StringComparison.OrdinalIgnoreCase))).Detail;
                     choices.ToolTip = path;
+                    remove.IsEnabled = choice.Entry != null;
                 };
-                string current;
-                saved.TryGetValue(dep.key,out current);
-                if (current != null) choices.Items.Add(current);
-                foreach (string candidate in dep.Candidates())
-                    if (!String.Equals(current,candidate,StringComparison.OrdinalIgnoreCase)) choices.Items.Add(candidate);
-                choices.Items.Add(new ComboBoxItem {Content="使用自动检测"});
-                choices.SelectedIndex = 0;
+                choices.SelectedItem = choices.Items.OfType<BuildChoice>().FirstOrDefault(c =>
+                    String.Equals(c.Path,preferred,StringComparison.OrdinalIgnoreCase)) ?? auto;
                 browse.Click += delegate {
                     try {
                         string path = FolderPicker.Choose(window,"选择 " + dep.label);
-                        if (path == null) return;
-                        if (!choices.Items.Contains(path)) choices.Items.Add(path);
-                        choices.SelectedItem = path;
+                        if (path != null) AddBuildLocation(dep,path);
                     }
                     catch (Exception e) { Notify(e.Message,true); }
                 };
+                remove.Click += delegate { RemoveBuildLocation(dep); };
                 line.Children.Add(choices);
                 list.Children.Add(line);
                 list.Children.Add(status);
             }
         }
 
-        private Dictionary<string,string> SelectedBuildLocations(bool validate)
+        private void AddBuildLocation(BuildDependency dep,string path)
         {
-            var paths = new Dictionary<string,string>();
-            foreach (var dep in Dependencies())
-            {
-                string path = buildEditors[dep.key].SelectedItem as string;
-                if (path == null) continue;
-                if (validate && !dep.Matches(path)) throw new InvalidDataException("请检查 " + dep.label + " 目录或选择自动检测。");
-                paths.Add(dep.key,path);
-            }
-            return paths;
+            var entry = buildInventory.AddManual(dep,path);
+            buildInventory.Select(dep.key,entry.path);
+            ShowBuildEditors();
+        }
+
+        private void RemoveBuildLocation(BuildDependency dep)
+        {
+            var choice = buildEditors[dep.key].SelectedItem as BuildChoice;
+            if (choice == null || choice.Entry == null) return;
+            buildInventory.Remove(dep.key,choice.Path);
+            ShowBuildEditors();
         }
 
         private void SaveBuildLocations()
         {
-            var paths = SelectedBuildLocations(true);
-            if (!PanelPreferences.SaveBuildPaths(install.Home,json.Serialize(paths)))
-                throw new IOException("未能保存本机工具位置，请检查路径长度和偏好设置目录。");
+            if (!buildInventory.Save(install.Home,json))
+                throw new IOException("未能保存本机工具清单，请检查清单大小和偏好设置目录。");
             CloseBuildPaths();
-            if (!Visible("Shade")) Notify("已保存本机工具位置。各项目的目录权限保持不变。",false);
+            if (!Visible("Shade")) Notify("已保存本机工具清单。各项目的目录权限保持不变。",false);
         }
 
         private void CloseBuildPaths()
         {
             Show("BuildSheet",false);
+            buildInventory = null;
             if (returnFromBuild == "add")
             {
                 Show("AddSheet",true);
