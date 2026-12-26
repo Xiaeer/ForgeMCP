@@ -44,7 +44,7 @@ fn inspect_git(root: &Path) -> Result<GitBoundary, String> {
     let path = root.join(".git");
     let kind = match fs::symlink_metadata(&path) {
         Ok(m) if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
-            return Err("MXC refuses a redirected .git".into())
+            return Err("MXC refuses a redirected .git".into());
         }
         Ok(m) if m.is_dir() => GitMetadataKind::Directory,
         Ok(m) if m.is_file() => GitMetadataKind::IndirectionFile,
@@ -298,6 +298,31 @@ impl RuntimeConfig {
             .and_then(|p| tool(p).ok());
         // Only a locally configured write shell gets persistent storage.
         // Never grant the parent containing history, leases or other scratch.
+        if let Request::Shell {
+            access,
+            tool_setup,
+            tool_bindings: Some(bindings),
+            ..
+        } = &request
+        {
+            let valid_json =
+                serde_json::from_str::<serde_json::Value>(bindings).is_ok_and(|value| {
+                    value
+                        .get("bindings")
+                        .is_some_and(serde_json::Value::is_object)
+                        && value
+                            .get("definitions")
+                            .is_some_and(serde_json::Value::is_object)
+                });
+            if access != "workspace-write"
+                || tool_setup.is_none()
+                || bindings.len() > 16 * 1024
+                || bindings.contains('\0')
+                || !valid_json
+            {
+                return Err("Invalid MXC tool binding data".into());
+            }
+        }
         let tool_home = if let Request::Shell {
             access,
             tool_setup: Some(script),

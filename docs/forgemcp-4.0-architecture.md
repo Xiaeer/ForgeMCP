@@ -199,15 +199,19 @@ Core 在一次只读 MXC 查询中使用 `Get-Command -CommandType Application -
 
 本节描述当前实现。按环境分类、项目独立选择和默认值继承规则见[构建环境设计方案](build-environment-design.md)。
 
-**项目管理 → 构建环境** 将本机多位置工具清单和首选路径用当前用户 DPAPI 加密保存在 `preferences/build.inventory`。首选项按环境和依赖分别读取，候选清单仍按工具共享；未改动的项沿用 P1 的首选路径。Go 模块缓存区分自动检测、指定路径和显式不使用缓存。后者不为新项目建议缓存授权，也不撤销已有授权或改写运行时。四组的就绪状态仅表示目录标志预检通过。首次读取兼容旧 `preferences/build.paths`，确认保存时才写入新文件，保留旧文件。探测只使用内置定义声明的环境变量、常见路径、PATH 和标志文件，按规范化路径合并来源。JDK 的 release、Go 的 VERSION、node.exe 和 rustc.exe 的 PE 版本信息用于静态识别版本，探测不执行程序。清单记录已知版本，显示当前版本及目录预检状态；移除只影响后续选择，重新浏览添加可恢复。项目中的 `gradlew.bat`、`android`、`package.json` 等只影响推荐，不提供授权路径。确认前面板逐项展示目录。保存本机偏好不会更新任何项目。已有项目优先保留已授权的工具位置，遇到重复 JDK 需先整理授权。
+**项目管理 → 构建环境** 将本机多位置工具清单和首选路径用当前用户 DPAPI 加密保存在 `preferences/build.inventory`。首选项按环境和依赖分别读取，候选清单仍按工具共享；未改动的项沿用 P1 的首选路径。Go 模块缓存区分自动检测、指定路径和显式不使用缓存。后者不建议缓存授权；项目确认此选择后使用 `GOPROXY=off`，不撤销原有授权。四组的就绪状态仅表示目录标志预检通过。首次读取兼容旧 `preferences/build.paths`，确认保存时才写入新文件，保留旧文件。探测只使用内置定义声明的环境变量、常见路径、PATH 和标志文件，按规范化路径合并来源。JDK 的 release、Go 的 VERSION、node.exe 和 rustc.exe 的 PE 版本信息用于静态识别版本，探测不执行程序。清单记录已知版本，显示当前版本及目录预检状态；移除只影响后续选择，重新浏览添加可恢复。项目中的 `gradlew.bat`、`android`、`package.json` 等只影响推荐，不提供授权路径。确认前面板逐项展示目录。保存本机偏好不会更新任何项目。已有绑定按项目 UUID 保留，改默认值不改旧项目；旧项目首次迁移遇到多个候选时须由本机用户选择。
 
 添加项目可携带 `--environment android-gradle,node-npm,go,rust-cargo` 和多个 `--tool-root <绝对目录>`。已有项目用 `project tools <alias> prepare <内置标识列表> [目录...] --project-id <UUID>` 在一次登记写入中同时保存环境、补充只读目录。每个新增目录都经过手动授权检查，遇到禁止、重叠或无效路径会拒绝整批变更。Shell 仍需单独选择并通过 MXC 验证。`Program Files` 下只允许为符合文件检查的具体 JDK、JBR、nodejs 或 Go 工具目录添加显式授权。项目根目录限制不变，显式授权不会连带新增其上级的产品授权。
 
+本机面板新建项目时使用 `--bindings <JSON>` 与 `--environment`，需覆盖本次启用的每个环境。已有项目用 `project tools <alias> bind <启用标识列表> <JSON> --project-id <UUID>`。每个环境首次绑定需完整确认全部依赖，后续可只提交要更新的依赖。未参与更新的旧环境继续沿用旧版解析。
+
+JSON 按环境标识、依赖键组织。每项都要提供 `path`，用 `path: null` 明确省略可选缓存。面板用 `version: null` 表示确认时版本未知，保存前若检测到版本需重新确认。命令行省略 `version` 字段时由 Core 检测。Core 复核登记身份、目录和标志、版本、禁止项、重叠及最小只读范围，任何一项失败均不发布本次更改。详情只可经本机 `project tools <alias> bindings --project-id <UUID>` 读取，不新增 MCP 工具或普通列表字段。
+
 `project tools <alias> env <内置标识>|<setup.ps1>|off` 仅变更环境。单一内置环境沿用原标识，多项用逗号连接，在同一个写入型 Shell 中按顺序独立执行，初始化脚本合计最多 16 KiB。自定义脚本独占该设置，仅保存导入时的 UTF-8 快照。不要导入含凭据或未经审核的脚本。停用或切换环境保留只读授权，如需撤销请到目录权限页。降级到不支持新标识的版本前先停用环境。
 
-Core 编译时嵌入[内置环境清单](../crates/forgemcp-server/src/project_registry/environments.rs)和对应脚本。内置环境在项目登记中只保存稳定标识（如 `android-gradle`）。Core 拒绝未知标识。普通 `project list --json` 保持项目数组格式。面板使用 `project list --json --include-environments` 同时读取 `projects` 和 `environments`，按清单顺序生成卡片、切换按钮与确认提示。清单只返回展示信息，不返回初始化脚本。此接口仅供本机管理使用。
+Core 编译时嵌入[内置环境清单](../crates/forgemcp-server/src/project_registry/environments.rs)和对应脚本。内置环境记录保存稳定标识（如 `android-gradle`），显式选择单独记录在同一项目登记内。Core 拒绝未知标识。普通 `project list --json` 保持项目数组格式。面板使用 `project list --json --include-environments` 同时读取 `projects` 和 `environments`，按清单顺序生成卡片、切换按钮与确认提示。清单只返回展示信息，不返回初始化脚本。此接口仅供本机管理使用。
 
-执行写入型 Shell 时，Core 将配置传给单次辅助进程。初始化脚本在同一个禁网 MXC 内、用户命令之前以单独的 PowerShell 作用域运行。用 `$env:` 设置子进程环境，遇到不可恢复的初始化错误用 `throw` 中止。只读 Shell、健康检查和受控 Git 不加载这个脚本。配置不能扩大工具目录授权。
+执行写入型 Shell 时，Core 将配置传给单次辅助进程。初始化脚本在同一个禁网 MXC 内、用户命令之前以单独的 PowerShell 作用域运行。用 `$env:` 设置子进程环境，遇到不可恢复的初始化错误用 `throw` 中止。只读 Shell、健康检查和受控 Git 不加载这个脚本。配置不能扩大工具目录授权。已绑定环境的路径与已知版本作为结构化数据传入，不拼成脚本文本；仅在工作目录标志匹配后，复核所需目录是否获准、标志是否可读，以及已知版本是否一致。拒绝时不会执行用户命令或静默换用其他候选。
 
 | 变量 | 生命周期与权限 |
 | --- | --- |
@@ -219,7 +223,7 @@ Shell 在项目登记数据根下直接创建随机子目录，省去项目 UUID
 
 停用环境后保留工具数据，写入型 Shell 不再获得其访问权。重新启用可继续使用。删除项目登记时一并清除，包括此处生成的调试密钥。切换环境和撤销工具授权不会删除已复制的数据。勿在工具数据中存放发布密钥。
 
-内置的 [Android Gradle 配置](../scripts/windows/environments/android-gradle.ps1) 在起始工作目录同时有 `gradlew.bat` 和 `gradle/wrapper/gradle-wrapper.properties` 时生效。优先查找工具根目录中的 JDK。找不到时，在 MXC 内检查已可读的 Android Studio 默认 `jbr` 和系统安装目录下 PATH 中的 `jbr\bin`，遇到多个候选会停止并提示选择。系统程序目录与 `FORGEMCP_TOOL_ROOTS` 独立，探测不会增加访问权限。选用最高稳定版 Build Tools 的 AAPT2。匹配 Wrapper URL 的解压发行包和完成标志会复制到临时 Gradle 用户目录。依赖从只读缓存解析，不自动加载宿主初始化脚本和用户属性。
+内置的 [Android Gradle 配置](../scripts/windows/environments/android-gradle.ps1) 在起始工作目录同时有 `gradlew.bat` 和 `gradle/wrapper/gradle-wrapper.properties` 时生效。已绑定项目只使用所选的启动 JDK、SDK 和 Gradle 缓存。旧项目仍优先查找工具根目录中的 JDK；找不到时，在 MXC 内检查已可读的 Android Studio 默认 `jbr` 和系统安装目录下 PATH 中的 `jbr\bin`，遇到多个候选会停止并提示选择。系统程序目录与 `FORGEMCP_TOOL_ROOTS` 独立，探测不会增加访问权限。选用最高稳定版 Build Tools 的 AAPT2。匹配 Wrapper URL 的解压发行包和完成标志会复制到临时 Gradle 用户目录。依赖从只读缓存解析，不自动加载宿主初始化脚本和用户属性。
 
 Android Gradle 配置将 Java 的 `user.home` 指向本次临时目录，单独设置持久的 `ANDROID_USER_HOME`。JBR 使用 `-Djbr.java.io.use.nio=false`。Kotlin 默认在 Gradle 进程内编译，避免依赖额外的守护进程。Java 编译器、签名配置与签名校验仍由项目和插件选择。
 
@@ -229,11 +233,11 @@ Windows JDK 的 `Path.toRealPath()` 可能因无法枚举上级目录而失败�
 
 Vite 默认使用 esbuild 打包配置时，可能因枚举项目上级目录被 MXC 拒绝而无法解析可读的配置文件。遇到默认的 `vite.config.ts`、`.mts`、`.mjs` 或 ESM 项目的 `.js`，初始化脚本通过 `NODE_OPTIONS` 预加载本次临时目录中的小段代码。它只给本地 Vite 6.1 至 7.x 的常规 `vite build` 命令补充 `--configLoader runner`，保留其他参数。显式指定加载器、配置文件或使用 `.cjs`、`.cts` 时跳过。runner 要求配置使用 ES 模块语法。此处理不更改项目配置、依赖文件或 MXC 目录权限。
 
-[Go 配置](../scripts/windows/environments/go.ps1) 在起始目录有 `go.mod` 或 `go.work` 时生效。面板从 GOROOT、常见安装位置及 PATH 检测工具链，从 GOMODCACHE、GOPATH 或用户默认路径检测模块缓存。仅申请 Go 安装目录和模块缓存下的 `cache\download`。脚本使用唯一获准的本地工具链，关闭用户 Go 配置、自动工具链下载、VCS 拉取和构建时的版本库信息采集。
+[Go 配置](../scripts/windows/environments/go.ps1) 在起始目录有 `go.mod` 或 `go.work` 时生效。面板从 GOROOT、常见安装位置及 PATH 检测工具链，从 GOMODCACHE、GOPATH 或用户默认路径检测模块缓存。仅申请 Go 安装目录和模块缓存下的 `cache\download`。脚本使用项目选定的本地工具链（未绑定时仍要求候选唯一），关闭用户 Go 配置、自动工具链下载、VCS 拉取和构建时的版本库信息采集。
 
-按 [Go 模块缓存布局](https://go.dev/ref/mod#module-cache) 将下载目录作为只读 `file://` 代理。没有该目录时设置 `GOPROXY=off`，已导入的模块仍可使用。遇到多份工具链或下载缓存会停止初始化。GOPATH、GOMODCACHE 和 GOCACHE 位于项目专属工具目录，保留 Go 自身的模块校验。依赖版本、校验信息或本地工具链不满足要求时，需要本机用户另行准备。
+按 [Go 模块缓存布局](https://go.dev/ref/mod#module-cache) 将下载目录作为只读 `file://` 代理。没有该目录时设置 `GOPROXY=off`，已导入的模块仍可使用。显式省略缓存时不使用其他获准目录；已明确选择的缓存失去权限时不降级为无缓存。仅旧解析遇到多份候选时才因歧义停止。GOPATH、GOMODCACHE 和 GOCACHE 位于项目专属工具目录，保留 Go 自身的模块校验。依赖版本、校验信息或本地工具链不满足要求时，需要本机用户另行准备。
 
-[Rust / Cargo 配置](../scripts/windows/environments/rust-cargo.ps1) 在起始目录含 `Cargo.toml` 时生效。面板检查 rustup 的工具链目录和 PATH 中的 bin，要求同一根目录含 rustc、Cargo 及 x64 MSVC 标准库目录。直接把唯一获准的工具链 bin 放在 PATH 首位，跳过 rustup 代理。工具链版本由本机用户核对，项目的 `rust-toolchain.toml` 不会自动触发下载或授权。
+[Rust / Cargo 配置](../scripts/windows/environments/rust-cargo.ps1) 在起始目录含 `Cargo.toml` 时生效。面板检查 rustup 的工具链目录和 PATH 中的 bin，要求同一根目录含 rustc、Cargo 及 x64 MSVC 标准库目录。直接把选定的工具链 bin 放在 PATH 首位（未绑定时仍要求唯一），跳过 rustup 代理。工具链版本由本机用户核对，项目的 `rust-toolchain.toml` 不会自动触发下载或授权。
 
 对于 `mxc-sdk` 等支持 `RC_PATH` 的依赖，Rust 初始化保留沙箱中已有且文件可见的本地绝对路径。若值缺失或失效，则在加入 Rust 工具链之前按 MXC 已过滤的 PATH 顺序查找 `rc.exe`，仅检查本地绝对目录。未找到时保持变量未设置，普通 Rust 构建仍可继续。此过程不读取宿主的同名环境变量，不增加目录授权或修改系统配置。
 

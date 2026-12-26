@@ -1,6 +1,6 @@
 # 构建环境优化执行计划
 
-**P1、P2 已完成审查和本地验收，下一阶段为 P3。P3–P6 尚未实施。** 以 `e01d0ed` 的行为为起点。当前项目已能同时启用 Android Gradle、Node.js / npm、Go 和 Rust / Cargo。此次要让每个项目明确选择工具版本，独立启停各环境，并按需追加自定义初始化脚本。
+**P1、P2、P3 已验收。P4–P6 未实施。** 以 `e01d0ed` 的行为为起点。当前项目已能同时启用 Android Gradle、Node.js / npm、Go 和 Rust / Cargo。此次要让每个项目明确选择工具版本，独立启停各环境，并按需追加自定义初始化脚本。
 
 先读[分层设计](build-environment-design.md)、[当前执行边界](forgemcp-4.0-architecture.md#项目构建环境)和[贡献指南](../CONTRIBUTING.md)。按 P1 → P6 实施，每阶段随功能补测试并记录结果。接手时先核对已有改动和验收记录，从首个未完成项继续。数据结构、函数拆分和界面布局由开发者结合现有代码决定。
 
@@ -68,6 +68,16 @@
 - 两个项目都获准读取同一组 JDK，分别绑定不同版本。重启面板和 Core 后，在 MXC 内核对各自的 Gradle 启动路径。按[默认值变更示例](build-environment-design.md#修改默认值的例子)验证新旧项目和单项更新。
 - 同时授权多个候选时，核对 Node.js 的 `process.execPath`、npm 实际缓存、Go 的 `GOROOT` 和 `GOPROXY`，以及 Rust 的 `rustc --print sysroot` 和项目私有 `CARGO_HOME`。只改 JBR 后其余选择保持不变。Go 显式省略模块缓存时验证 `GOPROXY=off`。
 - 撤销选定工具后验证初始化被拒绝，恢复授权后验证原选择。覆盖同路径换版本要求重新确认、批量保存失败回滚、旧窗口向同名新项目保存被拒绝。
+
+### P3 交接记录
+
+- 审查后修正了首次绑定的勾选范围。旧环境继续沿用原解析，首次应用本机默认值需明确勾选该组全部依赖。已绑定的环境可单项更新，未勾选的依赖不重新授权。添加项目时，保存默认值只补齐草稿中的缺项，保留手选工具。停用后保留绑定。
+- 新建项目指定绑定时需覆盖全部启用环境。Core 复核项目 UUID、单个目录路径、版本和只读授权范围，失败不写入。显式确认的未知版本在提交前变为可识别版本时需重新确认。初始化仅在写入型 Shell 的匹配工作目录中进行，选定目录不可用时停止，不回退。
+- 在普通 Windows 用户会话重跑了此前受嵌套 MXC 限制的用例。Rust 工作区 `fmt`、`check`、`test`（372 项通过，含硬链接测试）、`clippy -D warnings`、release 构建和 `git diff --check` 通过。改动的 PowerShell 文件解析通过。Windows PowerShell 5.1 与 PowerShell 7 均通过 `test-project-binding-helper.ps1` 和 `test-project-bindings-profiles.ps1` 的 23 项场景断言。
+- `build-desktop.ps1 -TestOnly -TestPanel` 全套通过。覆盖添加与管理、旧环境首次确认、单项更新及取消、独立面板进程重读两个项目的不同 JDK、撤权与恢复、版本变化、批量失败回滚和同名项目 UUID 更换。
+- 新 release 的真实 MXC 验收通过。`test-mxc-source-local.ps1 -ProjectBindings` 在相同的两份 JDK 授权下验证了两项目各自传给模拟 Wrapper 的 `JAVA_HOME`、Core 重启、撤权后不回退、恢复和原地升级。`-WithRust -RepositoryCheck` 覆盖旧版 JBR 解析、禁网、受控 Git 和本仓库登记。`-PanelScratch` 覆盖隔离临时目录中的新建、管理和托盘流程。架构、Tunnel、客户端升级及 Remote 回环 `-WithMxc` 均通过。
+- 分别运行 `-ViteFixture`、`-GoSdk`、`-RustFixture` 通过，在有多个授权候选时核对实际 Node 路径和 npm 缓存、Go 安装目录与离线代理（含显式关闭）、Rust sysroot 与私有 Cargo 目录。Vue 生产构建、Go 和 Rust 离线测试与编译通过。
+- 当前缺少独立的 Gradle、JBR、Android SDK 和 Maven 离线测试副本。双 JDK 用例验证启动路径，未运行真实 Gradle 编译、守护进程或 APK 签名验收。这些用例保留在 P6 完整回归中。下一阶段为 P4。
 
 ## P4　统一多环境启停界面
 

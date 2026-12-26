@@ -2,7 +2,7 @@
 # A private release snapshot and synthetic projects only. No deployment,
 # elevation, product state, ACL updates, external network or Tunnel connection.
 [CmdletBinding()]
-param([switch]$DoctorOnly, [switch]$WithRust, [switch]$RepositoryCheck, [switch]$Benchmark, [switch]$PanelScratch,
+param([switch]$DoctorOnly, [switch]$WithRust, [switch]$RepositoryCheck, [switch]$Benchmark, [switch]$PanelScratch, [switch]$ProjectBindings,
       [string]$ViteFixture, [string]$GoSdk, [string]$RustFixture,
       [string]$GradleDistribution, [string]$JbrSdk, [string]$AndroidSdk, [string]$AndroidMaven)
 
@@ -479,10 +479,14 @@ Write-Output "temp=$($env:TEMP.Length) cwd=$($nested.Length)"
       Assert-Acceptance ($result.stdout.Trim() -match '^temp=\d+ cwd=\d+$') 'child completed'
       Write-Host "PASS MXC nested child process (write=$write) $($result.stdout.Trim())"
     }
-    foreach ($mode in '--build-environments','--tray-only') {
+    foreach ($mode in '--build-environments','--binding-management','--tray-only') {
       $result = Invoke-AcceptanceShell -Write -Timeout 180 -Command ".\ForgeMCP-PanelTest.exe $mode"
       Assert-ExitSuccess $result "MXC panel $mode"
-      $expected = if ($mode -eq '--tray-only') { 'PASS busy refusal' } else { 'PASS P2 grouped defaults' }
+      $expected = switch ($mode) {
+        '--build-environments' { 'PASS P3 concrete project bindings' }
+        '--binding-management' { 'PASS WPF build environment navigation' }
+        '--tray-only' { 'PASS busy refusal' }
+      }
       Assert-Acceptance ($result.stdout.Contains($expected)) "MXC panel $mode completed"
       Write-Host "PASS MXC panel $mode with controller-assigned scratch"
     }
@@ -572,6 +576,79 @@ function Test-BuildProfiles {
     foreach ($root in $grants | Where-Object { $_ -ne $android }) { $null = Invoke-ProjectCommand @('tools','alpha','remove',$root) }
   } finally { Stop-AcceptanceCore }
   Write-Host 'PASS MXC profile initialization with synthetic nested JBR, explicit JDK, revocation and offline npm markers'
+}
+
+function Set-FixtureBinding([string]$Alias, [string]$Ids, [hashtable]$Binding) {
+  $id = (Invoke-ProjectCommand @('list','--json') | ConvertFrom-Json | Where-Object alias -eq $Alias).projectId
+  $json = ConvertTo-Json -InputObject $Binding -Depth 6 -Compress
+  $null = Invoke-ProjectCommand @('tools',$Alias,'bind',$Ids,$json,'--project-id',$id)
+}
+
+function Test-ProjectBindings {
+  # These two marker-only JDKs prove which launch path reaches a Wrapper.
+  # They do not purport to compile Java or select Gradle's daemon/toolchain.
+  $fixture = Join-Path $lab 'binding inputs'
+  $a = Join-Path $fixture 'JDK 17'
+  $b = Join-Path $fixture "JDK 21 [local] 'copy'"
+  $sdk = Join-Path $fixture 'android-sdk'
+  $gradle = Join-Path $fixture 'gradle'
+  $dist = Join-Path $gradle 'wrapper\dists\gradle-9.6.1-bin\4ticwg1pgcbps2hj28r8so764'
+  foreach ($dir in @("$a\bin","$b\bin","$sdk\platforms","$sdk\build-tools\36.0.0","$gradle\caches\modules-2","$dist\gradle-9.6.1\bin")) {
+    [void][IO.Directory]::CreateDirectory($dir)
+  }
+  foreach ($jdk in @($a,$b)) {
+    foreach ($file in 'java.exe','javac.exe','jar.exe') { [IO.File]::WriteAllText("$jdk\bin\$file",'marker') }
+  }
+  [IO.File]::WriteAllText("$a\release",'JAVA_VERSION="17.0.1"')
+  [IO.File]::WriteAllText("$b\release",'JAVA_VERSION="21.0.1"')
+  foreach ($file in @("$sdk\build-tools\36.0.0\aapt2.exe","$dist\gradle-9.6.1-bin.zip.ok","$dist\gradle-9.6.1\bin\gradle.bat")) {
+    [IO.File]::WriteAllText($file,'marker')
+  }
+  $dirs = @{ 'binding-a'=(Join-Path $lab 'app-a'); 'binding-b'=(Join-Path $lab 'app-b') }
+  foreach ($name in $dirs.Keys) {
+    $work = $dirs[$name]
+    [void][IO.Directory]::CreateDirectory("$work\gradle\wrapper")
+    [IO.File]::WriteAllText("$work\gradlew.bat",'@echo %JAVA_HOME%')
+    [IO.File]::WriteAllText("$work\gradle\wrapper\gradle-wrapper.properties",'distributionUrl=https://services.gradle.org/distributions/gradle-9.6.1-bin.zip')
+    $null = Invoke-ProjectCommand @('add',$work,'--alias',$name,'--enable-shell')
+    foreach ($jdk in @($a,$b)) { $null = Invoke-ProjectCommand @('tools',$name,'add',$jdk) }
+  }
+  $picks = @{
+    jdk=@{path=$a;version='17.0.1'}; sdk=@{path=$sdk}; gradle=@{path=$gradle}
+  }
+  Set-FixtureBinding 'binding-a' 'android-gradle' @{'android-gradle'=$picks}
+  $picks.jdk = @{path=$b;version='21.0.1'}
+  Set-FixtureBinding 'binding-b' 'android-gradle' @{'android-gradle'=$picks}
+  $probe = @{command='.\gradlew.bat'}
+  try {
+    foreach ($round in 1..2) {
+      Start-AcceptanceCore
+      foreach ($name in $dirs.Keys) {
+        $expected = if ($name -eq 'binding-a') { $a } else { $b }
+        $out = Invoke-AcceptanceTool 'execute_project_shell_write' $probe.Clone() $name
+        Assert-ExitSuccess $out 'Wrapper launch path'
+        Assert-Acceptance ($out.stdout.Trim() -eq $expected) 'project-specific JDK with both roots allowed'
+        $public = Invoke-AcceptanceTool 'get_project_capabilities' @{} $name | ConvertTo-Json -Depth 8
+        Assert-Acceptance ($public -notmatch 'environmentBindings|binding inputs') 'no selected tools in MCP metadata'
+      }
+      if ($round -eq 1) { Stop-AcceptanceCore }
+    }
+    $null = Invoke-ProjectCommand @('tools','binding-b','remove',$b)
+    $denied = Invoke-AcceptanceTool 'execute_project_shell_write' @{command='Set-Content ran bad'} 'binding-b'
+    Assert-Acceptance ($denied.exitCode -ne 0 -and ![IO.File]::Exists("$($dirs['binding-b'])\ran")) 'no fallback to authorized JDK'
+    $null = Invoke-ProjectCommand @('tools','binding-b','restore',$b)
+    $null = Invoke-ProjectCommand @('tools','binding-b','add',$b)
+    $out = Invoke-AcceptanceTool 'execute_project_shell_write' $probe.Clone() 'binding-b'
+    Assert-ExitSuccess $out 'restored authorization'
+    Assert-Acceptance ($out.stdout.Trim() -eq $b) 'original JDK restored'
+    [IO.File]::WriteAllText("$b\release",'JAVA_VERSION="21.0.2"')
+    $denied = Invoke-AcceptanceTool 'execute_project_shell_write' @{command='Set-Content ran bad'} 'binding-b'
+    Assert-Acceptance ($denied.exitCode -ne 0 -and ![IO.File]::Exists("$($dirs['binding-b'])\ran")) 'in-place version change must be confirmed'
+    $picks.jdk.version = '21.0.2'
+    Set-FixtureBinding 'binding-b' 'android-gradle' @{'android-gradle'=$picks}
+    Assert-ExitSuccess (Invoke-AcceptanceTool 'execute_project_shell_write' $probe.Clone() 'binding-b') 'confirmed replacement version'
+  } finally { Stop-AcceptanceCore }
+  Write-Host 'PASS two project-pinned JDKs, restart, revocation, recovery and in-place replacement'
 }
 
 function Test-OfflineRust {
@@ -693,6 +770,16 @@ fn main() {
     $null = Invoke-ProjectCommand @('tools','alpha','restore',$sdk)
     $null = Invoke-ProjectCommand @('tools','alpha','add',$sdk)
     Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Command 'cargo check --locked') 'Rust restored'
+    $otherTool = Join-Path $lab 'second rust'
+    [void][IO.Directory]::CreateDirectory("$otherTool\bin")
+    [void][IO.Directory]::CreateDirectory("$otherTool\lib\rustlib\x86_64-pc-windows-msvc\lib")
+    foreach ($file in 'rustc.exe','cargo.exe') { [IO.File]::WriteAllText("$otherTool\bin\$file",'do not run') }
+    $null = Invoke-ProjectCommand @('tools','alpha','add',$otherTool)
+    Set-FixtureBinding 'alpha' 'rust-cargo' @{'rust-cargo'=@{rust=@{path=$sdk};cargo=@{path=$cargo}}}
+    $pinned = Invoke-AcceptanceShell -Write -Command 'if ($env:CARGO_HOME -ne "$env:FORGEMCP_TOOL_HOME\cargo") { exit 10 }; rustc --print sysroot'
+    Assert-ExitSuccess $pinned 'pinned Rust with private CARGO_HOME'
+    Assert-Acceptance ($pinned.stdout.Trim() -eq $sdk) 'pinned rustc sysroot'
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Timeout 90 -Command 'cargo check --workspace --locked --offline') 'check with pinned toolchain and registry'
     $null = Invoke-ProjectCommand @('tools','alpha','env','off')
     Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Command 'if ($env:CARGO_HOME -or $env:CARGO_NET_OFFLINE -or $env:RC_PATH) { exit 8 }') 'Rust disabled'
   } finally { Stop-AcceptanceCore }
@@ -760,6 +847,25 @@ go version
       $null = Invoke-ProjectCommand @('tools','alpha','add',$dir)
     }
     Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Cwd server -Command 'go mod verify') 'Go grants restored'
+    $modHome = Split-Path -Parent (Split-Path -Parent $download)
+    $otherMod = Join-Path $lab 'other-go\cache\download'
+    [void][IO.Directory]::CreateDirectory($otherMod)
+    $null = Invoke-ProjectCommand @('tools','alpha','add',$otherMod)
+    $otherGo = Join-Path $lab 'other go sdk'
+    foreach ($marker in 'bin','src\runtime','pkg\tool') { [void][IO.Directory]::CreateDirectory("$otherGo\$marker") }
+    [IO.File]::WriteAllText("$otherGo\bin\go.exe",'do not run')
+    [IO.File]::WriteAllText("$otherGo\VERSION",'go1.23.0')
+    $null = Invoke-ProjectCommand @('tools','alpha','add',$otherGo)
+    $pick = @{goroot=@{path=$sdk};gomodcache=@{path=$modHome}}
+    Set-FixtureBinding 'alpha' 'go' @{go=$pick}
+    $pinned = Invoke-AcceptanceShell -Write -Cwd server -Command 'go env GOROOT; Write-Output ([Uri]$env:GOPROXY).LocalPath'
+    Assert-ExitSuccess $pinned 'pinned Go installation and proxy'
+    $lines = @($pinned.stdout.Trim() -split '\r?\n')
+    Assert-Acceptance ($lines.Count -eq 2 -and $lines[0] -eq $sdk -and $lines[1] -eq $download) 'Go resolves selected inputs'
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Cwd server -Timeout 90 -Command 'go test ./...') 'test with pinned Go installation and proxy'
+    $pick.gomodcache = @{path=$null}
+    Set-FixtureBinding 'alpha' 'go' @{go=$pick}
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Cwd server -Command 'if ((go env GOPROXY) -ne "off") { exit 8 }') 'explicitly omit cache despite two grants'
     $null = Invoke-ProjectCommand @('tools','alpha','env','off')
     Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Cwd server -Command 'if ($env:GOMODCACHE -or $env:GOPROXY) { exit 7 }') 'Go disabled'
   } finally { Stop-AcceptanceCore }
@@ -796,6 +902,20 @@ node -e "if (process.argv.slice(1).join(' ') !== 'build') process.exit(6)" build
     $bundle = Invoke-AcceptanceShell -Write -Cwd web -Timeout 90 -Command '.\node_modules\.bin\vite.cmd build --configLoader=bundle'
     Assert-Acceptance ($bundle.exitCode -ne 0 -and $bundle.stderr -match 'Cannot read directory' -and
       $bundle.stderr -match 'vite\.config\.ts') 'explicit config loader preserved'
+    $node = Join-Path $fixture 'node-v22.19.0-win-x64'
+    $cache = Join-Path $fixture 'cache'
+    $unused = Join-Path $lab 'other npm'
+    [void][IO.Directory]::CreateDirectory("$unused\_cacache")
+    $null = Invoke-ProjectCommand @('tools','alpha','add',$unused)
+    $otherNode = Join-Path $lab 'other node'
+    [void][IO.Directory]::CreateDirectory($otherNode)
+    foreach ($file in 'node.exe','npm.cmd') { [IO.File]::WriteAllText("$otherNode\$file",'do not run') }
+    $null = Invoke-ProjectCommand @('tools','alpha','add',$otherNode)
+    Set-FixtureBinding 'alpha' 'node-npm' @{'node-npm'=@{node=@{path=$node};npm=@{path=$cache}}}
+    $pinned = Invoke-AcceptanceShell -Write -Cwd web -Command 'node -p process.execPath; npm.cmd config get cache'
+    Assert-ExitSuccess $pinned 'pinned Node and npm'
+    $lines = @($pinned.stdout.Trim() -split '\r?\n')
+    Assert-Acceptance ($lines.Count -eq 2 -and $lines[0] -eq "$node\node.exe" -and $lines[1] -eq $cache) 'Node executable and effective npm cache'
     $run = Invoke-AcceptanceShell -Write -Cwd web -Timeout 90 -Command 'npm.cmd run build'
     Assert-ExitSuccess $run 'Vite production build'
     Assert-Acceptance ([IO.File]::ReadAllText("$web\dist\index.html").Contains('/offline-fixture/assets/')) 'Vite config applied'
@@ -1209,6 +1329,10 @@ try {
   Write-Host 'PASS redirect rejected before registering any project'
   $null = Invoke-ProjectCommand @('add',$repo,'--alias','alpha','--enable-shell')
   $null = Invoke-ProjectCommand @('add',$other,'--alias','beta')
+  if ($ProjectBindings) {
+    Test-ProjectBindings
+    return
+  }
   if ($PanelScratch) {
     Test-PanelScratch
     return

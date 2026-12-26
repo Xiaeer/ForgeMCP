@@ -24,8 +24,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
@@ -70,6 +70,8 @@ use watch::ChangeWatch;
 // into the CreateProcess command line. Remove it before starting children.
 // The exit check must run inside the user's script block. A successful
 // invocation of the block itself resets $? even when its last process failed.
+const PROJECT_BINDING_HELPER: &str =
+    include_str!("../../../scripts/windows/environments/project-bindings.ps1");
 const POWERSHELL_COMMAND: &str = r#"
 $code = $env:FORGEMCP_POWERSHELL_COMMAND
 [Environment]::SetEnvironmentVariable('FORGEMCP_POWERSHELL_COMMAND', $null)
@@ -85,8 +87,14 @@ $check = 'if (!$?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }'
 if ($env:FORGEMCP_TOOL_SETUP) {
     $init = $env:FORGEMCP_TOOL_SETUP
     [Environment]::SetEnvironmentVariable('FORGEMCP_TOOL_SETUP', $null)
+    $bindingHelper = $env:FORGEMCP_BINDING_HELPER
+    [Environment]::SetEnvironmentVariable('FORGEMCP_BINDING_HELPER', $null)
+    . ([ScriptBlock]::Create($bindingHelper))
+    Remove-Variable bindingHelper
     & ([ScriptBlock]::Create($init + [Environment]::NewLine + $check))
     [Environment]::SetEnvironmentVariable('FORGEMCP_TOOL_ROOTS', $null)
+    Remove-Variable forgeBindings
+    Remove-Item Function:Get-ForgeBinding,Function:Get-ForgeToolVersion
 }
 & ([ScriptBlock]::Create($code + [Environment]::NewLine + $check))
 "#;
@@ -161,6 +169,24 @@ fn command_line(application: &Path, arguments: &[String]) -> String {
     command
 }
 
+fn ancestor_lock_error(directory: &Path, error: &std::io::Error) -> String {
+    // Keep the runner's availability prefix. Report no local paths or raw OS text.
+    const PREFIX: &str = "approved application ancestor could not be locked";
+    match error.raw_os_error() {
+        Some(code)
+            if code == ERROR_ACCESS_DENIED as i32
+                && directory.parent().is_none()
+                && directory.has_root() =>
+        {
+            format!("{PREFIX} [MXC_DRIVE_ROOT_DENIED]. Windows error {code}: access denied at the drive root. \
+                MXC did not start. If already inside a sandbox, run 'forgemcp doctor' and MXC checks \
+                from a standard Windows desktop session outside it. Do not grant drive-root access.")
+        }
+        Some(code) => format!("{PREFIX} (Windows error {code})."),
+        None => PREFIX.to_owned(),
+    }
+}
+
 fn lock_application_ancestors(path: &Path) -> Result<Vec<File>, String> {
     let mut ancestors = Vec::new();
     let mut current = path
@@ -169,7 +195,7 @@ fn lock_application_ancestors(path: &Path) -> Result<Vec<File>, String> {
         .to_path_buf();
     loop {
         let directory = open_directory_no_follow(&current)
-            .map_err(|_| "approved application ancestor could not be locked".to_string())?;
+            .map_err(|error| ancestor_lock_error(&current, &error))?;
         let inspected = file_inspection(&directory)
             .map_err(|_| "approved application ancestor identity could not be inspected")?;
         if !inspected.is_directory || inspected.identity.reparse_point {
@@ -288,6 +314,8 @@ enum Request {
         access: String,
         #[serde(rename = "toolSetup")]
         tool_setup: Option<String>,
+        #[serde(rename = "toolBindings")]
+        tool_bindings: Option<String>,
         command: String,
         cwd: String,
         #[serde(rename = "timeoutSeconds")]
@@ -690,6 +718,7 @@ fn execute(config: &RuntimeConfig, request: Request) -> Result<Value, String> {
         Request::Shell {
             access,
             tool_setup,
+            tool_bindings,
             command,
             cwd,
             timeout_seconds,
@@ -704,8 +733,15 @@ fn execute(config: &RuntimeConfig, request: Request) -> Result<Value, String> {
             }
             let cwd = working_directory(config, &relative)?;
             let mut environment = HashMap::new();
+            if let Some(bindings) = tool_bindings {
+                environment.insert("FORGEMCP_TOOL_BINDINGS".into(), bindings);
+            }
             if let Some(script) = tool_setup {
                 environment.insert("FORGEMCP_TOOL_SETUP".into(), script);
+                environment.insert(
+                    "FORGEMCP_BINDING_HELPER".into(),
+                    PROJECT_BINDING_HELPER.into(),
+                );
             }
             environment.insert("FORGEMCP_POWERSHELL_COMMAND".into(), command.clone());
             let args = vec![
@@ -822,6 +858,28 @@ pub(super) fn serve() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nested_check_hint_requires_access_denied_at_the_drive_root() {
+        let denied = std::io::Error::from_raw_os_error(5);
+        let root = Path::new(r"C:\");
+        let message = ancestor_lock_error(root, &denied);
+        assert!(message.starts_with("approved application "));
+        assert!(message.contains("[MXC_DRIVE_ROOT_DENIED]"));
+        assert!(message.contains("If already inside a sandbox"));
+        assert!(message.contains("forgemcp doctor"));
+        assert!(!message.contains(r"C:\"));
+        let subdir = ancestor_lock_error(Path::new(r"C:\private\bin"), &denied);
+        assert_eq!(
+            subdir,
+            "approved application ancestor could not be locked (Windows error 5)."
+        );
+        let busy = ancestor_lock_error(root, &std::io::Error::from_raw_os_error(32));
+        assert_eq!(
+            busy,
+            "approved application ancestor could not be locked (Windows error 32)."
+        );
+    }
+
     #[test]
     fn request_schema_rejects_capability_root_path_and_environment_injection() {
         for payload in [

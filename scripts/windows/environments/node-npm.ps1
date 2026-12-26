@@ -1,7 +1,13 @@
 if (![IO.File]::Exists("$PWD\package.json")) { return }
 $roots = $env:FORGEMCP_TOOL_ROOTS | ConvertFrom-Json
-$node = @($roots | Where-Object { [IO.File]::Exists("$_\node.exe") -and [IO.File]::Exists("$_\npm.cmd") })
-$cache = @($roots | Where-Object { [IO.Directory]::Exists("$_\_cacache") })
+$binding = Get-ForgeBinding 'node-npm'
+if ($binding) {
+    $node = @($binding.node.path)
+    $cache = @($binding.npm.path)
+} else {
+    $node = @($roots | Where-Object { [IO.File]::Exists("$_\node.exe") -and [IO.File]::Exists("$_\npm.cmd") })
+    $cache = @($roots | Where-Object { [IO.Directory]::Exists("$_\_cacache") })
+}
 if ($node.Count -ne 1) { throw 'Expected one authorized Node.js installation.' }
 if ($cache.Count -ne 1) { throw 'Expected one authorized offline npm cache with _cacache.' }
 $env:PATH = "$($node[0]);$env:PATH"
@@ -12,8 +18,7 @@ $env:npm_config_cache = $cache[0]
 $env:npm_config_logs_dir = Join-Path $env:HOME 'npm-logs'
 $env:npm_config_prefix = Join-Path $env:FORGEMCP_TOOL_HOME 'npm'
 
-# Vite's esbuild config bundler enumerates ancestors above the MXC grant.
-# Keep the workaround local to this shell, including npm's CLI children.
+# Vite's esbuild config bundler enumerates inaccessible ancestors.
 $config = @('js','mjs','ts','cjs','mts','cts') | Where-Object {
     [IO.File]::Exists("$PWD\vite.config.$_")
 } | Select-Object -First 1

@@ -1,0 +1,113 @@
+# Internal launcher helper, not a user profile. Bindings are JSON data from
+# the local project record, never interpolated into a PowerShell program.
+$forgeBindings = $null
+if ($env:FORGEMCP_TOOL_BINDINGS) {
+    $forgeBindings = ConvertFrom-Json -InputObject $env:FORGEMCP_TOOL_BINDINGS
+}
+[Environment]::SetEnvironmentVariable('FORGEMCP_TOOL_BINDINGS', $null)
+
+function Get-ForgeBinding([string]$id) {
+    if (!$forgeBindings) { return $null }
+    $property = $forgeBindings.bindings.PSObject.Properties[$id]
+    if (!$property) { return $null } # Existing unbound environment.
+    $selection = $property.Value
+    $definition = $forgeBindings.definitions.PSObject.Properties[$id]
+    if (!$definition) { throw 'Unknown project build environment.' }
+    $defs = $definition.Value
+    $roots = ConvertFrom-Json -InputObject $env:FORGEMCP_TOOL_ROOTS
+    $cmp = [StringComparison]::OrdinalIgnoreCase
+    foreach ($dep in $defs.PSObject.Properties) {
+        $key = $dep.Name
+        $def = $dep.Value
+        # Catch detailed filesystem errors to avoid including private paths.
+        try {
+            $entry = $selection.PSObject.Properties[$key]
+            if (!$entry -or !$entry.Value) { throw 'Missing entry' }
+            $binding = $entry.Value
+            if ($null -eq $binding.path) {
+                if (!$def.optional) { throw 'Missing required path' }
+                continue
+            }
+            $path = [IO.Path]::GetFullPath([string]$binding.path).TrimEnd('\')
+            foreach ($grant in $def.grants) {
+                $target = if ($grant) { [IO.Path]::Combine($path,$grant) } else { $path }
+                $authorized = $false
+                foreach ($root in $roots) {
+                    $base = [IO.Path]::GetFullPath([string]$root).TrimEnd('\')
+                    if ($target.Equals($base,$cmp) -or $target.StartsWith($base+'\',$cmp)) {
+                        $authorized = $true
+                        break
+                    }
+                }
+                if (!$authorized -or ![IO.Directory]::Exists($target)) { throw 'Missing grant' }
+            }
+            # Paths above a minimally authorized cache may not be listable.
+            # Check only the required markers, not the parent cache directory.
+            foreach ($marker in $def.markers) {
+                $target = [IO.Path]::Combine($path,$marker)
+                if ($marker.EndsWith('\')) {
+                    if (![IO.Directory]::Exists($target)) { throw 'Missing directory' }
+                } elseif (![IO.File]::Exists($target)) { throw 'Missing file' }
+            }
+        } catch {
+            throw "Build environment $id ($key): selected directory unavailable or not authorized. Restore permission or confirm another selection."
+        }
+        # Unknown is a meaningful confirmed metadata state too. If a
+        # version becomes readable (or a known version disappears), require
+        # local confirmation just as for a known-to-known change.
+        $actual = $null
+        try { $actual = Get-ForgeToolVersion $key $path } catch {}
+        if (![string]::Equals([string]$actual,[string]$binding.version,[StringComparison]::Ordinal)) {
+            throw "Build environment $id ($key): selected tool version changed or cannot be verified. Reconfirm the version in project configuration."
+        }
+    }
+    return $selection
+}
+
+function Get-ForgeToolVersion([string]$key,[string]$path) {
+    $relative = switch ($key) {
+        'jdk' { 'release' }
+        'goroot' { 'VERSION' }
+        'node' { 'node.exe' }
+        'rust' { 'bin\rustc.exe' }
+        default { return $null }
+    }
+    $file = [IO.Path]::Combine($path,$relative)
+    if (([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
+    $parent = [IO.Path]::GetDirectoryName($file)
+    if (([IO.File]::GetAttributes($parent) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
+    if ($key -in @('node','rust')) {
+        $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($file)
+        $candidates = @($info.ProductVersion,$info.FileVersion)
+    } else {
+        $stream = [IO.File]::OpenRead($file)
+        try {
+            if ($stream.Length -gt 65536) { return $null }
+            $bytes = New-Object byte[] ([int]$stream.Length)
+            $count = 0
+            while ($count -lt $bytes.Length) {
+                $read = $stream.Read($bytes,$count,$bytes.Length-$count)
+                if (!$read) { break }
+                $count += $read
+            }
+            $contents = [Text.Encoding]::UTF8.GetString($bytes,0,$count).TrimStart([char]0xFEFF)
+        } finally { $stream.Dispose() }
+        if ($key -eq 'goroot') { $candidates = @($contents.Split([char]10)[0]) }
+        else {
+            $m = [regex]::Match($contents,'(?m)^JAVA_VERSION="([^"\r\n]+)"\r?$')
+            $candidates = if ($m.Success) { @($m.Groups[1].Value) } else { @() }
+        }
+    }
+    foreach ($value in $candidates) {
+        if ([string]::IsNullOrWhiteSpace($value)) { continue }
+        $value = $value.Trim()
+        if ($value.Length -gt 128) { continue }
+        if ($key -eq 'goroot') {
+            if ($value -cmatch '\Ago[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:(?:beta|rc)[0-9]+)?\z') { return $value }
+        } else {
+            $m = [regex]::Match($value,'\A(v?[0-9]+(?:[._][0-9]+)*(?:[-+][0-9A-Za-z.+-]+)?)(?: \([0-9a-f]+ [0-9-]+\))?\z')
+            if ($m.Success) { return $m.Groups[1].Value }
+        }
+    }
+    return $null
+}

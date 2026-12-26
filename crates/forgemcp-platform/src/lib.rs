@@ -5,9 +5,11 @@ mod file_links;
 mod junction;
 #[cfg(all(test, windows))]
 use junction::create_directory_junction;
+mod pe_version;
 mod private_token;
 mod rename;
 mod windows_environment;
+pub use pe_version::pe_file_versions;
 
 pub use file_links::{ProjectFileLinks, project_file_links};
 pub use private_token::read_private_token_file;

@@ -1922,7 +1922,7 @@
                   </StackPanel>
                 </Border>
                 <DockPanel Margin="0,16,0,6">
-                  <Button x:Name="AddBuildPaths" DockPanel.Dock="Right" Content="配置工具位置" MinHeight="30" Padding="10,4"/>
+                  <Button x:Name="AddBuildPaths" DockPanel.Dock="Right" Content="本机默认值" MinHeight="30" Padding="10,4"/>
                   <TextBlock Style="{StaticResource H2}" Text="构建环境" VerticalAlignment="Center"/>
                 </DockPanel>
                 <StackPanel x:Name="BuildChoices"/>
@@ -2200,7 +2200,8 @@
                   </StackPanel>
                 </DockPanel>
                 <WrapPanel Margin="0,0,0,12">
-                  <Button x:Name="EditBuildPaths" Content="配置工具位置" Margin="0,0,8,0"/>
+                  <Button x:Name="EditBuildPaths" Content="本机默认值" Margin="0,0,8,0"/>
+                  <Button x:Name="ApplyLatestBuildPaths" Content="应用最新全局配置" Margin="0,0,8,0"/>
                   <Button x:Name="RefreshBuildPaths" Content="重新检测"/>
                 </WrapPanel>
                 <ItemsControl x:Name="EnvironmentCards">
@@ -2226,6 +2227,7 @@
                             </DockPanel>
                           </Border>
                           <WrapPanel>
+                            <Button Content="配置项目选择" CommandParameter="configure" Tag="{Binding Profile}" Visibility="{Binding Configure}" IsEnabled="{Binding CanSet}" Margin="0,10,8,0"/>
                             <Button Content="一键补齐目录权限" CommandParameter="repair" Tag="{Binding Profile}" Visibility="{Binding Repair}" IsEnabled="{Binding CanSet}" Margin="0,10,8,0"/>
                             <Button Content="与当前环境同时启用" CommandParameter="combine" Tag="{Binding Profile}" Visibility="{Binding Combine}" IsEnabled="{Binding CanSet}" Margin="0,10,8,0"/>
                           </WrapPanel>

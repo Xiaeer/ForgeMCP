@@ -56,6 +56,7 @@ namespace ForgeDesktop
             Click("DirectoriesTab", () => SelectToolPage(true));
             Click("EnvironmentTab", () => SelectToolPage(false,true));
             ClickAsync("DisableEnvironment", () => ReviewEnvironment("off"));
+            ClickAsync("ApplyLatestBuildPaths",ApplyLatestProjectBindings);
             ClickAsync("ImportEnvironment", ImportEnvironment);
             ClickAsync("RefreshTools", () => SearchTools(toolQuery,true));
             ClickAsync("FindTool", () => SearchTools(Box("ToolName").Text.Trim()));
@@ -234,11 +235,24 @@ namespace ForgeDesktop
             Show("DisableEnvironment",active);
             Button("DisableEnvironment").IsEnabled = !scanning;
             var paths = LoadBuildInventory();
+            Dictionary<string,Dictionary<string,ToolBinding>> bindings;
+            try { bindings = ReadProjectBindings(selected); }
+            catch (Exception error) {
+                bindings = new Dictionary<string,Dictionary<string,ToolBinding>>();
+                canSet = false;
+                Text("EnvironmentHint","无法读取项目工具选择：" + error.Message);
+            }
+            Button("ApplyLatestBuildPaths").IsEnabled = canSet && active && !custom;
             Find<ItemsControl>("EnvironmentCards").ItemsSource = environments.Select(item => {
-                bool enabled = (selected.toolEnvironment ?? "").Split(',').Contains(item.id);
-                var plan = PlanBuild(item,paths,selected);
+                bool enabled = ActiveProfile(selected,item);
+                Dictionary<string,ToolBinding> chosen;
+                bool bound = bindings.TryGetValue(item.id,out chosen);
+                var plan = enabled && !bound ? PlanBuild(item,paths,selected) :
+                    PlanBoundBuild(item,bound ? chosen : InitialBindings(item,paths,selected),selected);
+                string preview = (bound ? "项目已确认的选择\n" : enabled ? "旧项目：尚未明确绑定，配置后按选择运行。\n" : "首次启用时的候选\n") + plan.Preview;
                 return new {
-                    Profile = item, Directories = plan.Directories, Preview = plan.Preview, CanSet = canSet,
+                    Profile = item, Directories = plan.Directories, Preview = preview, CanSet = canSet,
+                    Configure = enabled ? Visibility.Visible : Visibility.Collapsed,
                     Repair = enabled && plan.Grants.Count > 0 ? Visibility.Visible : Visibility.Collapsed,
                     Combine = !enabled && active && !custom ? Visibility.Visible : Visibility.Collapsed,
                     CanEnable = canSet && !enabled,
@@ -266,21 +280,38 @@ namespace ForgeDesktop
             var profile = environments.FirstOrDefault(item => item.id == value);
             bool builtIn = profile != null;
             bool repair = operation == "repair";
+            bool configure = operation == "configure";
             bool combine = operation == "combine";
-            var plan = builtIn ? PlanBuild(profile,LoadBuildInventory(),project) : new BuildPlan();
+            Dictionary<string,ToolBinding> binding = null;
+            var plan = new BuildPlan();
+            if (builtIn)
+            {
+                var defaults = LoadBuildInventory();
+                var current = ReadProjectBindings(project);
+                // A repair restores the existing choice, not the current global default.
+                if (!repair || !current.TryGetValue(profile.id,out binding))
+                    binding = ChooseProjectBindings(profile,defaults,project);
+                if (binding == null || selected != project) return;
+                plan = PlanBoundBuild(profile,binding,project);
+                if (plan.Incomplete)
+                {
+                    Notify("选择或权限仍有缺失，请先配置修复。\n" + plan.Preview,true);
+                    return;
+                }
+            }
             string expected = disable ? null : builtIn ? profile.id : "custom";
-            if (repair) expected = project.toolEnvironment;
+            if (repair || configure) expected = project.toolEnvironment;
             if (combine) expected = project.toolEnvironment + "," + profile.id;
             string message = disable ? "后续命令将不再加载此环境。已保存的工具数据和调试密钥会保留。" :
                 builtIn ? plan.Confirmation :
                 "将保存脚本当前内容，在每次写入型命令前于沙箱中执行。脚本能修改项目文件，请确认来源可信且不含凭据。";
-            if (!disable && !repair && !combine && !String.IsNullOrEmpty(project.toolEnvironment))
+            if (!disable && !repair && !configure && !combine && !String.IsNullOrEmpty(project.toolEnvironment))
                 message += "\n将替换当前环境「" + EnvironmentName(project) + "」。";
             if (combine) message += "\n保留当前环境「" + EnvironmentName(project) + "」。";
             if (plan.Grants.Count > 0) message += "\n将授予此项目以下目录及子目录的只读权限，请核对路径。";
             if (plan.Incomplete) message += "\n仍有依赖需要处理，构建可能失败。";
-            var dialog = CreateDialog(window,disable ? "停用构建环境？" : repair ? "补齐目录权限？" : builtIn ? "启用 " + profile.title + "？" : "导入构建环境脚本？",
-                message,disable ? "停用环境" : repair ? "确认授权" : plan.Grants.Count > 0 ? "启用并授权" : builtIn ? "确认启用" : "确认导入",project,
+            var dialog = CreateDialog(window,disable ? "停用构建环境？" : repair ? "补齐目录权限？" : configure ? "确认项目工具选择？" : builtIn ? "启用 " + profile.title + "？" : "导入构建环境脚本？",
+                message,disable ? "停用环境" : repair ? "确认授权" : configure ? "保存配置" : plan.Grants.Count > 0 ? "启用并授权" : builtIn ? "确认启用" : "确认导入",project,
                 disable ? "当前环境" : builtIn ? "构建环境" : "脚本文件",
                 disable ? EnvironmentName(project) : builtIn ? profile.title + "\n" + plan.Preview : value,symbol:"Terminal");
 #if PANEL_TEST
@@ -289,9 +320,14 @@ namespace ForgeDesktop
             bool accepted = dialog.ShowDialog() == true;
 #endif
             if (!accepted || selected != project || busy || scanning || !Visible("ToolsPage") || !Visible("EnvironmentPage")) return;
-            var args = new List<string>{"tools",project.alias,builtIn ? "prepare" : "env",builtIn ? expected : value};
-            args.AddRange(plan.Grants);
-            args.AddRange(new[]{"--project-id",project.projectId});
+            if (builtIn)
+            {
+                await SaveProjectBindings(project,expected,new Dictionary<string,Dictionary<string,ToolBinding>> {
+                    {profile.id,binding}
+                });
+                return;
+            }
+            var args = new List<string>{"tools",project.alias,"env",value,"--project-id",project.projectId};
             bool saved = await Change("正在保存构建环境…",alias => Commands.Execute(install,args.ToArray()));
             if (selected == null || selected.projectId != project.projectId) return;
             if (plan.Grants.Count > 0) DisplayReport(null);

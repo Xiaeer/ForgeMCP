@@ -115,16 +115,18 @@ Windows x64 本地多项目 MCP 服务器与桌面管理面板。把本机代码
 
 每种工具可保存多个位置，下拉列表显示版本、目录预检状态及完整路径，选择后可查看发现来源。重新检测合并环境变量、PATH 和常见安装目录的候选项，不覆盖已选的首选项。版本仅通过静态元数据识别，无法识别时显示“版本未知”。可浏览添加多个 JDK/JBR，移除条目不会删除文件或撤销项目授权；若需恢复该条目，请重新浏览添加并保存。
 
-1. **添加项目** 时勾选所需环境，检查待授权的完整路径后点击 **添加项目并授权**。可同时选择 Android Gradle、Node.js / npm、Go 和 Rust / Cargo。项目特征只用于推荐，Shell 需单独勾选。
-2. **已有项目** 从 **管理 → 构建环境** 或 **项目工具 → 构建环境** 进入。启用时可一起授权，已启用的环境可点 **一键补齐目录权限**。已禁止项需在 **目录权限** 中手动解除。更改本机默认值不会替换项目已授权的 JDK。
+1. **添加项目** 时勾选所需环境，按需替换某一项默认工具。检查所选版本、完整路径和新增只读授权后点击 **添加项目并授权**。可同时选择 Android Gradle、Node.js / npm、Go 和 Rust / Cargo。项目特征只用于推荐，Shell 需单独勾选。
+2. **已有项目** 从 **管理 → 构建环境** 或 **项目工具 → 构建环境** 进入。首次启用时可采用本机默认值，也可单独为项目选择工具。已绑定的环境可通过 **应用最新全局配置** 逐项比较，只勾选要更新的依赖。沿用旧版解析的环境首次应用默认值时，需勾选该环境的全部依赖。要保留原工具，可在项目中逐项配置。确认后，选择与必要的新授权一并保存。取消不会更改项目。停用或切换环境不撤销旧权限，再次启用恢复上次选择。
 
-Android 需要 JDK、Android SDK 和 Gradle 用户目录下的 `wrapper\dists`、`caches`。只申请这两个缓存子目录，已有的整个 Gradle 用户目录授权仍可使用。将写入型 Shell 的 `cwd` 设为 `gradlew.bat` 所在目录，执行 `.\gradlew.bat --offline :app:assembleOnline`，任务名按实际变体选择。需备好对应的已解压发行包和离线依赖。项目独享的调试密钥可能与原 APK 不同，无需授权宿主的 `.android`。
+多个项目可以获准读取同一批 JDK，却分别使用不同的启动 JDK。已绑定的工具被移除、撤权或已知版本原地变化时，请恢复权限或重新确认工具，初始化不会改用其他候选。已禁止的目录须先在 **目录权限** 中解除。未绑定的旧项目继续按原规则解析。
+
+Android 选择的 JDK 决定 Wrapper 的启动 JVM。守护进程 JVM 和项目编译工具链可由 Gradle 配置另行指定；不能只看 `JAVA_HOME` 判断实际编译器。Android 需要 JDK、Android SDK 和 Gradle 用户目录下的 `wrapper\dists`、`caches`。只申请这两个缓存子目录，已有的整个 Gradle 用户目录授权仍可使用。将写入型 Shell 的 `cwd` 设为 `gradlew.bat` 所在目录，执行 `.\gradlew.bat --offline :app:assembleOnline`，任务名按实际变体选择。需备好对应的已解压发行包和离线依赖。项目独享的调试密钥可能与原 APK 不同，无需授权宿主的 `.android`。
 
 网页项目将 `cwd` 设为包含 `package.json` 的目录。使用已授权的 Node.js 安装目录和专用 npm 离线缓存。有锁文件时可在干净的工作副本中运行 `npm ci --offline --include=dev`，再运行 `npm run build`。`npm ci` 会先删除已有的 `node_modules`。目录预检无法保证缓存中含有所有依赖，缺包时需另行准备。
 
 使用 Vite 6.1 至 7.x 的项目，在含 `vite.config.ts` 等 TypeScript 或 ESM 默认配置的目录执行 `vite build` 时，内置 npm 环境自动选用 [Vite 的 runner 加载器](https://v7.vite.dev/config/#config-loading)，避免 esbuild 打包配置时枚举项目上级目录。可保留原有构建脚本，无需授权上级目录。显式传入 `--configLoader` 或 `--config` 时保留原参数。
 
-Go 项目选择 Go 安装目录；只依赖标准库或已备齐 `vendor` 时，模块缓存可选 **不使用模块缓存**。即使检测到缓存，新项目也不会因此申请缓存权限。使用缓存时选择模块缓存根目录（通常为 `%USERPROFILE%\go\pkg\mod`）。已有 Android 或网页环境时，点击 Go 卡片的 **与当前环境同时启用**。面板仅申请安装目录和模块缓存下的 `cache\download` 只读权限。将写入型 Shell 的 `cwd` 设为含 `go.mod` 或 `go.work` 的目录，例如 `server`，执行 `go test ./...` 和 `go build ./...`。
+Go 项目选择 Go 安装目录；只依赖标准库或已备齐 `vendor` 时，模块缓存可选 **不使用模块缓存**。显式不使用时，即使项目保留了其他下载目录的权限，初始化也设置 `GOPROXY=off`。使用缓存时选择模块缓存根目录（通常为 `%USERPROFILE%\go\pkg\mod`）。已有 Android 或网页环境时，点击 Go 卡片的 **与当前环境同时启用**。面板仅申请安装目录和模块缓存下的 `cache\download` 只读权限。将写入型 Shell 的 `cwd` 设为含 `go.mod` 或 `go.work` 的目录，例如 `server`，执行 `go test ./...` 和 `go build ./...`。
 
 沙箱不会联网补包或安装新版 Go。缺包时请在可信的联网环境中为同一份模块清单运行 `go mod download`，保留匹配的 `go.sum`，并确认面板选择的路径与该环境的 `go env GOMODCACHE` 一致。下载缓存可能含私有模块源码，建议使用专用缓存。只依赖标准库或已有完整 `vendor` 的项目可省略缓存授权。
 

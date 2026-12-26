@@ -405,6 +405,7 @@ pub struct MxcRunnerConfiguration {
     /// Trusted parent for per-call Shell scratch. Never granted to the guest.
     pub shell_scratch_parent: PathBuf,
     pub tool_setup: Option<String>,
+    pub tool_bindings: Option<String>,
     pub tool_roots: Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
     pub excluded_tool_roots: Vec<PathBuf>,
     pub helper_path: PathBuf,
@@ -477,6 +478,8 @@ enum HelperRequest<'a> {
         access: &'a str,
         #[serde(rename = "toolSetup", skip_serializing_if = "Option::is_none")]
         tool_setup: Option<&'a str>,
+        #[serde(rename = "toolBindings", skip_serializing_if = "Option::is_none")]
+        tool_bindings: Option<&'a str>,
         command: &'a str,
         cwd: &'a str,
         #[serde(rename = "timeoutSeconds")]
@@ -808,6 +811,11 @@ impl IsolatedRunner for MxcRunner {
                         tool_setup: self
                             .configuration
                             .tool_setup
+                            .as_deref()
+                            .filter(|_| access == "workspace-write"),
+                        tool_bindings: self
+                            .configuration
+                            .tool_bindings
                             .as_deref()
                             .filter(|_| access == "workspace-write"),
                         command: &request.command,

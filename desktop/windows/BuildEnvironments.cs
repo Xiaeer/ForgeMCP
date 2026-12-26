@@ -609,6 +609,20 @@ namespace ForgeDesktop
         {
             if (!buildInventory.Save(install.Home,json))
                 throw new IOException("未能保存本机工具清单，请检查清单大小和偏好设置目录。");
+            if (returnFromBuild == "add")
+            {
+                // Fill previously missing inputs in the visible draft only.
+                // Preserve explicit choices, including an omitted cache.
+                foreach (var profile in environments.Where(p => addEnabled.Contains(p.id)))
+                {
+                    var draft = addBindings[profile.id];
+                    foreach (var dep in profile.dependencies.Where(d => !draft.ContainsKey(d.key)))
+                    {
+                        string path = buildInventory.Resolve(profile.id,dep);
+                        if (path != null) draft[dep.key] = Binding(path,dep);
+                    }
+                }
+            }
             CloseBuildPaths();
             if (!Visible("Shade")) Notify("已保存本机默认值。已有项目的配置和目录权限保持不变。",false);
         }
@@ -633,6 +647,24 @@ namespace ForgeDesktop
             else CloseSheet();
         }
 
+        // Draft choices are confined to one add-project sheet. Editing the
+        // global defaults cannot modify already selected project dependencies.
+        private readonly Dictionary<string,Dictionary<string,ToolBinding>> addBindings =
+            new Dictionary<string,Dictionary<string,ToolBinding>>();
+        private readonly HashSet<string> addEnabled = new HashSet<string>();
+
+        private void ResetAddBuildChoices()
+        {
+            addBindings.Clear();
+            addEnabled.Clear();
+            ShowBuildChoices();
+        }
+
+        private Dictionary<string,ToolBinding> NewAddBindings(EnvironmentDefinition profile)
+        {
+            return InitialProjectBindings(profile,LoadBuildInventory(),null);
+        }
+
         private void ShowBuildChoices()
         {
             var choices = Find<StackPanel>("BuildChoices");
@@ -642,48 +674,78 @@ namespace ForgeDesktop
             {
                 bool recommended = BuildDependency.Local(root) && (profile.signals ?? new string[0]).Any(signal =>
                     BuildDependency.Present(root,signal) || Directory.Exists(Path.Combine(root,signal)));
+                // The checkbox stays a direct child for keyboard and automation navigation.
                 var check = new CheckBox { Tag=profile, Content=profile.title + (recommended ? "   ·   检测到项目特征" : ""),
-                    Margin=new Thickness(0,5,0,5) };
-                check.Checked += delegate { PreviewBuildChoices(); };
-                check.Unchecked += delegate { PreviewBuildChoices(); };
+                    Margin=new Thickness(0,5,0,5), IsChecked=addEnabled.Contains(profile.id) };
+                var configure = new Button { Content="逐项配置 " + profile.title, HorizontalAlignment=HorizontalAlignment.Left,
+                    Margin=new Thickness(25,0,0,8), Visibility=check.IsChecked == true ? Visibility.Visible : Visibility.Collapsed };
+                check.Checked += delegate {
+                    try
+                    {
+                        if (!addBindings.ContainsKey(profile.id)) addBindings[profile.id] = NewAddBindings(profile);
+                        addEnabled.Add(profile.id);
+                        configure.Visibility = Visibility.Visible;
+                        PreviewBuildChoices();
+                    }
+                    catch (Exception error)
+                    {
+                        check.IsChecked = false;
+                        Notify(error.Message,true);
+                    }
+                };
+                check.Unchecked += delegate {
+                    addEnabled.Remove(profile.id);
+                    configure.Visibility = Visibility.Collapsed;
+                    PreviewBuildChoices();
+                };
+                configure.Click += delegate {
+                    try
+                    {
+                        var draft = ChooseProjectBindings(profile,LoadBuildInventory(),null,addBindings[profile.id]);
+                        if (draft != null) {
+                            addBindings[profile.id] = draft;
+                            PreviewBuildChoices();
+                        }
+                    }
+                    catch (Exception error) { Notify(error.Message,true); }
+                };
                 choices.Children.Add(check);
+                choices.Children.Add(configure);
             }
             PreviewBuildChoices();
         }
 
         private void PreviewBuildChoices()
         {
-            var profiles = Find<StackPanel>("BuildChoices").Children.OfType<CheckBox>()
-                .Where(c => c.IsChecked == true).Select(c => (EnvironmentDefinition)c.Tag).ToArray();
+            var profiles = environments.Where(p => addEnabled.Contains(p.id)).ToArray();
             addProfiles = String.Join(",",profiles.Select(p => p.id));
             addPlan = new BuildPlan();
-            if (profiles.Length > 0)
+            foreach (var profile in profiles)
             {
-                var locations = LoadBuildInventory();
-                foreach (var profile in profiles)
-                {
-                    var plan = PlanBuild(profile,locations,null);
-                    addPlan.Grants.AddRange(plan.Grants);
-                    addPlan.Lines.AddRange(plan.Lines);
-                    addPlan.Incomplete |= plan.Incomplete;
-                }
+                var plan = PlanBoundBuild(profile,addBindings[profile.id],null);
+                addPlan.Grants.AddRange(plan.Grants);
+                addPlan.Lines.Add(profile.title);
+                addPlan.Lines.AddRange(plan.Lines);
+                addPlan.Incomplete |= plan.Incomplete;
             }
             Button("Register").Content = addPlan.Grants.Count == 0 ? "确认添加" : "添加项目并授权";
             Text("BuildPreview",profiles.Length == 0 ? "可多选。仅在允许隔离命令后生效。" :
-                "仅对此项目授予下列待授权目录及其子目录的只读权限。请核对完整路径。\n\n" + addPlan.Preview +
-                (addPlan.Incomplete ? "\n\n仍有缺失项，可以稍后在项目中补齐。" : ""));
+                "仅对此项目授予下列待授权目录及其子目录的只读权限。请核对完整路径与工具版本。\n\n" + addPlan.Preview +
+                (addPlan.Incomplete ? "\n\n请先补齐或重新确认所选环境，再添加项目。也可取消勾选尚不使用的环境。" : ""));
         }
 
         private void AddBuildArguments(List<string> args)
         {
+            // Recheck selected paths/version before submitting a single local
+            // operation; Core independently validates and saves its grants.
+            PreviewBuildChoices();
             if (String.IsNullOrEmpty(addProfiles)) return;
+            if (addPlan.Incomplete) throw new InvalidDataException("构建环境尚有缺失或变化，请核对逐项配置。");
             args.Add("--environment");
             args.Add(addProfiles);
-            foreach (string path in addPlan.Grants.Distinct(StringComparer.OrdinalIgnoreCase))
-            {
-                args.Add("--tool-root");
-                args.Add(path);
-            }
+            args.Add("--bindings");
+            args.Add(json.Serialize(addBindings.Where(pair => addEnabled.Contains(pair.Key))
+                .ToDictionary(pair => pair.Key,pair => pair.Value)));
         }
     }
 }

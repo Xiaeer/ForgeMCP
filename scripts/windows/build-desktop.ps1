@@ -209,7 +209,7 @@ foreach ($pair in $files.GetEnumerator()) {
   $settings += "/resource:$($pair.Value),$($pair.Key)"
 }
 $code = @('Installation.cs','PanelPreferences.cs','Commands.cs','TunnelDownload.cs','TunnelPowerShell.cs','FolderPicker.cs',
-  'Dialogs.cs','ToolPresentation.cs','ToolPins.cs','BuildEnvironments.cs','ToolManagement.cs','ConnectionAccess.cs','GeminiLink.cs','GeminiLog.cs','Remote.cs','Tray.cs','PanelInstance.cs','App.cs') | ForEach-Object { Join-Path $ui $_ }
+  'Dialogs.cs','ToolPresentation.cs','ToolPins.cs','BuildEnvironments.cs','ProjectBindings.cs','ToolManagement.cs','ConnectionAccess.cs','GeminiLink.cs','GeminiLog.cs','Remote.cs','Tray.cs','PanelInstance.cs','App.cs') | ForEach-Object { Join-Path $ui $_ }
 $setup = Join-Path $build 'ForgeMCP-Setup.exe'
 & $compiler @settings /target:winexe "/out:$setup" @code
 if ($LASTEXITCODE) { throw 'Desktop build failed.' }

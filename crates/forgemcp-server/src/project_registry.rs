@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use uuid::Uuid;
 
-mod environments;
+pub(crate) mod environments;
 
 // A v3 installation must never be interpreted as a set of MXC grants.
 const REGISTRY_FORMAT_VERSION: u32 = 2;
@@ -25,6 +25,7 @@ const PROJECT_LEASE_FILE: &str = "active.lock";
 const RELEASE_REQUEST: &str = "release-idle.request";
 const MAX_REGISTRY_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SETUP_BYTES: usize = 16 * 1024;
+const MAX_BINDING_BYTES: usize = 8 * 1024;
 
 /// Selected only by local management. Snapshot custom setup so a later edit
 /// to the source (including a project checkout) cannot change what runs.
@@ -121,6 +122,8 @@ pub struct ProjectRecord {
     pub tool_roots: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_environment: Option<ToolEnvironment>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub environment_bindings: EnvironmentBindings,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_tool_roots: Vec<PathBuf>,
     // Old v2 registrations keep their original access until explicitly opted in.
@@ -130,6 +133,16 @@ pub struct ProjectRecord {
     pub client_access: BTreeMap<String, WorkspaceMode>,
     pub shell_state: ProjectShellState,
 }
+
+/// Explicitly selected by the local user, not derived from project files.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ToolBinding {
+    pub path: Option<PathBuf>,
+    pub version: Option<String>,
+}
+
+pub type EnvironmentBindings = BTreeMap<String, BTreeMap<String, ToolBinding>>;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -353,6 +366,7 @@ impl ProjectRegistry {
             git_available,
             tool_roots: Vec::new(),
             tool_environment: None,
+            environment_bindings: BTreeMap::new(),
             excluded_tool_roots: Vec::new(),
             auto_user_tools: true,
             client_access: BTreeMap::from([("local".to_owned(), WorkspaceMode::SandboxedExec)]),
@@ -363,6 +377,16 @@ impl ProjectRegistry {
             },
         };
         if let Some(setup) = setup {
+            if !setup.bindings.is_empty()
+                && setup
+                    .ids
+                    .split(',')
+                    .any(|id| !setup.bindings.contains_key(id))
+            {
+                bail!(
+                    "Select dependencies for every enabled environment when adding a bound project."
+                );
+            }
             setup.apply(&mut record, environment)?;
         }
         let mut next = self.document.clone();
@@ -692,12 +716,169 @@ fn grant_directory(
     Ok(())
 }
 
+fn join_tool_relative(root: &Path, relative: &str) -> PathBuf {
+    relative
+        .split('\\')
+        .filter(|part| !part.is_empty())
+        .fold(root.to_owned(), |path, part| path.join(part))
+}
+
+// Re-read static versions just before the commit. A missing or invalid
+// metadata version is genuinely unknown; never execute candidate tools.
+fn static_tool_version(root: &Path, key: &str) -> Result<Option<String>> {
+    let name = match key {
+        "jdk" => "release",
+        "goroot" => "VERSION",
+        "node" => "node.exe",
+        "rust" => "bin\\rustc.exe",
+        _ => return Ok(None),
+    };
+    let path = join_tool_relative(root, name);
+    let parent = authorize_real_directory(
+        path.parent().context("Missing metadata parent")?,
+        "Tool metadata directory",
+    )?;
+    if !is_at_or_below(&parent, root) {
+        bail!("Tool metadata is outside the selected directory.");
+    }
+    let path = parent.join(path.file_name().context("Missing metadata filename")?);
+    let file = open_read_no_follow(&path)?;
+    let info = file_inspection(&file)?;
+    if !info.is_file || info.identity.reparse_point {
+        return Ok(None);
+    }
+    if matches!(key, "node" | "rust") {
+        return Ok(
+            forgemcp_platform::pe_file_versions(&crate::mxc::runtime_compatible_path(&path))
+                .iter()
+                .find_map(|version| clean_version(key, version).map(str::to_owned)),
+        );
+    }
+    if info.bytes > 64 * 1024 {
+        return Ok(None);
+    }
+    let mut contents = String::new();
+    if file
+        .take(64 * 1024 + 1)
+        .read_to_string(&mut contents)
+        .is_err()
+    {
+        return Ok(None);
+    }
+    if contents.len() > 64 * 1024 {
+        return Ok(None);
+    }
+    let contents = contents.trim_start_matches('\u{feff}');
+    let value = if key == "jdk" {
+        contents
+            .lines()
+            .find_map(|line| line.strip_prefix("JAVA_VERSION=\"")?.strip_suffix('"'))
+    } else {
+        contents.lines().next()
+    };
+    Ok(value.and_then(|v| clean_version(key, v)).map(str::to_owned))
+}
+
+fn digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit())
+}
+
+/// Match the desktop's P1 metadata grammar. Do not store arbitrary metadata
+/// text, local paths or build labels as version identifiers.
+fn clean_version<'a>(key: &str, value: &'a str) -> Option<&'a str> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 128 {
+        return None;
+    }
+    if key == "goroot" {
+        let body = value.strip_prefix("go")?;
+        let (base, suffix) = if let Some(parts) = body.split_once("beta") {
+            parts
+        } else if let Some(parts) = body.split_once("rc") {
+            parts
+        } else {
+            (body, "0")
+        };
+        let parts: Vec<_> = base.split('.').collect();
+        return ((2..=3).contains(&parts.len()) && parts.into_iter().all(digits) && digits(suffix))
+            .then_some(value);
+    }
+    let version = if let Some((version, suffix)) = value.split_once(" (") {
+        let suffix = suffix.strip_suffix(')')?;
+        let (commit, date) = suffix.split_once(' ')?;
+        if commit.is_empty()
+            || !commit
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            || date.is_empty()
+            || !date.bytes().all(|c| c.is_ascii_digit() || c == b'-')
+        {
+            return None;
+        }
+        version
+    } else {
+        value
+    };
+    let body = version.strip_prefix('v').unwrap_or(version);
+    let number = if let Some(index) = body.find(['-', '+']) {
+        let suffix = &body[index + 1..];
+        if suffix.is_empty()
+            || !suffix
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b".+-".contains(&c))
+        {
+            return None;
+        }
+        &body[..index]
+    } else {
+        body
+    };
+    number.split(['.', '_']).all(digits).then_some(version)
+}
+
+fn validate_bindings(
+    id: &str,
+    bindings: &BTreeMap<String, ToolBinding>,
+    complete: bool,
+) -> Result<()> {
+    let definition = environments::lookup(id)?;
+    if bindings.is_empty() || (complete && bindings.len() != definition.dependencies.len()) {
+        bail!("Every dependency in a newly bound environment must be explicitly selected.");
+    }
+    for (key, binding) in bindings {
+        let dependency = definition
+            .dependencies
+            .iter()
+            .find(|dependency| dependency.key == key)
+            .with_context(|| format!("Unknown selected dependency '{key}'."))?;
+        let optional = environments::optional_binding(id, dependency.key);
+        if let Some(path) = &binding.path {
+            if !path.is_absolute()
+                || path.parent().is_none()
+                || path.to_string_lossy().contains([';', '"', '\r', '\n'])
+            {
+                bail!("Expected a single absolute selected tool directory.");
+            }
+        } else if !optional || binding.version.is_some() {
+            bail!("Only an optional cache may be omitted.");
+        }
+        if let Some(version) = &binding.version
+            && (!matches!(dependency.key, "jdk" | "goroot" | "node" | "rust")
+                || clean_version(dependency.key, version) != Some(version))
+        {
+            bail!("Invalid selected tool version.");
+        }
+    }
+    Ok(())
+}
+
 /// A local, explicit list of reviewed grants. Never resolve paths from a
 /// project's files or from mutable desktop preferences at execution time.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PreparedEnvironment {
     ids: String,
     roots: Vec<PathBuf>,
+    bindings: EnvironmentBindings,
 }
 
 impl PreparedEnvironment {
@@ -711,6 +892,80 @@ impl PreparedEnvironment {
                 bail!("Expected an absolute tool directory.");
             }
             grant_directory(project, &root, environment)?;
+        }
+        for (id, bindings) in self.bindings {
+            if !self.ids.split(',').any(|active| active == id) {
+                bail!("Cannot bind an inactive build environment.");
+            }
+            let definition = environments::lookup(&id)?;
+            validate_bindings(&id, &bindings, false)?;
+            let mut normalized = bindings;
+            for dependency in definition.dependencies {
+                let Some(binding) = normalized.get_mut(dependency.key) else {
+                    continue;
+                };
+                let Some(path) = &binding.path else { continue };
+                let root = authorize_real_directory(path, "Selected tool directory")?;
+                for marker in dependency.markers {
+                    let marker_path = join_tool_relative(&root, marker);
+                    let exists = if marker.ends_with('\\') {
+                        authorize_real_directory(&marker_path, "Tool marker directory").is_ok()
+                    } else {
+                        marker_path.parent().is_some_and(|parent| {
+                            authorize_real_directory(parent, "Tool marker parent").is_ok()
+                        }) && open_read_no_follow(&marker_path)
+                            .and_then(|file| file_inspection(&file))
+                            .is_ok_and(|info| info.is_file && !info.identity.reparse_point)
+                    };
+                    if !exists {
+                        bail!(
+                            "Selected dependency '{}' is missing a required marker.",
+                            dependency.key
+                        );
+                    }
+                }
+                for relative in dependency.grants {
+                    let grant = authorize_real_directory(
+                        &join_tool_relative(&root, relative),
+                        "Selected tool grant",
+                    )?;
+                    if project
+                        .excluded_tool_roots
+                        .iter()
+                        .any(|item| paths_overlap(item, &grant))
+                    {
+                        bail!(
+                            "Selected dependency '{}' overlaps a blocked directory.",
+                            dependency.key
+                        );
+                    }
+                    // Existing covering grants are retained. A partial overlap with
+                    // a narrower grant still fails rather than silently widening it.
+                    if !project
+                        .tool_roots
+                        .iter()
+                        .any(|existing| is_at_or_below(&grant, existing))
+                    {
+                        grant_directory(project, &grant, environment)?;
+                    }
+                }
+                if matches!(dependency.key, "jdk" | "goroot" | "node" | "rust") {
+                    let detected = static_tool_version(&root, dependency.key)?;
+                    if binding.version != detected {
+                        bail!(
+                            "Selected dependency '{}' changed version. Refresh and confirm again.",
+                            dependency.key
+                        );
+                    }
+                }
+                binding.path = Some(root);
+            }
+            let entries = project.environment_bindings.entry(id.clone()).or_default();
+            entries.extend(normalized);
+            validate_bindings(&id, entries, true)?;
+        }
+        if serde_json::to_vec(&project.environment_bindings)?.len() > MAX_BINDING_BYTES {
+            bail!("Selected tool bindings exceed the maximum size.");
         }
         project.tool_environment = Some(ToolEnvironment::BuiltIn(self.ids));
         Ok(())
@@ -765,6 +1020,9 @@ enum ProjectCliCommand {
     Show {
         alias: String,
     },
+    Bindings {
+        alias: String,
+    },
     Remove {
         alias: String,
         confirmed: bool,
@@ -802,9 +1060,16 @@ pub async fn run_project_cli(arguments: &[String]) -> Result<()> {
     let data_root = absolute_path(&configured_data_root, &cwd)?;
     let mut registry = ProjectRegistry::open(&data_root)?;
 
+    if expected_id.is_none()
+        && (matches!(&parsed.command, ProjectCliCommand::Bindings { .. })
+            || matches!(&parsed.command, ProjectCliCommand::Tools { action: ToolChange::Prepare(setup), .. } if !setup.bindings.is_empty()))
+    {
+        bail!("Explicit bindings require --project-id.");
+    }
     if let Some(id) = expected_id {
         let alias = match &parsed.command {
-            ProjectCliCommand::Tools { alias, .. }
+            ProjectCliCommand::Bindings { alias }
+            | ProjectCliCommand::Tools { alias, .. }
             | ProjectCliCommand::Shell { alias, .. }
             | ProjectCliCommand::Remove { alias, .. }
             | ProjectCliCommand::Access { alias, .. }
@@ -934,6 +1199,17 @@ pub async fn run_project_cli(arguments: &[String]) -> Result<()> {
             }
         }
         ProjectCliCommand::Show { alias } => print_record(registry.find(&alias)?),
+        ProjectCliCommand::Bindings { alias } => {
+            let mut bindings = registry.find(&alias)?.environment_bindings.clone();
+            for dependencies in bindings.values_mut() {
+                for binding in dependencies.values_mut() {
+                    if let Some(path) = &binding.path {
+                        binding.path = Some(crate::mxc::runtime_compatible_path(path));
+                    }
+                }
+            }
+            println!("{}", serde_json::to_string(&bindings)?);
+        }
         ProjectCliCommand::Remove { alias, confirmed } => {
             if !confirmed {
                 bail!("project remove requires --confirm.");
@@ -972,6 +1248,7 @@ fn parse_project_cli(arguments: &[String]) -> Result<ProjectCli> {
             let mut enable_shell = false;
             let mut profile = None;
             let mut roots = Vec::new();
+            let mut bindings = None;
             while index < arguments.len() {
                 let argument = &arguments[index];
                 if argument == "--alias" || argument.starts_with("--alias=") {
@@ -984,6 +1261,15 @@ fn parse_project_cli(arguments: &[String]) -> Result<ProjectCli> {
                         bail!("Specify --environment only once.");
                     }
                     profile = Some(option_value(arguments, &mut index, "--environment")?);
+                } else if argument == "--bindings" {
+                    if bindings.is_some() {
+                        bail!("Specify --bindings only once.");
+                    }
+                    bindings = Some(parse_bindings(&option_value(
+                        arguments,
+                        &mut index,
+                        "--bindings",
+                    )?)?);
                 } else if argument == "--tool-root" {
                     roots.push(PathBuf::from(option_value(
                         arguments,
@@ -1002,11 +1288,18 @@ fn parse_project_cli(arguments: &[String]) -> Result<ProjectCli> {
                 }
                 index += 1;
             }
-            if profile.is_none() && !roots.is_empty() {
-                bail!("--tool-root requires --environment.");
+            if profile.is_none() && (!roots.is_empty() || bindings.is_some()) {
+                bail!("--tool-root and --bindings require --environment.");
+            }
+            if bindings.is_some() && !roots.is_empty() {
+                bail!("--bindings derives its own grants; do not supply --tool-root.");
             }
             ProjectCliCommand::Add {
-                setup: profile.map(|ids| PreparedEnvironment { ids, roots }),
+                setup: profile.map(|ids| PreparedEnvironment {
+                    ids,
+                    roots,
+                    bindings: bindings.unwrap_or_default(),
+                }),
                 project_root: project_root
                     .ok_or_else(|| anyhow::anyhow!("project add requires a project path."))?,
                 alias,
@@ -1044,12 +1337,23 @@ fn parse_project_cli(arguments: &[String]) -> Result<ProjectCli> {
             let alias = arguments[index].clone();
             let args = &arguments[index + 2..];
             match (arguments[index + 1].as_str(), args) {
+                ("bindings", []) => ProjectCliCommand::Bindings { alias },
+                ("bind", [ids, json]) => ProjectCliCommand::Tools {
+                    alias,
+                    path: PathBuf::from("bind"),
+                    action: ToolChange::Prepare(PreparedEnvironment {
+                        ids: ids.clone(),
+                        roots: Vec::new(),
+                        bindings: parse_bindings(json)?,
+                    }),
+                },
                 ("prepare", [ids, roots @ ..]) => ProjectCliCommand::Tools {
                     alias,
                     path: PathBuf::from("prepare"),
                     action: ToolChange::Prepare(PreparedEnvironment {
                         ids: ids.clone(),
                         roots: roots.iter().map(PathBuf::from).collect(),
+                        bindings: BTreeMap::new(),
                     }),
                 },
                 ("check", [flag, extra @ ..]) if flag == "--include" && !extra.is_empty() => {
@@ -1159,6 +1463,38 @@ fn parse_project_cli(arguments: &[String]) -> Result<ProjectCli> {
         _ => bail!("Unknown project operation: {operation}"),
     };
     Ok(ProjectCli { data_root, command })
+}
+
+fn parse_bindings(json: &str) -> Result<EnvironmentBindings> {
+    if json.len() > MAX_BINDING_BYTES {
+        bail!("Selected tool bindings exceed the maximum size.");
+    }
+    let input: serde_json::Value =
+        serde_json::from_str(json).context("Invalid build environment bindings JSON")?;
+    let mut bindings: EnvironmentBindings = EnvironmentBindings::deserialize(&input)
+        .context("Invalid build environment bindings JSON")?;
+    if bindings.is_empty() {
+        bail!("At least one environment binding is required.");
+    }
+    for (id, dependencies) in &mut bindings {
+        validate_bindings(id, dependencies, false)?;
+        for (key, binding) in dependencies {
+            let entry = &input[id][key];
+            if entry.get("path").is_none() {
+                bail!("Supply a path or explicitly omit an optional cache with null.");
+            }
+            // CLI callers may omit version to request detection. A desktop
+            // preview sends explicit null for unknown, which must match at save.
+            if entry.get("version").is_none()
+                && let Some(path) = &binding.path
+                && matches!(key.as_str(), "jdk" | "goroot" | "node" | "rust")
+            {
+                let root = authorize_real_directory(path, "Selected tool directory")?;
+                binding.version = static_tool_version(&root, key)?;
+            }
+        }
+    }
+    Ok(bindings)
 }
 
 fn option_value(arguments: &[String], index: &mut usize, option: &str) -> Result<String> {
@@ -1278,6 +1614,12 @@ fn validate_document(document: &RegistryDocument, data_root: &Path) -> Result<()
     let mut roots = Vec::new();
     let mut previous_alias: Option<&str> = None;
     for project in &document.projects {
+        if serde_json::to_vec(&project.environment_bindings)?.len() > MAX_BINDING_BYTES {
+            bail!("Stored tool bindings exceed the maximum size.");
+        }
+        for (id, bindings) in &project.environment_bindings {
+            validate_bindings(id, bindings, true)?;
+        }
         if let Some(setup) = &project.tool_environment {
             let script = setup.script()?;
             if script.trim().is_empty() || script.contains('\0') || script.len() > MAX_SETUP_BYTES {
@@ -1548,6 +1890,274 @@ mod tests {
         BTreeMap::new()
     }
 
+    fn synthetic_go(root: &Path, version: &str) {
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("src/runtime")).unwrap();
+        fs::create_dir_all(root.join("pkg/tool")).unwrap();
+        fs::write(root.join("bin/go.exe"), b"synthetic").unwrap();
+        fs::write(root.join("VERSION"), version).unwrap();
+    }
+
+    #[test]
+    fn static_version_grammar_matches_panel() {
+        assert_eq!(
+            clean_version("rust", "1.97.0 (abc123 2026-01-01)"),
+            Some("1.97.0")
+        );
+        assert_eq!(
+            clean_version("jdk", "25.0.5.1+1-b635.117"),
+            Some("25.0.5.1+1-b635.117")
+        );
+        assert_eq!(clean_version("goroot", "go1.27rc2"), Some("go1.27rc2"));
+        for version in [
+            "abcFAKE1",
+            "C:/jdk/21",
+            "1.0 (arbitrary)",
+            "1.0 (abc bad-date)",
+            "1.0@example.invalid",
+        ] {
+            assert_eq!(clean_version("node", version), None);
+        }
+        assert_eq!(clean_version("goroot", "go1.27x"), None);
+    }
+
+    #[test]
+    fn initial_bindings_require_explicit_choices_and_recheck_unknown_versions() {
+        let tree = TestTree::new();
+        let go = tree.project("go");
+        synthetic_go(&go, "go1.25.1");
+        let mut input = serde_json::json!({"go":{"goroot":{"path":go},"gomodcache":{"path":null}}});
+        let detected = parse_bindings(&input.to_string()).unwrap();
+        assert_eq!(
+            detected["go"]["goroot"].version.as_deref(),
+            Some("go1.25.1")
+        );
+        input["go"]["goroot"]["version"] = serde_json::Value::Null;
+        let unknown = parse_bindings(&input.to_string()).unwrap();
+        let mut registry = ProjectRegistry::open(&tree.data_root()).unwrap();
+        for (ids, bindings, reason) in [
+            ("go", unknown, "changed version"),
+            ("go,node-npm", detected, "every enabled environment"),
+        ] {
+            let setup = PreparedEnvironment {
+                ids: ids.into(),
+                roots: vec![],
+                bindings,
+            };
+            let result = registry.add_configured(
+                &tree.project("app"),
+                Some("app"),
+                false,
+                &empty_environment(),
+                Some(setup),
+            );
+            assert!(result.unwrap_err().to_string().contains(reason));
+            assert!(registry.find("app").is_err());
+        }
+        input["go"]["gomodcache"] = serde_json::json!({});
+        assert!(parse_bindings(&input.to_string()).is_err());
+        input["go"]["gomodcache"] = serde_json::json!({"path":go.join("a;b")});
+        assert!(parse_bindings(&input.to_string()).is_err());
+    }
+
+    #[test]
+    fn bindings_are_independent_atomic_persistent_and_retain_omissions() {
+        let tree = TestTree::new();
+        let env = empty_environment();
+        let go1 = tree.project("go1");
+        let go2 = tree.project("go2");
+        let cache = tree.project("cache");
+        synthetic_go(&go1, "go1.25.1");
+        synthetic_go(&go2, "go1.26.1");
+        fs::create_dir_all(cache.join("cache/download")).unwrap();
+        let prepare = |root: &Path, cache: Option<&Path>| PreparedEnvironment {
+            ids: "go".into(),
+            roots: Vec::new(),
+            bindings: BTreeMap::from([(
+                "go".into(),
+                BTreeMap::from([
+                    (
+                        "goroot".into(),
+                        ToolBinding {
+                            path: Some(root.to_owned()),
+                            version: static_tool_version(
+                                &authorize_real_directory(root, "Go").unwrap(),
+                                "goroot",
+                            )
+                            .unwrap(),
+                        },
+                    ),
+                    (
+                        "gomodcache".into(),
+                        ToolBinding {
+                            path: cache.map(Path::to_owned),
+                            version: None,
+                        },
+                    ),
+                ]),
+            )]),
+        };
+        let mut registry = ProjectRegistry::open(&tree.data_root()).unwrap();
+        registry
+            .add_configured(
+                &tree.project("one"),
+                Some("one"),
+                false,
+                &env,
+                Some(prepare(&go1, None)),
+            )
+            .unwrap();
+        registry
+            .add_configured(
+                &tree.project("two"),
+                Some("two"),
+                false,
+                &env,
+                Some(prepare(&go2, None)),
+            )
+            .unwrap();
+        // Two projects may have access to the same pair; selections differ.
+        registry
+            .change_tool_root("one", &go2, ToolChange::Add, &env)
+            .unwrap();
+        registry
+            .change_tool_root("two", &go1, ToolChange::Add, &env)
+            .unwrap();
+        assert_eq!(
+            registry.find("one").unwrap().environment_bindings["go"]["goroot"]
+                .version
+                .as_deref(),
+            Some("go1.25.1")
+        );
+        assert_eq!(
+            registry.find("two").unwrap().environment_bindings["go"]["goroot"]
+                .version
+                .as_deref(),
+            Some("go1.26.1")
+        );
+        registry
+            .change_tool_root("one", Path::new("off"), ToolChange::ClearEnvironment, &env)
+            .unwrap();
+        registry
+            .change_tool_root("one", Path::new("go"), ToolChange::Environment("go"), &env)
+            .unwrap();
+        assert!(
+            registry.find("one").unwrap().environment_bindings["go"]["gomodcache"]
+                .path
+                .is_none()
+        );
+        registry
+            .change_tool_root(
+                "one",
+                &cache.join("cache/download"),
+                ToolChange::Block,
+                &env,
+            )
+            .unwrap();
+        let before = registry.find("one").unwrap().clone();
+        let generation = registry.generation();
+        assert!(
+            registry
+                .change_tool_root(
+                    "one",
+                    Path::new("bind"),
+                    ToolChange::Prepare(prepare(&go2, Some(&cache))),
+                    &env
+                )
+                .is_err()
+        );
+        assert_eq!(registry.find("one").unwrap(), &before);
+        assert_eq!(registry.generation(), generation);
+        registry
+            .change_tool_root(
+                "one",
+                &cache.join("cache/download"),
+                ToolChange::Restore,
+                &env,
+            )
+            .unwrap();
+        registry
+            .change_tool_root(
+                "one",
+                Path::new("bind"),
+                ToolChange::Prepare(prepare(&go2, Some(&cache))),
+                &env,
+            )
+            .unwrap();
+        assert_eq!(registry.find("one").unwrap().tool_roots.len(), 3);
+        // Partial update touches only the explicitly selected tool. Unchecked,
+        // revoked cache is not regranted (and its recorded choice is retained).
+        registry
+            .change_tool_root(
+                "one",
+                &cache.join("cache/download"),
+                ToolChange::Remove,
+                &env,
+            )
+            .unwrap();
+        let update = PreparedEnvironment {
+            ids: "go".into(),
+            roots: Vec::new(),
+            bindings: BTreeMap::from([(
+                "go".into(),
+                BTreeMap::from([(
+                    "goroot".into(),
+                    ToolBinding {
+                        path: Some(go1.clone()),
+                        version: Some("go1.25.1".into()),
+                    },
+                )]),
+            )]),
+        };
+        registry
+            .change_tool_root(
+                "one",
+                Path::new("bind"),
+                ToolChange::Prepare(update.clone()),
+                &env,
+            )
+            .unwrap();
+        assert_eq!(registry.find("one").unwrap().tool_roots.len(), 2);
+        assert!(
+            registry.find("one").unwrap().environment_bindings["go"]["gomodcache"]
+                .path
+                .is_some()
+        );
+        assert!(
+            registry
+                .add_configured(
+                    &tree.project("three"),
+                    Some("three"),
+                    false,
+                    &env,
+                    Some(update)
+                )
+                .is_err()
+        );
+        fs::write(go1.join("VERSION"), "go1.25.2").unwrap();
+        let mut wrong = prepare(&go1, None);
+        wrong
+            .bindings
+            .get_mut("go")
+            .unwrap()
+            .get_mut("goroot")
+            .unwrap()
+            .version = Some("go1.25.1".into());
+        let unchanged = registry.find("one").unwrap().clone();
+        assert!(
+            registry
+                .change_tool_root("one", Path::new("bind"), ToolChange::Prepare(wrong), &env)
+                .is_err()
+        );
+        assert_eq!(registry.find("one").unwrap(), &unchanged);
+        let one = registry.find("one").unwrap().clone();
+        let two = registry.find("two").unwrap().clone();
+        drop(registry);
+        let registry = ProjectRegistry::open(&tree.data_root()).unwrap();
+        assert_eq!(registry.find("one").unwrap(), &one);
+        assert_eq!(registry.find("two").unwrap(), &two);
+    }
+
     #[test]
     fn build_setup_is_atomic_and_respects_exclusions() {
         let tree = TestTree::new();
@@ -1559,6 +2169,7 @@ mod tests {
         let setup = |second: &Path| PreparedEnvironment {
             ids: "android-gradle,node-npm".into(),
             roots: vec![jdk.clone(), second.to_owned()],
+            bindings: BTreeMap::new(),
         };
         assert!(
             registry

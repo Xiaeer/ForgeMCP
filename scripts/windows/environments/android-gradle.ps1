@@ -1,8 +1,6 @@
-# This profile runs inside the project's write shell. Never import the
-# host's Gradle properties, init scripts, Android settings or signing keys.
 $props = Join-Path $PWD.Path 'gradle\wrapper\gradle-wrapper.properties'
 if (![IO.File]::Exists($props) -or ![IO.File]::Exists("$PWD\gradlew.bat")) { return }
-# Windows PowerShell 5.1 emits the whole array as one pipeline object.
+# Legacy only: Windows PowerShell 5.1 returns this array as one object.
 $roots = $env:FORGEMCP_TOOL_ROOTS | ConvertFrom-Json
 function Find-ToolRoot([string]$Label, [string[]]$Markers) {
     $candidates = @(foreach ($root in $roots) {
@@ -15,44 +13,53 @@ function Find-ToolRoot([string]$Label, [string[]]$Markers) {
     if ($candidates.Count -ne 1) { throw "Expected exactly one authorized $Label directory." }
     return $candidates[0]
 }
-$gradleHomes = @($roots | Where-Object { [IO.Directory]::Exists("$_\wrapper\dists") -and [IO.Directory]::Exists("$_\caches") })
-if ($gradleHomes.Count -eq 1) {
-    $dists = Join-Path $gradleHomes[0] 'wrapper\dists'
-    $env:GRADLE_RO_DEP_CACHE = Join-Path $gradleHomes[0] 'caches'
-} else {
-    # The smaller pair avoids exposing Gradle properties or init scripts.
-    $stores = @($roots | Where-Object { [IO.Path]::GetFileName($_) -eq 'dists' })
-    if ($stores.Count -ne 1) { throw 'Expected an authorized Gradle cache or wrapper dists directory.' }
-    $dists = $stores[0]
-    $env:GRADLE_RO_DEP_CACHE = Find-ToolRoot 'Gradle cache' @('modules-2')
-}
-$env:ANDROID_HOME = Find-ToolRoot 'Android SDK' @('build-tools','platforms')
 function Test-JdkRoot([string]$Root) {
     return [IO.File]::Exists("$Root\bin\java.exe") -and [IO.File]::Exists("$Root\bin\javac.exe") -and [IO.File]::Exists("$Root\release")
 }
-# System access can cover the IDE without listing its nested JBR in
-# FORGEMCP_TOOL_ROOTS. Only probe locations visible inside MXC.
-$jdks = @($roots | Where-Object { Test-JdkRoot $_ })
-if (!$jdks.Count) {
-    $programs = @($env:ProgramFiles, [Environment]::GetEnvironmentVariable('ProgramFiles(x86)'), $env:ProgramW6432) | Where-Object { $_ }
-    $candidates = foreach ($base in $programs) {
-        "$base\Android\Android Studio\jbr"
-        foreach ($entry in $env:PATH.Split(';')) {
-            if ($entry.StartsWith("$base\", [StringComparison]::OrdinalIgnoreCase) -and $entry -match '\\jbr\\bin\\?$') {
-                [IO.Path]::GetDirectoryName($entry.TrimEnd('\'))
+$binding = Get-ForgeBinding 'android-gradle'
+if ($null -ne $binding) {
+    $env:JAVA_HOME = $binding.jdk.path
+    $env:ANDROID_HOME = $binding.sdk.path
+    $dists = Join-Path $binding.gradle.path 'wrapper\dists'
+    $env:GRADLE_RO_DEP_CACHE = Join-Path $binding.gradle.path 'caches'
+} else {
+    $gradleHomes = @($roots | Where-Object { [IO.Directory]::Exists("$_\wrapper\dists") -and [IO.Directory]::Exists("$_\caches") })
+    if ($gradleHomes.Count -eq 1) {
+        $dists = Join-Path $gradleHomes[0] 'wrapper\dists'
+        $env:GRADLE_RO_DEP_CACHE = Join-Path $gradleHomes[0] 'caches'
+    } else {
+        $stores = @($roots | Where-Object { [IO.Path]::GetFileName($_) -eq 'dists' })
+        if ($stores.Count -ne 1) { throw 'Expected an authorized Gradle cache or wrapper dists directory.' }
+        $dists = $stores[0]
+        $env:GRADLE_RO_DEP_CACHE = Find-ToolRoot 'Gradle cache' @('modules-2')
+    }
+    $env:ANDROID_HOME = Find-ToolRoot 'Android SDK' @('build-tools','platforms')
+    $jdks = @($roots | Where-Object { Test-JdkRoot $_ })
+    if (!$jdks.Count) {
+        $programs = @($env:ProgramFiles, [Environment]::GetEnvironmentVariable('ProgramFiles(x86)'), $env:ProgramW6432) | Where-Object { $_ }
+        $candidates = foreach ($base in $programs) {
+            "$base\Android\Android Studio\jbr"
+            foreach ($entry in $env:PATH.Split(';')) {
+                if ($entry.StartsWith("$base\", [StringComparison]::OrdinalIgnoreCase) -and $entry -match '\\jbr\\bin\\?$') {
+                    [IO.Path]::GetDirectoryName($entry.TrimEnd('\'))
+                }
             }
         }
+        $jdks = @($candidates | Sort-Object -Unique | Where-Object { Test-JdkRoot $_ })
     }
-    $jdks = @($candidates | Sort-Object -Unique | Where-Object { Test-JdkRoot $_ })
+    if (!$jdks.Count) { throw 'No accessible JDK. Select a JDK or Android Studio jbr root in Build Environments.' }
+    if ($jdks.Count -gt 1) { throw 'Multiple JDKs found. Keep one JDK root authorized for this project.' }
+    $env:JAVA_HOME = $jdks[0]
 }
-if (!$jdks.Count) { throw 'No accessible JDK. Select a JDK or Android Studio jbr root in Build Environments.' }
-if ($jdks.Count -gt 1) { throw 'Multiple JDKs found. Keep one JDK root authorized for this project.' }
-$env:JAVA_HOME = $jdks[0]
 $env:ANDROID_USER_HOME = Join-Path $env:FORGEMCP_TOOL_HOME 'android'
 [void][IO.Directory]::CreateDirectory($env:ANDROID_USER_HOME)
 $env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
-# The Windows JVM can resolve user.home from the host's known folders
-# even with USERPROFILE set. Keep per-user defaults in private scratch.
+$env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
+if ($binding -and ([IO.File]::Exists("$PWD\gradle\gradle-daemon-jvm.properties") -or
+    ([IO.File]::Exists("$PWD\gradle.properties") -and (Select-String -LiteralPath "$PWD\gradle.properties" -Pattern '^\s*org\.gradle\.java\.home\s*[:=]' -Quiet)))) {
+    Write-Warning 'Gradle daemon JVM is project-configured; JAVA_HOME selects the launcher only. Verify daemon JVM and compilation toolchain separately.'
+}
+# Keep Java user.home in private scratch; never import host Gradle settings.
 $env:JAVA_TOOL_OPTIONS = "`"-Duser.home=$env:HOME`""
 if (Select-String -LiteralPath "$env:JAVA_HOME\release" -Pattern '^IMPLEMENTOR="JetBrains' -Quiet) {
     $env:JAVA_TOOL_OPTIONS += ' -Djbr.java.io.use.nio=false'
@@ -65,15 +72,13 @@ $tools = Get-ChildItem -LiteralPath "$env:ANDROID_HOME\build-tools" -Directory |
     Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
 if (!$tools) { throw 'No installed Android SDK build-tools with aapt2.exe.' }
 
-# The wrapper itself takes a write lock before Gradle processes --offline.
-# Seed only the matching expanded distribution and its completion marker.
 $line = Get-Content -LiteralPath $props | Where-Object { $_ -match '^\s*distributionUrl\s*=' } | Select-Object -Last 1
 $url = ($line -split '=', 2)[1].Trim().Replace('\:', ':')
 if ($url -cnotmatch '^https://[^\s?#@]+/(gradle-[0-9][0-9a-zA-Z.-]*-(?:bin|all))\.zip$') {
     throw 'Expected an HTTPS Gradle bin or all distribution URL for the offline wrapper.'
 }
 $name = $Matches[1]
-# Standard Gradle PathAssembler cache key (not a content authenticity check).
+# Standard Gradle PathAssembler cache key.
 $md5 = [Security.Cryptography.MD5]::Create()
 try { $bytes = $md5.ComputeHash($utf8.GetBytes($url)) } finally { $md5.Dispose() }
 [Array]::Reverse($bytes)
@@ -95,7 +100,6 @@ if (![IO.File]::Exists("$from\$name.zip.ok") -or ![IO.File]::Exists("$from\$expa
 Copy-Item -LiteralPath "$from\$expanded" -Destination $to -Recurse
 Copy-Item -LiteralPath "$from\$name.zip.ok" -Destination $to
 
-# Use the installed aapt2 instead of asking Maven for a missing platform binary.
 $aapt = "$($tools.FullName)\aapt2.exe".Replace('\','/')
 [IO.File]::WriteAllLines("$env:GRADLE_USER_HOME\gradle.properties", @(
     'org.gradle.daemon=false'
@@ -103,8 +107,7 @@ $aapt = "$($tools.FullName)\aapt2.exe".Replace('\','/')
     "android.aapt2FromMavenOverride=$aapt"
 ), $utf8)
 
-# Windows NIO lists ancestors outside the authorized roots. Compile the
-# embedded resolver into private scratch with no project classpath.
+# The NIO resolver works around restricted ancestor enumeration.
 $version = Select-String -LiteralPath "$env:JAVA_HOME\release" -Pattern '^JAVA_VERSION="(\d+)' | Select-Object -First 1
 if ($version -and [int]$version.Matches[0].Groups[1].Value -ge 24) {
     $agentDir = Join-Path $env:HOME 'nio'
@@ -112,7 +115,6 @@ if ($version -and [int]$version.Matches[0].Groups[1].Value -ge 24) {
     [void][IO.Directory]::CreateDirectory($classes)
     [IO.File]::WriteAllText("$agentDir\MxcRealPath.java", $agentSource, $utf8)
     [IO.File]::WriteAllText("$agentDir\manifest", "Premain-Class: MxcRealPath`nCan-Retransform-Classes: true`n", $utf8)
-    # --release would open ct.sym via ZipFS before the resolver is loaded.
     & "$env:JAVA_HOME\bin\javac.exe" -proc:none -source 17 -target 17 '-Xlint:-options' -classpath $classes -d $classes "$agentDir\MxcRealPath.java"
     if ($LASTEXITCODE) { throw 'Could not compile the Java path resolver.' }
     & "$env:JAVA_HOME\bin\jar.exe" --create --file "$agentDir\realpath.jar" --manifest "$agentDir\manifest" -C $classes .

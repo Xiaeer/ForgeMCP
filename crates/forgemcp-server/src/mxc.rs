@@ -1,7 +1,7 @@
 //! Local, user-selected project policy. The helper is a sibling binary,
 //! never resolved through PATH or the registered project's working tree.
 use crate::project_registry::{
-    ProjectRecord, ProjectRegistry, ProjectRegistrySnapshot, ProjectShellState,
+    ProjectRecord, ProjectRegistry, ProjectRegistrySnapshot, ProjectShellState, ToolEnvironment,
     acquire_project_lease, paths_overlap,
 };
 use crate::root_authorization::authorize_real_directory;
@@ -92,6 +92,42 @@ fn short_shell_parent(data_root: &Path, local: &Path) -> Option<PathBuf> {
     Some(runtime_compatible_path(&canonical))
 }
 
+// Only active built-ins receive their selected tool data. Inactive choices stay
+// in the registry; custom scripts and legacy projects receive no binding map.
+fn active_tool_bindings(record: &ProjectRecord) -> Result<Option<String>> {
+    let Some(ToolEnvironment::BuiltIn(ids)) = &record.tool_environment else {
+        return Ok(None);
+    };
+    let mut selected = std::collections::BTreeMap::new();
+    let mut definitions = std::collections::BTreeMap::new();
+    for id in ids.split(',') {
+        if let Some(bindings) = record.environment_bindings.get(id) {
+            let mut bindings = bindings.clone();
+            for binding in bindings.values_mut() {
+                if let Some(path) = &mut binding.path {
+                    *path = runtime_compatible_path(path);
+                }
+            }
+            selected.insert(id, bindings);
+            definitions.insert(
+                id,
+                crate::project_registry::environments::binding_definition(id)?,
+            );
+        }
+    }
+    if selected.is_empty() {
+        return Ok(None);
+    }
+    let json = serde_json::to_string(&serde_json::json!({
+        "bindings": selected,
+        "definitions": definitions,
+    }))?;
+    if json.len() > 16 * 1024 {
+        bail!("Selected build environment data exceeds its size limit.");
+    }
+    Ok(Some(json))
+}
+
 pub(crate) fn configuration(
     data_root: &Path,
     record: &ProjectRecord,
@@ -124,6 +160,7 @@ pub(crate) fn configuration(
             .as_ref()
             .map(|setup| setup.script())
             .transpose()?,
+        tool_bindings: active_tool_bindings(record)?,
         tool_roots: {
             let project = record.clone();
             let data_root = data_root.to_owned();
@@ -364,6 +401,67 @@ pub(crate) async fn change_shell(
 #[cfg(test)]
 mod scratch_tests {
     use super::*;
+
+    #[test]
+    fn binding_data_includes_only_active_built_ins_and_catalog_dependencies() {
+        use crate::project_registry::{ProjectRootIdentity, ToolBinding};
+        use std::collections::BTreeMap;
+
+        let chosen_path = PathBuf::from("C:/synthetic/JBR '25 [tool]");
+        let mut record = ProjectRecord {
+            project_id: Uuid::nil(),
+            alias: "synthetic".into(),
+            project_root: PathBuf::new(),
+            root_identity: ProjectRootIdentity { device: 0, file: 0 },
+            state_root: PathBuf::new(),
+            git_available: false,
+            tool_roots: Vec::new(),
+            tool_environment: Some(ToolEnvironment::BuiltIn("android-gradle,node-npm".into())),
+            environment_bindings: BTreeMap::from([
+                (
+                    "android-gradle".into(),
+                    BTreeMap::from([(
+                        "jdk".into(),
+                        ToolBinding {
+                            path: Some(chosen_path.clone()),
+                            version: Some("25.0.1".into()),
+                        },
+                    )]),
+                ),
+                (
+                    "go".into(),
+                    BTreeMap::from([(
+                        "goroot".into(),
+                        ToolBinding {
+                            path: Some(PathBuf::from("C:/synthetic/Go")),
+                            version: None,
+                        },
+                    )]),
+                ),
+            ]),
+            excluded_tool_roots: Vec::new(),
+            auto_user_tools: false,
+            client_access: BTreeMap::new(),
+            shell_state: ProjectShellState::Ready,
+        };
+        let payload = active_tool_bindings(&record).unwrap().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(
+            value["bindings"]["android-gradle"]["jdk"]["path"],
+            serde_json::to_value(runtime_compatible_path(&chosen_path)).unwrap()
+        );
+        assert!(value["bindings"].get("go").is_none());
+        assert!(value["definitions"].get("node-npm").is_none());
+        assert_eq!(
+            value["definitions"]["android-gradle"]["jdk"]["markers"][0],
+            r"bin\java.exe"
+        );
+
+        record.tool_environment = Some(ToolEnvironment::BuiltIn("node-npm".into()));
+        assert!(active_tool_bindings(&record).unwrap().is_none());
+        record.tool_environment = Some(ToolEnvironment::PowerShell("Write-Output 1".into()));
+        assert!(active_tool_bindings(&record).unwrap().is_none());
+    }
 
     #[test]
     fn only_a_shorter_separate_local_temp_is_eligible() {

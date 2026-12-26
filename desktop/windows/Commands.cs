@@ -123,6 +123,8 @@ namespace ForgeDesktop
             else if (reason.Contains("application name")) hint = "仅输入程序名，例如 python.exe，不要包含命令参数或路径。";
             else if (reason.Contains("blocked directory")) hint = "请在「目录权限」中筛选「已禁止」，核对并解除相关禁用。";
             else if (reason.Contains("specific local tool")) hint = "请选择独立的本地程序安装目录，避开用户配置、密钥和整个 AppData。";
+            else if (reason.Contains("[MXC_DRIVE_ROOT_DENIED]"))
+                hint = "Windows 拒绝访问启动程序所在的磁盘根目录，MXC 未能启动。若正在沙箱内测试 ForgeMCP，请在沙箱外的普通 Windows 用户会话中重新检测。请勿授权整个磁盘。";
             else if (reason.Contains("0x80070002") || reason.Contains("ProcessContainer"))
                 hint = "请使用支持 MXC 的 Windows 普通用户会话。若当前在另一层沙箱中运行，请回到正常桌面会话重试。";
             else if (reason.Contains("already registered")) hint = "该目录或项目代号已经添加，请检查项目列表。";

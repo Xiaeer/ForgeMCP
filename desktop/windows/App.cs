@@ -456,7 +456,7 @@ namespace ForgeDesktop
             Show("ManageSheet", !adding);
             Text("SheetError","");
             Text("SheetTitle",title);
-            if (adding) ShowBuildChoices();
+            if (adding) ResetAddBuildChoices();
         }
 
         private void CloseSheet()

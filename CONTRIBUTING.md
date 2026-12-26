@@ -56,7 +56,22 @@ pwsh -NoProfile -File adapters/remote/test-remote-local.ps1 -WithMxc
 
 `-TestOnly` 仅在 `target/desktop` 生成测试构建及对应的 `.sha256` 校验文件，保留已有 `dist` 文件。实际 MXC 测试需要普通用户和支持该后端的 Windows，不能用宿主命令代替。使用 `-Benchmark -WithRust` 复测启动、PATH、大仓库和增量构建时，请与完整功能验收分开运行。
 
-`-PanelScratch` 使用 `-TestOnly -TestPanel` 生成的桌面测试程序。在深层登记目录下，先通过真实 MXC 的只读和写入型 Shell 验证深层工作目录中的子进程启动，再运行构建环境和托盘测试。全程沿用 Core 分配的临时目录，无需手动设置 `TEMP` 或新增目录授权。
+若 `forgemcp doctor` 返回 `MXC_DRIVE_ROOT_DENIED`，Windows 在启动前拒绝了对程序所在磁盘根目录的访问。在 ForgeMCP 的隔离命令中测试另一个 ForgeMCP 时，外层沙箱可能触发此限制。请在沙箱外的普通 Windows 用户会话中重跑 `doctor` 和原验收脚本，项目命令仍由 MXC 执行。不要授予磁盘根目录权限。
+
+`-ProjectBindings` 使用临时项目和两份合成 JDK，检查同一组授权下不同项目的 Wrapper 启动路径、Core 重启、撤权与版本重确认。合成 Wrapper 不证明真实 Gradle 编译。`-ViteFixture`、`-GoSdk`、`-RustFixture` 另覆盖实际可执行文件、缓存与显式选择。可单独运行：
+
+```powershell
+pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -ProjectBindings
+```
+
+可用 Windows PowerShell 5.1 和 PowerShell 7 分别运行以下合成测试，检查绑定数据、版本复核和各环境初始化。真实隔离效果仍需通过上述 MXC 用例验证。
+
+```powershell
+pwsh -NoProfile -File scripts/windows/acceptance/test-project-binding-helper.ps1
+pwsh -NoProfile -File scripts/windows/acceptance/test-project-bindings-profiles.ps1
+```
+
+`-PanelScratch` 使用 `-TestOnly -TestPanel` 生成的桌面测试程序。在深层登记目录下，先通过真实 MXC 的只读和写入型 Shell 验证深层工作目录中的子进程启动，再运行新建项目、管理项目绑定和托盘测试。全程沿用 Core 分配的临时目录，无需手动设置 `TEMP` 或新增目录授权。
 
 单独验证 Rust / Cargo 时，在临时目录下准备 `toolchain` 和 `registry`。前者为本仓库固定的 x64 MSVC 工具链副本（含 rustfmt 和 Clippy）。后者保留 Cargo 的目录布局，仅需 crates.io 的稀疏索引配置、`itoa` 索引记录和与本仓库锁文件校验值相符的 `itoa-1.0.18.crate`。用例在四个内置环境同时启用时验证缺包、只读授权、私有缓存、格式检查、编译、测试、Clippy、撤销和恢复。资源编译用例需要 Windows SDK 的 `rc.exe` 已在 MXC 的 PATH 中可用，验证 `RC_PATH` 自动发现、保留有效值、实际编译并链接资源，以及无资源编译器时构建普通程序。
 

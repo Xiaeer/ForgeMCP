@@ -11,7 +11,7 @@ pub(super) struct Definition {
     directories: &'static str,
     note: &'static str,
     confirmation: &'static str,
-    dependencies: &'static [Dependency],
+    pub(super) dependencies: &'static [Dependency],
     signals: &'static [&'static str],
     #[serde(skip)]
     pub script: &'static str,
@@ -20,13 +20,13 @@ pub(super) struct Definition {
 /// Only shipped definitions can suggest locations. Project markers are
 /// existence checks and never supply directory names for grants.
 #[derive(Serialize)]
-struct Dependency {
-    key: &'static str,
+pub(super) struct Dependency {
+    pub(super) key: &'static str,
     label: &'static str,
     hints: &'static [&'static str],
-    markers: &'static [&'static str],
+    pub(super) markers: &'static [&'static str],
     path_parent: Option<&'static str>,
-    grants: &'static [&'static str],
+    pub(super) grants: &'static [&'static str],
 }
 
 pub(super) const CATALOG: &[Definition] = &[
@@ -187,6 +187,30 @@ pub(super) const CATALOG: &[Definition] = &[
         script: include_str!("../../../../scripts/windows/environments/rust-cargo.ps1"),
     },
 ];
+
+pub(super) fn optional_binding(id: &str, key: &str) -> bool {
+    matches!((id, key), ("go", "gomodcache") | ("rust-cargo", "cargo"))
+}
+
+/// The helper receives the exact same shipped dependency data as local
+/// management. Only definitions for active, bound environments are sent.
+pub(crate) fn binding_definition(id: &str) -> Result<serde_json::Value> {
+    let dependencies = lookup(id)?
+        .dependencies
+        .iter()
+        .map(|dep| {
+            (
+                dep.key,
+                serde_json::json!({
+                    "markers": dep.markers,
+                    "grants": dep.grants,
+                    "optional": optional_binding(id, dep.key),
+                }),
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    Ok(serde_json::to_value(dependencies)?)
+}
 
 pub(super) fn compose(ids: &str) -> Result<String> {
     if !ids.contains(',') {
