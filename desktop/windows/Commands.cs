@@ -53,6 +53,16 @@ namespace ForgeDesktop
             return Run(install.Core, new[] {"--data-root", install.Data, "project"}.Concat(projectArguments).ToArray());
         }
 
+        internal static string ExecuteText(Installation install, string input, params string[] projectArguments)
+        {
+            install.CheckPackage(false);
+            var bytes=new UTF8Encoding(false,true).GetBytes(input);
+            if (bytes.Length>128*1024) throw new IOException("构建环境草稿过大。");
+            var info=StartInfo(install.Core,new[]{"--data-root",install.Data,"project"}.Concat(projectArguments).ToArray());
+            try { return RunWithInput(info,null,bytes); }
+            finally { Array.Clear(bytes,0,bytes.Length); }
+        }
+
         private static void WriteKey(Stream stream, SecureString key)
         {
             IntPtr pointer = Marshal.SecureStringToGlobalAllocUnicode(key);
@@ -76,7 +86,7 @@ namespace ForgeDesktop
             }
         }
 
-        internal static string RunWithInput(ProcessStartInfo info, SecureString key)
+        internal static string RunWithInput(ProcessStartInfo info, SecureString key, byte[] input = null)
         {
             using (var process = Process.Start(info))
             {
@@ -86,6 +96,11 @@ namespace ForgeDesktop
                     var output = process.StandardOutput.ReadToEndAsync();
                     var error = process.StandardError.ReadToEndAsync();
                     if (key != null) WriteKey(process.StandardInput.BaseStream, key);
+                    if (input != null)
+                    {
+                        process.StandardInput.BaseStream.Write(input, 0, input.Length);
+                        process.StandardInput.BaseStream.Flush();
+                    }
                     process.StandardInput.Close();
                     if (!process.WaitForExit(120000))
                         throw new TimeoutException("本地操作超过两分钟。请检查磁盘状态和项目大小。");
@@ -120,6 +135,10 @@ namespace ForgeDesktop
                 hint = "项目正在使用。请等待或取消任务，或断开占用项目的其他客户端，再重试。";
             else if (reason.Contains("identity changed") || reason.Contains("registration changed"))
                 hint = "项目身份已变化。请刷新项目列表，核对代号和完整路径后再操作。";
+            else if (reason.Contains("Build environment changed"))
+                hint = "构建环境已在其他位置更改。已保留最新配置，请重新核对。";
+            else if (reason.Contains("16 KiB"))
+                hint = "初始化脚本合计超过 16 KiB（含包装）。原配置未改变，请缩短脚本或减少启用的环境。";
             else if (reason.Contains("application name")) hint = "仅输入程序名，例如 python.exe，不要包含命令参数或路径。";
             else if (reason.Contains("blocked directory")) hint = "请在「目录权限」中筛选「已禁止」，核对并解除相关禁用。";
             else if (reason.Contains("specific local tool")) hint = "请选择独立的本地程序安装目录，避开用户配置、密钥和整个 AppData。";

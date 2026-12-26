@@ -940,8 +940,8 @@ namespace ForgeDesktop
             await ApplyToolChange(selected,"restore",pendingNode,"restored");
             click("EnvironmentTab");
             Check(environments.All(p=>EnvironmentChoice(p.id).IsChecked==true) && Button("SaveBuildChoices").IsEnabled &&
-                selected.toolRoots.Length==4 && !Button("ImportEnvironment").IsEnabled,
-                "restoring permission revalidates the unchanged draft without granting any dependency");
+                selected.toolRoots.Length==4 && Button("ImportEnvironment").IsEnabled,
+                "restoring permission revalidates the unchanged draft; P5 allows staging a script with the same draft");
             await ChangeAccessInView(save,"Accept");
             Check(selected.toolEnvironment=="android-gradle,node-npm,go,rust-cargo","all four saved together");
             var allRoots=selected.toolRoots.OrderBy(v=>v).ToArray();
@@ -990,17 +990,66 @@ namespace ForgeDesktop
                 selected.toolRoots.OrderBy(v=>v).SequenceEqual(allRoots),
                 "one save disables Rust and omits the Go cache while retaining all other selections and grants");
             string file = Path.Combine(lab,"环境 setup.ps1");
-            File.WriteAllText(file,"$env:FIXTURE='local'");
-            accessDialogChoice = "Accept";
-            try { await ReviewEnvironment(file); }
-            finally { accessDialogChoice = "Cancel"; }
-            Check(selected.toolEnvironment == "custom" && EnvironmentChoice("android-gradle").IsChecked==false &&
-                Find<TextBlock>("EnvironmentStatus").Text.Contains("自定义脚本"),"replace with custom snapshot");
-            await ChangeAccessInView(() => click("DisableEnvironment"),"Dismiss");
-            Check(selected.toolEnvironment == "custom","dismiss keeps custom environment");
-            await ChangeAccessInView(() => click("DisableEnvironment"),"Accept");
-            Check(selected.toolEnvironment == null && !Visible("DisableEnvironment") &&
-                Find<TextBlock>("ToolsMessage").Text.Contains("已停用"),"disable environment");
+            string originalScript="$env:FIXTURE='中文'; throw 'never execute during management'";
+            string selectedIds=selected.toolEnvironment;
+            File.WriteAllText(file,originalScript,new System.Text.UTF8Encoding(false));
+            await ReviewEnvironment(file);
+            Check(draftMode=="append" && draftScript==originalScript && selected.toolEnvironment==selectedIds &&
+                EnvironmentChoice("android-gradle").IsChecked==true && Button("ViewEnvironment").IsEnabled,
+                "new custom script defaults to append; import is only a draft");
+            await ChangeAccessInView(save,"Cancel");
+            Check(ReadEnvironmentDraft(selected).script==null,"cancel import confirmation retains saved state");
+            // A later source file edit cannot change the already reviewed draft.
+            File.WriteAllText(file,"throw 'source changed'");
+            await ChangeAccessInView(save,"Accept");
+            var custom=ReadEnvironmentDraft(selected);
+            Check(custom.mode=="append" && custom.script==originalScript && custom.ids==selectedIds &&
+                selected.toolEnvironment==selectedIds,"append preserves selected profiles and exact snapshot");
+            // A second local editor replaced the snapshot without changing
+            // the UUID or the visible list of active profiles.
+            custom.script="$env:FIXTURE='external edit'";
+            Commands.ExecuteText(install,json.Serialize(custom),"tools",selected.alias,"configure","--project-id",selected.projectId);
+            Find<ComboBox>("CustomEnvironmentMode").SelectedIndex=2;
+            await ChangeAccessInView(save,"Accept");
+            Check(draftMode=="append" && draftScript==custom.script && ReadEnvironmentDraft(selected).script==custom.script &&
+                Find<TextBlock>("ToolsMessage").Text.Contains("其他位置"),"stale draft cannot overwrite a newer script");
+            originalScript=custom.script;
+            Find<ComboBox>("CustomEnvironmentMode").SelectedIndex=2;
+            Check(!EnvironmentChoice("android-gradle").IsEnabled && EnvironmentChoice("android-gradle").IsChecked==true &&
+                Find<TextBlock>("ManageBuildPreview").Text.Contains("暂停"),"exclusive preview pauses checked profiles");
+            await ChangeAccessInView(save,"Dismiss");
+            Check(ReadEnvironmentDraft(selected).mode=="append","cancel exclusive preserves append");
+            await ChangeAccessInView(save,"Accept");
+            Check(selected.toolEnvironment=="custom" && ReadEnvironmentDraft(selected).ids==selectedIds &&
+                !EnvironmentChoice("android-gradle").IsEnabled,"exclusive saves paused selections");
+            draftProject=null; DisplayEnvironment();
+            Check(draftMode=="exclusive" && draftScript==originalScript && EnvironmentChoice("android-gradle").IsChecked==true,
+                "reopen restores exclusive mode and checked paused profiles");
+            await ReviewEnvironment("off");
+            Check(Find<TextBlock>("ManageBuildPreview").Text.Contains("恢复") && EnvironmentChoice("android-gradle").IsEnabled,
+                "disable preview restores suspended profiles");
+            await ChangeAccessInView(save,"Accept");
+            Check(ReadEnvironmentDraft(selected).mode=="off" && ReadEnvironmentDraft(selected).script==originalScript &&
+                selected.toolEnvironment==selectedIds && Button("ViewEnvironment").IsEnabled,
+                "disabled snapshot retained and built-ins restored");
+            // The user may explicitly import a different file, but a combined
+            // script exceeding the byte budget must not replace the saved one.
+            File.WriteAllText(file,"#"+new string('中',5460),new System.Text.UTF8Encoding(false));
+            await ReviewEnvironment(file);
+            await ChangeAccessInView(save,"Accept");
+            Check(ReadEnvironmentDraft(selected).script==originalScript && ReadEnvironmentDraft(selected).mode=="off",
+                "over-limit UTF-8 composition rejected atomically");
+            File.WriteAllText(file,"$env:FIXTURE='reimported'",new System.Text.UTF8Encoding(false));
+            await ReviewEnvironment(file);
+            await ChangeAccessInView(save,"Accept");
+            Check(ReadEnvironmentDraft(selected).mode=="append" && ReadEnvironmentDraft(selected).script=="$env:FIXTURE='reimported'",
+                "explicit reimport replaces snapshot without executing");
+            await ReviewEnvironment("off");
+            foreach (var profile in environments.Where(p=>EnvironmentChoice(p.id).IsChecked==true))
+                EnvironmentChoice(profile.id).IsChecked=false;
+            await ChangeAccessInView(save,"Accept");
+            Check(selected.toolEnvironment==null && ReadEnvironmentDraft(selected).script=="$env:FIXTURE='reimported'",
+                "all environments disabled; saved snapshot retained");
             string oldJdk = ReadProjectBindings(selected)["android-gradle"]["jdk"].path;
             string alternative = Path.Combine(root,"new-default-jdk");
             var jdk = Dependencies().Single(d => d.key == "jdk");

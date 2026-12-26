@@ -2205,21 +2205,29 @@
                   <Button x:Name="RefreshBuildPaths" Content="重新检测"/>
                 </WrapPanel>
                 <StackPanel x:Name="ManageBuildChoices" AutomationProperties.Name="项目构建环境"/>
-                <TextBlock x:Name="ManageBuildPreview" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,4,0,8"/>
+
+                <Border Style="{StaticResource Card}" Padding="20,17">
+                  <StackPanel>
+                    <TextBlock Text="自定义脚本" Style="{StaticResource H2}"/>
+                    <TextBlock x:Name="CustomEnvironmentStatus" Style="{StaticResource Caption}" Margin="0,5,0,0"/>
+                    <TextBlock Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,5,0,8" Text="仅写入型 Shell 运行已保存快照。追加模式在匹配的内置环境后执行；独占模式暂停内置环境。组合脚本（含包装）最多 16 KiB。"/>
+                    <ComboBox x:Name="CustomEnvironmentMode" SelectedIndex="0" Margin="0,0,0,8" AutomationProperties.Name="自定义脚本模式">
+                      <ComboBoxItem Content="停用（保留快照）"/>
+                      <ComboBoxItem Content="追加模式（推荐）"/>
+                      <ComboBoxItem Content="独占模式"/>
+                    </ComboBox>
+                    <WrapPanel>
+                      <Button x:Name="ImportEnvironment" Content="导入脚本…" Margin="0,0,8,0"/>
+                      <Button x:Name="ViewEnvironment" Content="查看脚本"/>
+                    </WrapPanel>
+                  </StackPanel>
+                </Border>
+                <TextBlock x:Name="ManageBuildPreview" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,8,0,8"/>
                 <WrapPanel Margin="0,4,0,16">
                   <Button x:Name="SaveBuildChoices" Style="{StaticResource Primary}" Content="保存配置" Margin="0,0,8,0"/>
                   <Button x:Name="CancelBuildChoices" Content="放弃更改" Margin="0,0,8,0"/>
                   <Button x:Name="EnvironmentDirectories" Content="查看目录权限"/>
                 </WrapPanel>
-                <Border Style="{StaticResource Card}" Padding="20,17">
-                  <DockPanel>
-                    <Button x:Name="ImportEnvironment" DockPanel.Dock="Right" Content="导入脚本…" Margin="16,0,0,0" VerticalAlignment="Center"/>
-                    <StackPanel>
-                      <TextBlock Text="自定义脚本" Style="{StaticResource H2}"/>
-                      <TextBlock Style="{StaticResource Caption}" Margin="0,5,0,0" Text="选择已审核的 PowerShell 脚本（UTF-8，最多 16 KiB）。每次写入型命令前在沙箱内运行。脚本修改后需重新导入。"/>
-                    </StackPanel>
-                  </DockPanel>
-                </Border>
               </StackPanel>
             </ScrollViewer>
             <DockPanel x:Name="DirectoryPage" Visibility="Collapsed">

@@ -32,10 +32,42 @@ const MAX_BINDING_BYTES: usize = 8 * 1024;
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ToolEnvironment {
+    // Preserve legacy snapshots without rewriting or changing their mode.
     PowerShell(String),
-    // Preserve the original bare string ID and the tagged power-shell snapshot.
+    Custom(CustomEnvironment),
+    // Preserve the original bare string ID.
     #[serde(untagged)]
     BuiltIn(String),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum ScriptMode {
+    Off,
+    Append,
+    Exclusive,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CustomEnvironment {
+    ids: String,
+    mode: ScriptMode,
+    script: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EnvironmentDraft {
+    // A local editor may stay open while another one saves a new snapshot.
+    // Directory-only edits deliberately do not invalidate this draft.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision: Option<String>,
+    ids: String,
+    mode: ScriptMode,
+    script: Option<String>,
+    #[serde(default)]
+    bindings: EnvironmentBindings,
 }
 
 impl ToolEnvironment {
@@ -43,6 +75,32 @@ impl ToolEnvironment {
         match self {
             Self::BuiltIn(ids) => environments::compose(ids),
             Self::PowerShell(script) => Ok(script.clone()),
+            Self::Custom(custom) => {
+                validate_snapshot(&custom.script)?;
+                match custom.mode {
+                    ScriptMode::Off if custom.ids.is_empty() => Ok(String::new()),
+                    ScriptMode::Off => environments::compose(&custom.ids),
+                    ScriptMode::Append => environments::compose_custom(&custom.ids, &custom.script),
+                    ScriptMode::Exclusive => {
+                        if !custom.ids.is_empty() {
+                            environments::validate_ids(&custom.ids)?;
+                        }
+                        environments::compose_custom("", &custom.script)
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn active_ids(&self) -> Option<&str> {
+        match self {
+            Self::BuiltIn(ids) => Some(ids),
+            Self::Custom(custom)
+                if custom.mode != ScriptMode::Exclusive && !custom.ids.is_empty() =>
+            {
+                Some(&custom.ids)
+            }
+            _ => None,
         }
     }
 
@@ -50,10 +108,35 @@ impl ToolEnvironment {
         match self {
             Self::BuiltIn(id) => id,
             Self::PowerShell(_) => "custom",
+            Self::Custom(custom) => {
+                self.active_ids()
+                    .unwrap_or(if custom.mode == ScriptMode::Off {
+                        ""
+                    } else {
+                        "custom"
+                    })
+            }
         }
     }
 
-    fn import(path: &Path) -> Result<Self> {
+    fn draft(&self) -> EnvironmentDraft {
+        let (ids, mode, script) = match self {
+            Self::BuiltIn(ids) => (ids.clone(), ScriptMode::Off, None),
+            Self::PowerShell(script) => {
+                (String::new(), ScriptMode::Exclusive, Some(script.clone()))
+            }
+            Self::Custom(custom) => (custom.ids.clone(), custom.mode, Some(custom.script.clone())),
+        };
+        EnvironmentDraft {
+            revision: None,
+            ids,
+            mode,
+            script,
+            bindings: BTreeMap::new(),
+        }
+    }
+
+    fn import(path: &Path) -> Result<String> {
         if !path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("ps1"))
@@ -68,9 +151,111 @@ impl ToolEnvironment {
         let mut script = String::new();
         file.take(MAX_SETUP_BYTES as u64 + 1)
             .read_to_string(&mut script)?;
-        Ok(Self::PowerShell(
-            script.trim_start_matches('\u{feff}').to_owned(),
-        ))
+        let script = script.trim_start_matches('\u{feff}').to_owned();
+        validate_snapshot(&script)?;
+        Ok(script)
+    }
+}
+
+fn validate_snapshot(script: &str) -> Result<()> {
+    if script.trim().is_empty() || script.contains('\0') || script.len() > MAX_SETUP_BYTES {
+        bail!("Expected a nonempty UTF-8 setup snapshot up to 16 KiB.");
+    }
+    Ok(())
+}
+
+impl EnvironmentDraft {
+    fn read(reader: impl Read) -> Result<Self> {
+        // .NET Framework can write a UTF-8 BOM when opening the redirected
+        // stdin stream. Only consume the transport prefix, never script bytes.
+        let mut bytes = Vec::new();
+        reader.take(128 * 1024 + 4).read_to_end(&mut bytes)?;
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+        if bytes.len() > 128 * 1024 {
+            bail!("Environment draft exceeds its input size limit.");
+        }
+        let input: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|_| anyhow::anyhow!("Invalid environment draft JSON."))?;
+        if input.get("script").is_none() {
+            bail!("Supply a setup snapshot or explicitly specify null.");
+        }
+        let mut draft = Self::deserialize(&input)
+            .map_err(|_| anyhow::anyhow!("Invalid environment draft fields."))?;
+        if !draft.bindings.is_empty() {
+            draft.bindings = parse_bindings(&serde_json::to_string(&input["bindings"])?)?;
+        }
+        Ok(draft)
+    }
+
+    fn revision(project: &ProjectRecord) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let bytes =
+            serde_json::to_vec(&(&project.tool_environment, &project.environment_bindings))?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+
+    fn stored(project: &ProjectRecord) -> Self {
+        project
+            .tool_environment
+            .as_ref()
+            .map(ToolEnvironment::draft)
+            .unwrap_or(Self {
+                revision: None,
+                ids: String::new(),
+                mode: ScriptMode::Off,
+                script: None,
+                bindings: BTreeMap::new(),
+            })
+    }
+
+    fn selection(&self) -> Result<Option<ToolEnvironment>> {
+        let selected = match &self.script {
+            Some(script) => Some(ToolEnvironment::Custom(CustomEnvironment {
+                ids: self.ids.clone(),
+                mode: self.mode,
+                script: script.clone(),
+            })),
+            None if self.mode != ScriptMode::Off => bail!("Import a setup snapshot first."),
+            None if self.ids.is_empty() => None,
+            None => Some(ToolEnvironment::BuiltIn(self.ids.clone())),
+        };
+        if let Some(setup) = &selected
+            && setup.script()?.len() > MAX_SETUP_BYTES
+        {
+            bail!(
+                "Combined tool environment exceeds the 16 KiB UTF-8 limit (including step wrappers)."
+            );
+        }
+        Ok(selected)
+    }
+
+    fn apply(
+        self,
+        project: &mut ProjectRecord,
+        environment: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        // Calculate the whole composition before making any changes, and
+        // publish the resulting selection and grants in the same registry write.
+        if let Some(revision) = &self.revision
+            && *revision != Self::revision(project)?
+        {
+            bail!("Build environment changed. Review the latest configuration before saving.");
+        }
+        let selection = self.selection()?;
+        if self.ids.is_empty() {
+            if !self.bindings.is_empty() {
+                bail!("Cannot bind an inactive build environment.");
+            }
+        } else if !self.bindings.is_empty() {
+            PreparedEnvironment {
+                ids: self.ids,
+                roots: Vec::new(),
+                bindings: self.bindings,
+            }
+            .apply_bindings(project, environment)?;
+        }
+        project.tool_environment = selection;
+        Ok(())
     }
 }
 
@@ -512,7 +697,7 @@ impl ProjectRegistry {
     ) -> Result<ProjectRecord> {
         self.require_no_broker_operation()?;
         let record = self.find(alias)?;
-        if matches!(
+        let grants_or_enables = matches!(
             action,
             ToolChange::Add
                 | ToolChange::Restore
@@ -520,10 +705,13 @@ impl ProjectRegistry {
                 | ToolChange::Environment(_)
                 | ToolChange::Prepare(_)
                 | ToolChange::ImportEnvironment
-        ) && matches!(
-            record.shell_state,
-            ProjectShellState::Quarantined | ProjectShellState::Pending
-        ) {
+        ) || matches!(&action, ToolChange::Configure(draft) if draft.mode != ScriptMode::Off || !draft.ids.is_empty() || !draft.bindings.is_empty());
+        if grants_or_enables
+            && matches!(
+                record.shell_state,
+                ProjectShellState::Quarantined | ProjectShellState::Pending
+            )
+        {
             bail!("Verify or disable the project sandbox before granting tool access.");
         }
         let id = record.project_id;
@@ -579,12 +767,29 @@ impl ProjectRegistry {
             }
             ToolChange::Automatic(enabled) => project.auto_user_tools = enabled,
             ToolChange::Environment(id) => {
-                project.tool_environment = Some(ToolEnvironment::BuiltIn(id.to_owned()))
+                let mut draft = EnvironmentDraft::stored(project);
+                draft.ids = id.to_owned();
+                draft.mode = ScriptMode::Off;
+                draft.apply(project, environment)?;
             }
             ToolChange::ImportEnvironment => {
-                project.tool_environment = Some(ToolEnvironment::import(path)?)
+                let mut draft = EnvironmentDraft::stored(project);
+                let mode = if draft.script.is_some() && draft.mode == ScriptMode::Exclusive {
+                    ScriptMode::Exclusive
+                } else {
+                    ScriptMode::Append
+                };
+                draft.script = Some(ToolEnvironment::import(path)?);
+                draft.mode = mode;
+                draft.apply(project, environment)?;
             }
-            ToolChange::ClearEnvironment => project.tool_environment = None,
+            ToolChange::Configure(draft) => draft.apply(project, environment)?,
+            ToolChange::ClearEnvironment => {
+                let mut draft = EnvironmentDraft::stored(project);
+                draft.ids.clear();
+                draft.mode = ScriptMode::Off;
+                draft.apply(project, environment)?;
+            }
         }
         let updated = project.clone();
         increment_generation(&mut next)?;
@@ -887,6 +1092,23 @@ impl PreparedEnvironment {
         project: &mut ProjectRecord,
         environment: &BTreeMap<String, String>,
     ) -> Result<()> {
+        let mut draft = EnvironmentDraft::stored(project);
+        // Older local prepare/bind commands select built-ins; preserve snapshots.
+        if draft.mode == ScriptMode::Exclusive {
+            draft.mode = ScriptMode::Off;
+        }
+        draft.ids = self.ids.clone();
+        let selection = draft.selection()?;
+        self.apply_bindings(project, environment)?;
+        project.tool_environment = selection;
+        Ok(())
+    }
+
+    fn apply_bindings(
+        self,
+        project: &mut ProjectRecord,
+        environment: &BTreeMap<String, String>,
+    ) -> Result<()> {
         for root in self.roots {
             if !root.is_absolute() {
                 bail!("Expected an absolute tool directory.");
@@ -967,7 +1189,6 @@ impl PreparedEnvironment {
         if serde_json::to_vec(&project.environment_bindings)?.len() > MAX_BINDING_BYTES {
             bail!("Selected tool bindings exceed the maximum size.");
         }
-        project.tool_environment = Some(ToolEnvironment::BuiltIn(self.ids));
         Ok(())
     }
 }
@@ -977,6 +1198,7 @@ enum ToolChange {
     Prepare(PreparedEnvironment),
     Environment(&'static str),
     ImportEnvironment,
+    Configure(EnvironmentDraft),
     ClearEnvironment,
     Add,
     Remove,
@@ -1023,6 +1245,12 @@ enum ProjectCliCommand {
     Bindings {
         alias: String,
     },
+    EnvironmentDraft {
+        alias: String,
+    },
+    ConfigureEnvironment {
+        alias: String,
+    },
     Remove {
         alias: String,
         confirmed: bool,
@@ -1061,14 +1289,20 @@ pub async fn run_project_cli(arguments: &[String]) -> Result<()> {
     let mut registry = ProjectRegistry::open(&data_root)?;
 
     if expected_id.is_none()
-        && (matches!(&parsed.command, ProjectCliCommand::Bindings { .. })
-            || matches!(&parsed.command, ProjectCliCommand::Tools { action: ToolChange::Prepare(setup), .. } if !setup.bindings.is_empty()))
+        && (matches!(
+            &parsed.command,
+            ProjectCliCommand::Bindings { .. }
+                | ProjectCliCommand::EnvironmentDraft { .. }
+                | ProjectCliCommand::ConfigureEnvironment { .. }
+        ) || matches!(&parsed.command, ProjectCliCommand::Tools { action: ToolChange::Prepare(setup), .. } if !setup.bindings.is_empty()))
     {
         bail!("Explicit bindings require --project-id.");
     }
     if let Some(id) = expected_id {
         let alias = match &parsed.command {
             ProjectCliCommand::Bindings { alias }
+            | ProjectCliCommand::EnvironmentDraft { alias }
+            | ProjectCliCommand::ConfigureEnvironment { alias }
             | ProjectCliCommand::Tools { alias, .. }
             | ProjectCliCommand::Shell { alias, .. }
             | ProjectCliCommand::Remove { alias, .. }
@@ -1167,7 +1401,7 @@ pub async fn run_project_cli(arguments: &[String]) -> Result<()> {
                         "shellState": project.shell_state,
                         "projectId": project.project_id,
                         "toolRoots": tools,
-                        "toolEnvironment": project.tool_environment.as_ref().map(ToolEnvironment::name),
+                        "toolEnvironment": project.tool_environment.as_ref().map(ToolEnvironment::name).filter(|name| !name.is_empty()),
                         "excludedToolRoots": project.excluded_tool_roots.iter().map(|p| crate::mxc::runtime_compatible_path(p)).collect::<Vec<_>>(),
                         "clientAccess": project.client_access,
                         "autoUserTools": project.auto_user_tools
@@ -1209,6 +1443,24 @@ pub async fn run_project_cli(arguments: &[String]) -> Result<()> {
                 }
             }
             println!("{}", serde_json::to_string(&bindings)?);
+        }
+        ProjectCliCommand::EnvironmentDraft { alias } => {
+            // Local management only; do not place snapshot content in project listings.
+            let project = registry.find(&alias)?;
+            let mut draft = EnvironmentDraft::stored(project);
+            draft.revision = Some(EnvironmentDraft::revision(project)?);
+            println!("{}", serde_json::to_string(&draft)?);
+        }
+        ProjectCliCommand::ConfigureEnvironment { alias } => {
+            // A reviewed UTF-8 snapshot is input data, never an executable command
+            // or a CLI argument. Bounded JSON permits escaped characters.
+            let draft = EnvironmentDraft::read(std::io::stdin().lock())?;
+            print_record(&registry.change_tool_root(
+                &alias,
+                Path::new("configure"),
+                ToolChange::Configure(draft),
+                &environment,
+            )?);
         }
         ProjectCliCommand::Remove { alias, confirmed } => {
             if !confirmed {
@@ -1338,6 +1590,8 @@ fn parse_project_cli(arguments: &[String]) -> Result<ProjectCli> {
             let args = &arguments[index + 2..];
             match (arguments[index + 1].as_str(), args) {
                 ("bindings", []) => ProjectCliCommand::Bindings { alias },
+                ("environment", []) => ProjectCliCommand::EnvironmentDraft { alias },
+                ("configure", []) => ProjectCliCommand::ConfigureEnvironment { alias },
                 ("bind", [ids, json]) => ProjectCliCommand::Tools {
                     alias,
                     path: PathBuf::from("bind"),
@@ -1525,7 +1779,9 @@ fn print_record(record: &ProjectRecord) {
     println!("StateRoot:   {}", record.state_root.display());
     println!("Git:         {}", record.git_available);
     println!("Shell:       {}", record.shell_state.as_str());
-    if let Some(setup) = &record.tool_environment {
+    if let Some(setup) = &record.tool_environment
+        && !setup.name().is_empty()
+    {
         println!("Environment: {}", setup.name());
     }
     for (client, mode) in &record.client_access {
@@ -1622,8 +1878,13 @@ fn validate_document(document: &RegistryDocument, data_root: &Path) -> Result<()
         }
         if let Some(setup) = &project.tool_environment {
             let script = setup.script()?;
-            if script.trim().is_empty() || script.contains('\0') || script.len() > MAX_SETUP_BYTES {
-                bail!("Invalid project tool environment.");
+            if script.contains('\0')
+                || script.len() > MAX_SETUP_BYTES
+                || script.trim().is_empty()
+                    && !matches!(setup, ToolEnvironment::Custom(custom)
+                    if custom.mode == ScriptMode::Off && custom.ids.is_empty())
+            {
+                bail!("Invalid combined project tool environment (16 KiB UTF-8 limit).");
             }
         }
         if normalize_project_alias(&project.alias)? != project.alias {
@@ -2268,7 +2529,9 @@ mod tests {
             let saved = serde_json::json!(env.id);
             let selected: ToolEnvironment = serde_json::from_value(saved.clone()).unwrap();
             assert_eq!(serde_json::to_value(&selected).unwrap(), saved);
-            assert_eq!(selected.script().unwrap(), env.script);
+            let script = selected.script().unwrap();
+            assert!(script.contains(env.script));
+            assert!(script.contains(&format!("ForgeMCP setup {}", env.id)));
             assert!(matches!(parse(env.id).unwrap(), ProjectCliCommand::Tools {
                 action: ToolChange::Environment(id), ..
             } if id == env.id));
@@ -2337,9 +2600,10 @@ mod tests {
         let mut registry = ProjectRegistry::open(&data).unwrap();
         let record = registry.find("app").unwrap();
         assert_eq!(
-            record.tool_environment.as_ref().unwrap().script().unwrap(),
-            "$env:BUILD='local'"
+            EnvironmentDraft::stored(record).script.as_deref(),
+            Some("$env:BUILD='local'")
         );
+        assert_eq!(EnvironmentDraft::stored(record).mode, ScriptMode::Append);
         assert!(record.tool_roots.is_empty());
         registry
             .change_tool_root(
@@ -2349,10 +2613,10 @@ mod tests {
                 &env,
             )
             .unwrap();
-        assert_eq!(
-            registry.find("app").unwrap().tool_environment,
-            Some(ToolEnvironment::BuiltIn("android-gradle".to_owned()))
-        );
+        let stored = EnvironmentDraft::stored(registry.find("app").unwrap());
+        assert_eq!(stored.ids, "android-gradle");
+        assert_eq!(stored.mode, ScriptMode::Off);
+        assert_eq!(stored.script.as_deref(), Some("$env:BUILD='local'"));
         drop(registry);
         let mut registry = ProjectRegistry::open(&data).unwrap();
         let before = registry.find("app").unwrap().clone();
@@ -2374,7 +2638,281 @@ mod tests {
         let restored = registry
             .change_tool_root("app", Path::new("off"), ToolChange::ClearEnvironment, &env)
             .unwrap();
-        assert_eq!(restored, old);
+        assert_eq!(restored.tool_environment.as_ref().unwrap().name(), "");
+        assert!(
+            restored
+                .tool_environment
+                .as_ref()
+                .unwrap()
+                .script()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            EnvironmentDraft::stored(&restored).script.as_deref(),
+            Some("$env:BUILD='local'")
+        );
+        let mut without_snapshot = restored;
+        without_snapshot.tool_environment = None;
+        assert_eq!(without_snapshot, old);
+    }
+
+    #[test]
+    fn p5_desktop_input_accepts_utf8_with_or_without_bom() {
+        let json = r#"{"ids":"go","mode":"append","script":"$env:LANG='中文'","bindings":{}}"#;
+        let draft = EnvironmentDraft::read(json.as_bytes()).unwrap();
+        assert_eq!(draft.script.as_deref(), Some("$env:LANG='中文'"));
+        assert_eq!(
+            EnvironmentDraft::read(format!("\u{feff}{json}").as_bytes()).unwrap(),
+            draft
+        );
+        assert!(EnvironmentDraft::read(&br#"{"ids":"","mode":"off"}"#[..]).is_err());
+        assert!(
+            EnvironmentDraft::read(format!("{json}{}", " ".repeat(128 * 1024)).as_bytes()).is_err()
+        );
+    }
+
+    #[test]
+    fn p5_snapshot_modes_are_atomic_and_utf8_bounded() {
+        let tree = TestTree::new();
+        let data = tree.data_root();
+        let app = tree.project("app");
+        let env = empty_environment();
+        let mut registry = ProjectRegistry::open(&data).unwrap();
+        registry.add(&app, Some("app"), false, &env).unwrap();
+
+        let apply = |registry: &mut ProjectRegistry, draft: EnvironmentDraft| {
+            registry.change_tool_root(
+                "app",
+                Path::new("configure"),
+                ToolChange::Configure(draft),
+                &env,
+            )
+        };
+        let mut draft = EnvironmentDraft {
+            revision: None,
+            ids: "node-npm,go".into(),
+            mode: ScriptMode::Append,
+            script: Some("$env:FIXTURE='中文'".into()),
+            bindings: BTreeMap::new(),
+        };
+        let original = apply(&mut registry, draft.clone()).unwrap();
+        let setup = original.tool_environment.as_ref().unwrap();
+        assert_eq!(setup.active_ids(), Some("node-npm,go"));
+        let script = setup.script().unwrap();
+        assert!(
+            script.find("ForgeMCP setup node-npm").unwrap()
+                < script.find("ForgeMCP setup go").unwrap()
+        );
+        assert!(
+            script.find("ForgeMCP setup go").unwrap()
+                < script.find("ForgeMCP setup custom").unwrap()
+        );
+        assert_eq!(script.matches("$env:FIXTURE=").count(), 1);
+
+        let mut stale = draft.clone();
+        stale.revision = Some(EnvironmentDraft::revision(&original).unwrap());
+        draft.mode = ScriptMode::Exclusive;
+        let exclusive = apply(&mut registry, draft.clone()).unwrap();
+        assert!(apply(&mut registry, stale).is_err());
+        assert_eq!(registry.find("app").unwrap(), &exclusive);
+        assert_eq!(
+            exclusive.tool_environment.as_ref().unwrap().active_ids(),
+            None
+        );
+        assert!(
+            !exclusive
+                .tool_environment
+                .as_ref()
+                .unwrap()
+                .script()
+                .unwrap()
+                .contains("ForgeMCP setup go")
+        );
+        assert_eq!(EnvironmentDraft::stored(&exclusive), draft);
+
+        drop(registry);
+        let mut registry = ProjectRegistry::open(&data).unwrap();
+        draft.mode = ScriptMode::Off;
+        let disabled = apply(&mut registry, draft.clone()).unwrap();
+        assert_eq!(
+            disabled.tool_environment.as_ref().unwrap().active_ids(),
+            Some("node-npm,go")
+        );
+        assert_eq!(EnvironmentDraft::stored(&disabled), draft);
+        assert!(
+            !disabled
+                .tool_environment
+                .as_ref()
+                .unwrap()
+                .script()
+                .unwrap()
+                .contains("$env:FIXTURE=")
+        );
+
+        draft.mode = ScriptMode::Append;
+        let restored = apply(&mut registry, draft.clone()).unwrap();
+        assert_eq!(restored, original);
+        draft.script = Some("中".repeat(MAX_SETUP_BYTES / 3)); // body fits, combination does not
+        assert!(apply(&mut registry, draft.clone()).is_err());
+        assert_eq!(registry.find("app").unwrap(), &original);
+
+        draft.ids.clear();
+        draft.mode = ScriptMode::Exclusive;
+        let overhead = environments::compose_custom("", "#").unwrap().len() - 1;
+        let budget = MAX_SETUP_BYTES - overhead;
+        let exact = format!(
+            "#{}{}",
+            "中".repeat((budget - 1) / 3),
+            "x".repeat((budget - 1) % 3)
+        );
+        assert_eq!(exact.len(), budget);
+        draft.script = Some(exact.clone());
+        let boundary = apply(&mut registry, draft.clone()).unwrap();
+        assert_eq!(
+            boundary
+                .tool_environment
+                .as_ref()
+                .unwrap()
+                .script()
+                .unwrap()
+                .len(),
+            MAX_SETUP_BYTES
+        );
+        draft.script = Some(exact + "x");
+        assert!(apply(&mut registry, draft).is_err());
+        assert_eq!(registry.find("app").unwrap(), &boundary);
+    }
+
+    #[test]
+    fn p5_legacy_snapshot_is_exclusive_without_rewriting() {
+        let old = serde_json::json!({"power-shell":"$env:FIXTURE='legacy'"});
+        let setup: ToolEnvironment = serde_json::from_value(old.clone()).unwrap();
+        let draft = setup.draft();
+        assert_eq!(draft.ids, "");
+        assert_eq!(draft.mode, ScriptMode::Exclusive);
+        assert_eq!(draft.script.as_deref(), Some("$env:FIXTURE='legacy'"));
+        assert_eq!(setup.active_ids(), None);
+        assert_eq!(serde_json::to_value(setup).unwrap(), old);
+        for args in [
+            ["project", "tools", "app", "environment"],
+            ["project", "tools", "app", "configure"],
+        ] {
+            assert!(parse_project_cli(&args.map(str::to_owned)).is_ok());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn p5_combined_powershell_steps_run_once_and_stop_on_error() {
+        use std::process::Command;
+        let tree = TestTree::new();
+        let mixed = tree.project("mixed");
+        let empty = tree.project("empty");
+        fs::write(mixed.join("package.json"), "{}").unwrap();
+        fs::write(mixed.join("go.mod"), "module test").unwrap();
+        let node = tree.root.join("node");
+        let npm = tree.root.join("npm");
+        let go = tree.root.join("go");
+        fs::create_dir_all(&node).unwrap();
+        fs::write(node.join("node.exe"), "fixture").unwrap();
+        fs::write(node.join("npm.cmd"), "fixture").unwrap();
+        fs::create_dir_all(npm.join("_cacache")).unwrap();
+        synthetic_go(&go, "go1.26.0");
+        let home = tree.root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let roots = serde_json::to_string(&[node.clone(), npm.clone(), go.clone()]).unwrap();
+        let limited = serde_json::to_string(std::slice::from_ref(&go)).unwrap();
+        let node_only = serde_json::to_string(&[&node, &npm]).unwrap();
+
+        // Mirrors the launcher's scope and error semantics, but does not
+        // claim to test MXC. Only synthetic markers are used.
+        let runner = |ids: &str, snapshot: &str, cwd: &Path, tool_roots: &str| {
+            let composed = environments::compose_custom(ids, snapshot).unwrap();
+            Command::new("pwsh")
+                .args(["-NoProfile","-NonInteractive","-Command",
+                    "$ErrorActionPreference='Stop'; function Get-ForgeBinding($id) { return $null }; & ([ScriptBlock]::Create($env:FIXTURE_SETUP)); Write-Output 'USER'"])
+                .current_dir(cwd)
+                .env("FIXTURE_SETUP",composed)
+                .env("FORGEMCP_TOOL_ROOTS",tool_roots)
+                .env("FORGEMCP_TOOL_HOME",&home)
+                .env("FIXTURE_GO",&go)
+                .env("FIXTURE_NODE",&node)
+                .env("HOME",&home)
+                .env_remove("GOROOT")
+                .env_remove("npm_config_offline")
+                .output().unwrap()
+        };
+        let snapshot = "if ($env:npm_config_offline -ne 'true' -or $env:GOROOT -ne $env:FIXTURE_GO -or $env:PATH.Split(';')[0] -ne (Join-Path $env:FIXTURE_GO 'bin')) { throw 'order' }; Write-Output CUSTOM";
+        let output = runner("node-npm,go", snapshot, &mixed, &roots);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let lines = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(lines.lines().collect::<Vec<_>>(), ["CUSTOM", "USER"]);
+        let reverse = runner(
+            "go,node-npm",
+            "if ($env:PATH.Split(';')[0] -ne $env:FIXTURE_NODE) {throw 'order'}; Write-Output CUSTOM",
+            &mixed,
+            &roots,
+        );
+        assert!(
+            reverse.status.success(),
+            "{}",
+            String::from_utf8_lossy(&reverse.stderr)
+        );
+        let none = "if ($env:GOROOT -or $env:npm_config_offline) {throw 'unexpected profile'}; Write-Output CUSTOM";
+        for (ids, cwd) in [("node-npm,go", empty.as_path()), ("", mixed.as_path())] {
+            let output = runner(ids, none, cwd, &roots);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .collect::<Vec<_>>(),
+                ["CUSTOM", "USER"]
+            );
+        }
+        for (grants, failed_step) in [(&limited, "node-npm"), (&node_only, "go")] {
+            let output = runner("node-npm,go", "Write-Output CUSTOM", &mixed, grants);
+            assert!(!output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains(&format!("ForgeMCP setup {failed_step}"))
+            );
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("CUSTOM"));
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("USER"));
+        }
+        for script in [
+            "throw 'custom failure'",
+            "private_marker {",
+            "cmd.exe /d /c exit 7",
+        ] {
+            let output = runner("", script, &empty, &roots);
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("ForgeMCP setup custom"));
+            assert!(!String::from_utf8_lossy(&output.stderr).contains("private_marker"));
+            assert!(!String::from_utf8_lossy(&output.stdout).contains("USER"));
+        }
+        // A literal here-string inside the imported script must not close
+        // the outer data boundary. This exercises the encoded fallback.
+        let output = runner("", "Write-Output @'\nCUSTOM\n'@", &empty, &roots);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            ["CUSTOM", "USER"]
+        );
     }
 
     #[test]

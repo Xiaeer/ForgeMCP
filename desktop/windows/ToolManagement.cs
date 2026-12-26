@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Text;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -20,6 +22,15 @@ namespace ForgeDesktop
         public string confirmation { get; set; }
         public BuildDependency[] dependencies { get; set; }
         public string[] signals { get; set; }
+    }
+
+    internal sealed class EnvironmentDraft
+    {
+        public string revision { get; set; }
+        public string ids { get; set; }
+        public string mode { get; set; }
+        public string script { get; set; }
+        public Dictionary<string,Dictionary<string,ToolBinding>> bindings { get; set; }
     }
 
     internal sealed partial class AppWindow
@@ -56,6 +67,14 @@ namespace ForgeDesktop
             Click("DirectoriesTab", () => SelectToolPage(true));
             Click("EnvironmentTab", () => SelectToolPage(false,true));
             ClickAsync("DisableEnvironment", () => ReviewEnvironment("off"));
+            Click("ViewEnvironment",ViewEnvironment);
+            Find<ComboBox>("CustomEnvironmentMode").SelectionChanged += delegate {
+                if (renderingCustom || draftProject!=selected || draftScript==null) return;
+                int index=Find<ComboBox>("CustomEnvironmentMode").SelectedIndex;
+                if (index<0) return;
+                draftMode=CustomModes[index];
+                DisplayEnvironment();
+            };
             ClickAsync("SaveBuildChoices",SaveEnvironmentDraft);
             Click("CancelBuildChoices",() => { draftProject=null; DisplayEnvironment(); });
             Click("EnvironmentDirectories",() => SelectToolPage(true));
@@ -156,6 +175,7 @@ namespace ForgeDesktop
         private void ClearTools()
         {
             draftProject = null;
+            draftScript = draftOriginalScript = draftRevision = null;
             reportLoaded = false;
             toolRows = new ToolRow[0];
             toolDirectories = new ToolDirectory[0];
@@ -220,26 +240,29 @@ namespace ForgeDesktop
 
         private void DisplayEnvironment()
         {
-            bool custom = selected.toolEnvironment == "custom";
             bool canSet = !scanning && (selected.Enabled || selected.Disabled);
             Text("EnvironmentStatus","当前构建环境 · " + EnvironmentName(selected));
             Text("EnvironmentHint",scanning ? "正在检查项目工具，完成后即可更改环境。" :
                 !canSet ? "请返回项目管理重新验证 Shell；也可取消全部勾选以停用构建环境。" :
                 selected.Disabled ? "可以先保存环境。启用项目 Shell 后生效。" :
                 "仅影响此项目的写入型 Shell。只读命令和受控 Git 保持不变。");
-            Show("DisableEnvironment",custom);
-            Button("DisableEnvironment").IsEnabled = !scanning;
             var rows = Find<StackPanel>("ManageBuildChoices");
             rows.Children.Clear();
             try
             {
-                if (!Object.ReferenceEquals(selected,draftProject) || draftOriginalIds != selected.toolEnvironment)
+                if (!Object.ReferenceEquals(selected,draftProject) || draftOriginalName != selected.toolEnvironment)
                 {
                     // Do not reuse another project's draft, even for a reused alias.
+                    var saved=ReadEnvironmentDraft(selected);
                     draftSaved=ReadProjectBindings(selected);
                     draftProject=selected;
-                    draftOriginalIds=selected.toolEnvironment;
-                    draftEnabled=new HashSet<string>((draftOriginalIds??"").Split(',').Where(id=>id!="" && id!="custom"));
+                    draftOriginalName=selected.toolEnvironment;
+                    draftRevision=saved.revision;
+                    draftOriginalIds=saved.ids;
+                    draftOriginalMode=draftMode=saved.mode;
+                    draftOriginalScript=draftScript=saved.script;
+                    draftEnabled=new HashSet<string>((draftOriginalIds??"").Split(',').Where(id=>id!=""));
+
                     draftPicks.Clear();
                     draftConfigured.Clear();
                 }
@@ -247,7 +270,7 @@ namespace ForgeDesktop
                 foreach (var p in environments)
                 {
                     var profile=p;
-                    bool active = ActiveProfile(selected,profile);
+                    bool active = SavedProfile(profile);
                     bool legacy = active && !draftSaved.ContainsKey(profile.id) && !draftConfigured.Contains(profile.id);
                     Func<Dictionary<string,ToolBinding>> get = () => {
                         Dictionary<string,ToolBinding> picks;
@@ -261,28 +284,74 @@ namespace ForgeDesktop
                             FillMissingDefaults(profile,picks,inventory);
                         return picks;
                     };
-                    AppendEnvironmentRow(rows,profile,draftEnabled.Contains(profile.id),canSet || (!scanning && active),
+                    AppendEnvironmentRow(rows,profile,draftEnabled.Contains(profile.id),draftMode!="exclusive" && (canSet || (!scanning && active)),
                         false,get,on=>{if(on)draftEnabled.Add(profile.id);else draftEnabled.Remove(profile.id);},
                         picks=>{draftConfigured.Add(profile.id); draftPicks[profile.id]=picks;},selected,RefreshEnvironmentPreview,
                         legacy ? PlanBuild(profile,inventory,selected) : null,canSet);
                 }
+                RefreshCustomControls();
                 RefreshEnvironmentPreview();
             }
             catch (Exception error) {
                 draftProject=null;
+                draftScript=draftOriginalScript=draftRevision=null;
+                Text("CustomEnvironmentStatus","无法读取脚本状态");
+                Show("DisableEnvironment",false);
                 rows.Children.Clear();
                 Button("SaveBuildChoices").IsEnabled=false;
                 Button("ApplyLatestBuildPaths").IsEnabled=false;
                 Button("CancelBuildChoices").IsEnabled=false;
                 Button("ImportEnvironment").IsEnabled=false;
+                Button("ViewEnvironment").IsEnabled=false;
+                Button("DisableEnvironment").IsEnabled=false;
+                Find<ComboBox>("CustomEnvironmentMode").IsEnabled=false;
                 Text("ManageBuildPreview","");
                 Text("EnvironmentHint","无法读取项目工具选择："+error.Message);
             }
-            Button("ImportEnvironment").Content = custom ? "重新导入…" : "导入脚本…";
         }
 
         private Project draftProject;
-        private string draftOriginalIds;
+        private string draftOriginalIds,draftOriginalName,draftOriginalMode,draftOriginalScript,draftMode,draftScript,draftRevision;
+        private bool renderingCustom;
+        private static readonly string[] CustomModes = {"off","append","exclusive"};
+
+        private EnvironmentDraft ReadEnvironmentDraft(Project project)
+        {
+#if PANEL_TEST
+            if (Object.ReferenceEquals(project,previewBindingProject))
+                return new EnvironmentDraft { ids=project.toolEnvironment??"",mode="off" };
+#endif
+            return json.Deserialize<EnvironmentDraft>(Commands.Execute(install,"tools",project.alias,
+                "environment","--project-id",project.projectId));
+        }
+
+        private bool SavedProfile(EnvironmentDefinition profile)
+        {
+            return (draftOriginalIds??"").Split(',').Contains(profile.id);
+        }
+
+        private static string ModeName(string mode)
+        {
+            return mode=="exclusive" ? "独占模式" : mode=="append" ? "追加模式" : "停用";
+        }
+
+        private void RefreshCustomControls()
+        {
+            renderingCustom=true;
+            try {
+                Find<ComboBox>("CustomEnvironmentMode").SelectedIndex=Array.IndexOf(CustomModes,draftMode);
+                string status=draftScript==null ? "尚未导入脚本" :
+                    ModeName(draftMode)+" · UTF-8 快照 "+Encoding.UTF8.GetByteCount(draftScript)+" 字节";
+                Text("CustomEnvironmentStatus",status);
+                Button("ImportEnvironment").Content=draftScript==null ? "导入脚本…" : "重新导入…";
+                Button("ViewEnvironment").IsEnabled=draftScript!=null;
+                Show("DisableEnvironment",draftScript!=null && draftMode!="off");
+                string current=selected.toolEnvironment=="custom" ? "自定义脚本" : EnvironmentName(selected);
+                if (draftOriginalMode!="off")
+                    current+=(selected.toolEnvironment=="custom" ? "" : " + 自定义脚本")+"（"+ModeName(draftOriginalMode)+"）";
+                Text("EnvironmentStatus","当前构建环境 · "+current);
+            } finally {renderingCustom=false;}
+        }
         private HashSet<string> draftEnabled;
         private Dictionary<string,Dictionary<string,ToolBinding>> draftSaved;
         private readonly Dictionary<string,Dictionary<string,ToolBinding>> draftPicks=new Dictionary<string,Dictionary<string,ToolBinding>>();
@@ -299,11 +368,17 @@ namespace ForgeDesktop
         {
             var plan=new BuildPlan();
             updates=new Dictionary<string,Dictionary<string,ToolBinding>>();
-            if (draftOriginalIds=="custom" && draftEnabled.Count!=0)
-                plan.Lines.Add("将替换当前独占自定义脚本。");
+            if (draftOriginalScript!=draftScript)
+                plan.Lines.Add("保存 "+(draftOriginalScript==null?"新导入":"重新导入")+"的 UTF-8 脚本快照（"+Encoding.UTF8.GetByteCount(draftScript)+" 字节）；不会执行脚本。");
+            if (draftOriginalMode!=draftMode) {
+                plan.Lines.Add("自定义脚本："+ModeName(draftOriginalMode)+" → "+ModeName(draftMode));
+                var rows=environments.Where(p=>draftEnabled.Contains(p.id)).Select(p=>p.title).ToArray();
+                if (rows.Length!=0 && (draftMode=="exclusive" || draftOriginalMode=="exclusive"))
+                    plan.Lines.Add((draftMode=="exclusive"?"暂停":"恢复")+"内置环境："+String.Join("、",rows)+"（保留选择和目录授权）");
+            }
             foreach (var profile in environments)
             {
-                bool before=ActiveProfile(selected,profile),after=draftEnabled.Contains(profile.id);
+                bool before=SavedProfile(profile),after=draftEnabled.Contains(profile.id);
                 if (before && !after) plan.Lines.Add("停用 "+profile.title+"：保留工具选择、目录权限及项目数据。");
                 if (!after || (before && !draftConfigured.Contains(profile.id))) continue;
                 var picks=draftPicks[profile.id];
@@ -317,7 +392,7 @@ namespace ForgeDesktop
                     bool repair=next.path!=null && dep.grants.Any(c=>BindingGrantState(dep,next.path,c,selected)=="待授权");
                     if (!before || !BindingEqual(old,next) || repair) changed.Add(dep.key,next);
                 }
-                if (!before) plan.Lines.Add("启用 "+profile.title);
+                if (!before) plan.Lines.Add((draftMode=="exclusive" ? "保存选择并暂停 " : "启用 ")+profile.title);
                 if (changed.Count==0) continue;
                 updates.Add(profile.id,changed);
                 var detail=PlanBoundBuild(profile,changed,selected,changed.Keys);
@@ -338,13 +413,17 @@ namespace ForgeDesktop
             var plan=EnvironmentChanges(out updates);
             bool dirty=plan.Lines.Count!=0;
             bool editable=selected.Enabled || selected.Disabled;
-            bool clearOnly=draftEnabled.Count==0 && updates.Count==0;
-            Text("ManageBuildPreview",dirty ? "待保存更改：\n"+plan.Preview : "未修改。勾选或取消勾选可独立启停；保存前不会改变权限。");
+            bool clearOnly=draftEnabled.Count==0 && updates.Count==0 && draftMode=="off";
+            Text("ManageBuildPreview",dirty ? "待保存更改：\n"+plan.Preview : draftMode=="exclusive" ?
+                "独占模式下已勾选的内置环境暂停。改为追加模式或停用脚本可恢复。" :
+                "未修改。勾选或取消勾选可独立启停，保存前不会改变权限。");
             Button("SaveBuildChoices").IsEnabled=dirty && !plan.Incomplete && !scanning && (editable || clearOnly);
             Button("CancelBuildChoices").IsEnabled=dirty && !scanning;
-            Button("ApplyLatestBuildPaths").IsEnabled=!dirty && editable && !scanning && draftEnabled.Count!=0;
-            Button("ImportEnvironment").IsEnabled=!dirty && editable && !scanning;
-            Button("DisableEnvironment").IsEnabled=!dirty && !scanning;
+            Button("ApplyLatestBuildPaths").IsEnabled=!dirty && editable && !scanning && draftEnabled.Count!=0 && draftMode!="exclusive";
+            Button("ImportEnvironment").IsEnabled=editable && !scanning;
+            Button("DisableEnvironment").IsEnabled=!scanning;
+            // A pending/quarantined project can disable a script, but cannot enable it.
+            Find<ComboBox>("CustomEnvironmentMode").IsEnabled=draftScript!=null && editable && !scanning;
         }
 
         private async Task SaveEnvironmentDraft()
@@ -356,6 +435,8 @@ namespace ForgeDesktop
             if (plan.Incomplete || plan.Lines.Count==0) {RefreshEnvironmentPreview(); return;}
             string ids=DraftIds();
             string message="请核对启停、工具及新增的只读授权。未列出的选择与已有权限保留。";
+            if (draftMode!="off" && (draftOriginalMode!=draftMode || draftOriginalScript!=draftScript))
+                message+="\n每次写入型 Shell 都会运行此脚本，即使没有匹配的内置环境。请先查看并确认脚本可信且不含凭据。";
             if (plan.Grants.Count>0)
                 message+="\n授权后项目命令可读取所列新增目录及其子目录中的所有文件。请避开密钥和无关的私有依赖。";
             var dialog=CreateDialog(window,"保存项目构建环境？",message,
@@ -366,12 +447,26 @@ namespace ForgeDesktop
             bool accepted=dialog.ShowDialog()==true;
 #endif
             if (!accepted || selected!=project || project!=draftProject || busy || scanning || !Visible("EnvironmentPage")) return;
-            if (updates.Count!=0) {await SaveProjectBindings(project,ids,updates);return;}
-            bool saved=await Change("正在保存构建环境…",alias=>Commands.Execute(install,"tools",alias,ids.Length==0 ? "env" : "prepare",
-                ids.Length==0 ? "off" : ids,"--project-id",project.projectId));
+            foreach (var pair in updates) {
+                var profile=environments.Single(p=>p.id==pair.Key);
+                if (PlanBoundBuild(profile,pair.Value,project,onlyKeys:pair.Value.Keys).Incomplete) {
+                    Notify("项目选择在确认期间发生变化，请重新核对。",true);return;
+                }
+            }
+            var request=new EnvironmentDraft {revision=draftRevision,ids=ids,mode=draftMode,script=draftScript,bindings=updates};
+            bool saved=await Change("正在保存构建环境…",alias=>Commands.ExecuteText(install,json.Serialize(request),
+                "tools",alias,"configure","--project-id",project.projectId));
             if (selected==null || selected.projectId!=project.projectId) return;
+            // Reload from the registry even on failure; no partial changes.
             DisplayEnvironment();
-            if (saved) Notify((selected.toolEnvironment??"")==ids ? "已保存构建环境，原工具选择、权限和调试密钥均保留。" : "未能确认保存结果，请重新打开项目核对。",(selected.toolEnvironment??"")!=ids);
+            if (saved) {
+                var actual=ReadEnvironmentDraft(selected);
+                var bindings=ReadProjectBindings(selected);
+                bool matched=actual.ids==request.ids && actual.mode==request.mode && actual.script==request.script &&
+                    updates.All(group=>bindings.ContainsKey(group.Key) && group.Value.All(dep=>
+                        bindings[group.Key].ContainsKey(dep.Key) && BindingEqual(bindings[group.Key][dep.Key],dep.Value)));
+                Notify(matched?"已保存构建环境，原工具选择、权限和调试密钥均保留。":"未能确认保存结果，请重新打开项目核对。",!matched);
+            }
         }
 
         private async Task ImportEnvironment()
@@ -383,27 +478,46 @@ namespace ForgeDesktop
             if (picker.ShowDialog(window) == true) await ReviewEnvironment(picker.FileName);
         }
 
-        // P4 leaves the existing custom snapshot exclusive. Its import or
-        // removal is a separate, explicitly confirmed operation (not P5).
-        private async Task ReviewEnvironment(string value)
+        // The source is read only at import. The draft preserves those exact
+        // bytes and is committed only by the common Save configuration action.
+        private Task ReviewEnvironment(string value)
         {
-            var project=selected;
-            if (project==null || busy || scanning || !Visible("EnvironmentPage") || !Visible("ToolsPage") || Button("CancelBuildChoices").IsEnabled) return;
-            bool off=value=="off";
-            string message=off ? "后续命令将不再加载此脚本。已保存的工具数据和调试密钥会保留。" :
-                "将保存脚本当前内容。仅写入型命令在沙箱中执行此脚本，请确认来源可信。当前环境「"+EnvironmentName(project)+"」将被替换。";
-            var dialog=CreateDialog(window,off?"停用自定义脚本？":"导入独占构建环境脚本？",message,off?"停用脚本":"确认导入",
-                project,off?"当前环境":"脚本文件",off?EnvironmentName(project):value,symbol:"Terminal");
-#if PANEL_TEST
-            bool accepted=ExerciseAccessDialog(dialog);
-#else
-            bool accepted=dialog.ShowDialog()==true;
-#endif
-            if (!accepted || selected!=project || busy || scanning || !Visible("ToolsPage") || !Visible("EnvironmentPage")) return;
-            bool saved=await Change("正在保存构建环境…",alias=>Commands.Execute(install,"tools",alias,"env",value,"--project-id",project.projectId));
-            if (selected==null || selected.projectId!=project.projectId) return;
-            DisplayEnvironment();
-            if (saved) Notify(selected.toolEnvironment!=(off?null:"custom")?"未能确认保存结果。" : off?"已停用自定义脚本。":"已保存独占自定义脚本。",selected.toolEnvironment!=(off?null:"custom"));
+            if (selected==null || selected!=draftProject || busy || scanning ||
+                !Visible("EnvironmentPage") || !Visible("ToolsPage")) return Task.CompletedTask;
+            if (value=="off") {
+                draftMode="off";
+                DisplayEnvironment();
+                return Task.CompletedTask;
+            }
+            if (!selected.Enabled && !selected.Disabled) return Task.CompletedTask;
+            try {
+                if (!String.Equals(Path.GetExtension(value),".ps1",StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("请选择 UTF-8 PowerShell 脚本（.ps1）。");
+                if ((File.GetAttributes(value)&FileAttributes.ReparsePoint)!=0)
+                    throw new IOException("请选择普通脚本文件，不要选择链接。");
+                string snapshot;
+                using (var input=new FileStream(value,FileMode.Open,FileAccess.Read,FileShare.Read)) {
+                    if (input.Length>16384) throw new IOException("脚本不能超过 16 KiB。");
+                    var bytes=new byte[16385];
+                    int count=0,read;
+                    while (count<bytes.Length && (read=input.Read(bytes,count,bytes.Length-count))!=0) count+=read;
+                    if (count>16384) throw new IOException("脚本不能超过 16 KiB。");
+                    snapshot=new UTF8Encoding(false,true).GetString(bytes,0,count).TrimStart('\uFEFF');
+                }
+                if (String.IsNullOrWhiteSpace(snapshot) || snapshot.Contains("\0"))
+                    throw new IOException("脚本为空或含有无效字符。");
+                draftScript=snapshot;
+                if (draftMode=="off") draftMode="append";
+                DisplayEnvironment();
+            } catch (Exception error) { Notify("无法导入脚本："+error.Message,true); }
+            return Task.CompletedTask;
+        }
+
+        private void ViewEnvironment()
+        {
+            if (draftProject!=selected || draftScript==null) return;
+            CreateDialog(window,"查看 UTF-8 脚本快照","仅查看，不会运行。源文件修改后需要重新导入。",
+                null,selected,"脚本内容",draftScript,cancel:"关闭",symbol:"Terminal").ShowDialog();
         }
 
         private void DisplayDirectories(ToolReport report, bool keepScroll = false, ToolDirectory[] prepared = null)
@@ -719,7 +833,7 @@ namespace ForgeDesktop
             if (selected == null || selected.projectId != project.projectId) return;
             // Change reloads the Project instance. A directory-only edit in
             // this drawer should revalidate the draft, not discard it.
-            if (project == draftProject && selected.toolEnvironment == draftOriginalIds)
+            if (project == draftProject && selected.toolEnvironment == draftOriginalName)
                 draftProject = selected;
             SelectToolPage(Visible("DirectoryPage"));
             if (!changed)

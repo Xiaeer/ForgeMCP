@@ -2,7 +2,7 @@
 # A private release snapshot and synthetic projects only. No deployment,
 # elevation, product state, ACL updates, external network or Tunnel connection.
 [CmdletBinding()]
-param([switch]$DoctorOnly, [switch]$WithRust, [switch]$RepositoryCheck, [switch]$Benchmark, [switch]$PanelScratch, [switch]$ProjectBindings, [switch]$MultiEnvironment,
+param([switch]$DoctorOnly, [switch]$WithRust, [switch]$RepositoryCheck, [switch]$Benchmark, [switch]$PanelScratch, [switch]$ProjectBindings, [switch]$MultiEnvironment, [switch]$CustomScriptModes,
       [string]$ViteFixture, [string]$GoSdk, [string]$RustFixture,
       [string]$GradleDistribution, [string]$JbrSdk, [string]$AndroidSdk, [string]$AndroidMaven)
 
@@ -531,6 +531,115 @@ Write-Output 'isolated'
   Write-Host 'PASS tool environment isolation, local snapshot and revocation'
 }
 
+
+function Set-FixtureScript($Project, $Ids, $Mode, $Snapshot) {
+  $draft=@{ids=$Ids;mode=$Mode;script=$Snapshot;bindings=@{}} | ConvertTo-Json -Depth 10 -Compress
+  $previous=$OutputEncoding
+  try {
+    $OutputEncoding=$utf8
+    $null=$draft | & $controller --data-root $data project tools $Project.alias configure --project-id $Project.projectId
+    if ($LASTEXITCODE -ne 0) { throw 'Fixture script configuration save failed' }
+  } finally { $OutputEncoding=$previous }
+}
+
+function Test-CustomScriptModes {
+  $node=Join-Path $lab 'P5 node'
+  $npm=Join-Path $lab 'P5 npm'
+  $go=Join-Path $lab 'P5 go'
+  foreach ($dir in $node,"$npm\_cacache","$go\bin","$go\src\runtime","$go\pkg\tool","$repo\mixed","$repo\docs") {
+    [void][IO.Directory]::CreateDirectory($dir)
+  }
+  foreach ($file in "$node\node.exe","$node\npm.cmd","$go\bin\go.exe","$repo\mixed\package.json","$repo\mixed\go.mod") {
+    [IO.File]::WriteAllText($file,'fixture')
+  }
+  [IO.File]::WriteAllText("$go\VERSION",'go1.26.0')
+  $ids='node-npm,go'
+  Set-FixtureBinding 'alpha' $ids @{
+    'node-npm'=@{node=@{path=$node};npm=@{path=$npm}}
+    'go'=@{goroot=@{path=$go;version='go1.26.0'};gomodcache=@{path=$null}}
+  }
+  $project=Invoke-ProjectCommand @('list','--json') | ConvertFrom-Json | Where-Object alias -eq 'alpha'
+  $grants=@($project.toolRoots | Sort-Object) -join '|'
+  $snapshot=@'
+Add-Content -LiteralPath '.p5-log' -Value 'custom'
+$env:P5_FIXTURE = 'custom'
+if ($env:npm_config_offline -eq 'true' -and $env:GOROOT) {
+    $env:P5_FIXTURE = 'both'
+    if ($env:PATH.Split(';')[0] -ne (Join-Path $env:GOROOT 'bin')) { throw 'wrong stored order' }
+}
+'@
+  $file=Join-Path $lab 'reviewed.ps1'
+  [IO.File]::WriteAllText($file,$snapshot,$utf8)
+  $null=Invoke-ProjectCommand @('tools','alpha','env',$file,'--project-id',$project.projectId)
+  [IO.File]::WriteAllText($file,"throw 'source edits must not execute'",$utf8)
+  function Read-P5 {
+    Invoke-ProjectCommand @('tools','alpha','environment','--project-id',$project.projectId) | ConvertFrom-Json
+  }
+  function Set-P5($mode,$script) {
+    Set-FixtureScript $project $ids $mode $script
+  }
+  $saved=Read-P5
+  Assert-Acceptance ($saved.mode -eq 'append' -and $saved.script -ceq $snapshot -and $saved.ids -eq $ids) 'default append, exact snapshot'
+  $listing=Invoke-ProjectCommand @('list','--json') | Out-String
+  Assert-Acceptance (!$listing.Contains('P5_FIXTURE') -and !$listing.Contains('.p5-log')) 'ordinary listing does not disclose snapshot'
+  Assert-Acceptance (!(Test-Path "$repo\.p5-log")) 'local import and view did not run script'
+  $null=Invoke-ProjectCommand @('shell','alpha','enable')
+  Assert-Acceptance (!(Test-Path "$repo\.p5-log")) 'local health check does not run script'
+  $probe='if ($init -or $customSetup -or $env:FORGEMCP_TOOL_SETUP) { exit 8 }; if ($env:P5_FIXTURE) { Write-Output $env:P5_FIXTURE } else { Write-Output off }; Add-Content -LiteralPath .p5-log -Value user'
+  function P5-Probe($cwd,$expect,$count) {
+    $path="$repo\$cwd\.p5-log"
+    if (Test-Path $path) { Remove-Item -LiteralPath $path }
+    $result=Invoke-AcceptanceShell -Cwd $cwd -Write -Command $probe
+    Assert-ExitSuccess $result "P5 $expect at $cwd"
+    Assert-Acceptance ($result.stdout.Trim() -eq $expect) "P5 $expect received"
+    $records=@(Get-Content -LiteralPath $path)
+    Assert-Acceptance ($records.Count -eq $count -and $records[-1] -eq 'user' -and ($count -eq 1 -or $records[0] -eq 'custom')) 'custom runs exactly once before user'
+  }
+  try {
+    Start-AcceptanceCore
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Cwd mixed -Command 'if ($env:P5_FIXTURE) { exit 7 }') 'read shell excludes setup'
+    $null=Invoke-AcceptanceTool 'git_status'
+    Assert-Acceptance (!(Test-Path "$repo\mixed\.p5-log") -and !(Test-Path "$repo\.p5-log")) 'read and controlled Git no side effects'
+    P5-Probe mixed both 2; P5-Probe docs custom 2
+    Stop-AcceptanceCore
+    Set-P5 exclusive $snapshot
+    Assert-Acceptance ((Read-P5).ids -eq $ids) 'paused ids retained'
+    Start-AcceptanceCore
+    P5-Probe mixed custom 2
+    Stop-AcceptanceCore
+    Set-P5 off $snapshot
+    Assert-Acceptance ((Read-P5).script -ceq $snapshot) 'disable retains snapshot'
+    Start-AcceptanceCore
+    P5-Probe mixed off 1
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Cwd mixed -Write -Command 'if (!$env:GOROOT -or $env:npm_config_offline -ne "true") { exit 9 }') 'disabled script restores builtins'
+    Stop-AcceptanceCore
+    Set-P5 append $snapshot
+    Start-AcceptanceCore
+    P5-Probe mixed both 2
+    Stop-AcceptanceCore
+    $after=Invoke-ProjectCommand @('list','--json') | ConvertFrom-Json | Where-Object alias -eq 'alpha'
+    Assert-Acceptance ((@($after.toolRoots | Sort-Object) -join '|') -eq $grants) 'mode changes preserve grants'
+    foreach ($invalid in 'throw "synthetic custom failure"','cmd.exe /d /c exit 7','private_marker {') {
+      Set-P5 exclusive $invalid
+      Start-AcceptanceCore
+      $result=Invoke-AcceptanceShell -Write -Command 'Set-Content should-not-run-p5.txt bad'
+      Assert-Acceptance ($result.exitCode -ne 0 -and $result.stderr -match 'ForgeMCP setup custom' -and
+        $result.stderr -notmatch 'private_marker' -and !(Test-Path "$repo\should-not-run-p5.txt")) 'custom failure prevents user command'
+      Stop-AcceptanceCore
+    }
+    Set-P5 append $snapshot
+    Start-AcceptanceCore
+    P5-Probe mixed both 2
+    Stop-AcceptanceCore
+    $null=Invoke-ProjectCommand @('tools','alpha','remove',$node)
+    Start-AcceptanceCore
+    Remove-Item -LiteralPath "$repo\mixed\.p5-log" -ErrorAction SilentlyContinue
+    $result=Invoke-AcceptanceShell -Cwd mixed -Write -Command $probe
+    Assert-Acceptance ($result.exitCode -ne 0 -and $result.stderr -match 'ForgeMCP setup node-npm' -and !(Test-Path "$repo\mixed\.p5-log")) 'builtin failure prevents custom and command'
+  } finally { Stop-AcceptanceCore }
+  Write-Host 'PASS P5 append and exclusive, exact local snapshot, single execution, mode restore, no read/Git/health side effects, fail closed'
+}
+
 function Test-BuildProfiles {
   # Use file markers only. No installed IDE, package manager or cache.
   $fixture = Join-Path $lab 'profile inputs'
@@ -731,6 +840,16 @@ function Test-MultiEnvironment {
     Assert-Acceptance ($key.stdout.Trim() -eq 'ByJbEA==') 'same private key marker after restart and re-enable'
     $after=P4-Project
     Assert-Acceptance ((@($after.toolRoots | Sort-Object) -join '|') -eq $grants) 'restore does not grant anything extra'
+    [IO.File]::WriteAllText("$repo\mixed\Cargo.toml",'marker')
+    $snapshot=@'
+if (!$env:JAVA_HOME -or !$env:npm_config_cache -or !$env:GOROOT -or !$env:CARGO_HOME) { throw 'missing profile' }
+$env:P5_ALL += '追加'
+'@
+    Set-FixtureScript $after $after.toolEnvironment append $snapshot
+    $result=Invoke-AcceptanceShell -Cwd mixed -Write -Command 'Write-Output $env:P5_ALL'
+    Assert-ExitSuccess $result 'all four profiles with custom step'
+    Assert-Acceptance ($result.stdout.Trim() -ceq '追加') 'one UTF-8 snapshot after all four profiles'
+    Write-Host 'PASS P5 custom step after all four matching built-ins'
   } finally { Stop-AcceptanceCore }
   Write-Host 'PASS four cwd profiles, mixed and unmatched markers, independent disable/restart/restore, exact JBR, grants and private key bytes'
 }
@@ -810,22 +929,21 @@ if ($compiler.Source -ne $env:RC_PATH) { throw 'RC_PATH does not match the selec
     # Exercise the same setup inside MXC with an explicit override and with
     # the SDK removed from PATH. Never modify the host's compiler settings.
     $profileText = [IO.File]::ReadAllText("$PSScriptRoot\..\environments\rust-cargo.ps1")
-    $setup = Join-Path $lab 'rust-rc.ps1'
+    # This snapshot includes the full Rust profile. Avoid initializing it twice.
+    $project=Invoke-ProjectCommand @('list','--json') | ConvertFrom-Json | Where-Object alias -eq 'alpha'
     $preset = @'
 $compiler = (Get-Command rc.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $env:RC_PATH = [IO.Path]::GetDirectoryName($compiler) + '\.\rc.exe'
 '@
-    [IO.File]::WriteAllText($setup,$preset + [Environment]::NewLine + $profileText)
-    $null = Invoke-ProjectCommand @('tools','alpha','env',$setup)
+    Set-FixtureScript $project $ids exclusive ($preset + [Environment]::NewLine + $profileText)
     Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Command 'if ($env:RC_PATH -notlike "*\.\rc.exe") { exit 9 }') 'preserve explicit RC_PATH'
     $noRc = @'
 $env:PATH = ($env:PATH.Split(';') | Where-Object { ![IO.File]::Exists("$_\rc.exe") }) -join ';'
 $env:RC_PATH = "$env:HOME\missing\rc.exe"
 '@
-    [IO.File]::WriteAllText($setup,$noRc + [Environment]::NewLine + $profileText)
-    $null = Invoke-ProjectCommand @('tools','alpha','env',$setup)
+    Set-FixtureScript $project $ids exclusive ($noRc + [Environment]::NewLine + $profileText)
     Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Timeout 90 -Command 'if ($env:RC_PATH) { exit 10 }; cargo build --locked') 'ordinary Rust build without rc.exe'
-    $null = Invoke-ProjectCommand @('tools','alpha','prepare',$ids)
+    Set-FixtureScript $project $ids off ($noRc + [Environment]::NewLine + $profileText)
     # Like mxc-sdk, pass RC_PATH directly to Command without a registry lookup.
     [IO.File]::WriteAllText("$repo\resources\fixture.rc",'1 RCDATA { 42 }' + [Environment]::NewLine)
     [IO.File]::WriteAllText("$repo\resources\build.rs",@'
@@ -1413,6 +1531,10 @@ try {
   Write-Host 'PASS redirect rejected before registering any project'
   $null = Invoke-ProjectCommand @('add',$repo,'--alias','alpha','--enable-shell')
   $null = Invoke-ProjectCommand @('add',$other,'--alias','beta')
+  if ($CustomScriptModes) {
+    Test-CustomScriptModes
+    return
+  }
   if ($MultiEnvironment) {
     Test-MultiEnvironment
     return

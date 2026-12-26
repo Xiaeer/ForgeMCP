@@ -79,12 +79,7 @@ pub(super) const CATALOG: &[Definition] = &[
         directories: r"JDK 根目录、Android SDK 根目录，以及 Gradle 用户目录下的 wrapper\dists 和 caches。已授权整个 Gradle 用户目录时无需重复添加。",
         note: "项目单独保存调试密钥，签名可能与旧 APK 不同。无需授权个人 .android 目录。",
         confirmation: "写入型 Shell 使用已授权的工具离线构建。JDK 24 及以上会加载临时 Java agent 处理路径解析，不修改已安装的 JDK。项目独立的调试密钥可能与原有 APK 的签名不同。",
-        script: concat!(
-            "$agentSource = @'\n",
-            include_str!("../../../../scripts/windows/environments/MxcRealPath.java"),
-            "\n'@\n",
-            include_str!("../../../../scripts/windows/environments/android-gradle.ps1")
-        ),
+        script: include_str!("../../../../scripts/windows/environments/android-gradle.ps1"),
     },
     Definition {
         id: "node-npm",
@@ -212,23 +207,83 @@ pub(crate) fn binding_definition(id: &str) -> Result<serde_json::Value> {
     Ok(serde_json::to_value(dependencies)?)
 }
 
-pub(super) fn compose(ids: &str) -> Result<String> {
-    if !ids.contains(',') {
-        return Ok(lookup(ids)?.script.to_owned());
-    }
+pub(super) fn validate_ids(ids: &str) -> Result<()> {
     let mut seen = std::collections::BTreeSet::new();
-    let mut script = String::new();
     for id in ids.split(',') {
-        let definition = lookup(id)?;
+        lookup(id)?;
         if !seen.insert(id) {
             bail!("Duplicate build environment.");
         }
-        // A profile that doesn't apply to this cwd can return independently.
-        script.push_str("& {\n");
-        script.push_str(definition.script);
-        script.push_str("\n}\n");
     }
-    Ok(script)
+    Ok(())
+}
+
+// Check $? inside the invoked script block. A successful invocation itself
+// resets $? even when the final native process failed. A profile may return
+// early when it does not apply to this cwd.
+const CHECK_STEP: &str = "if (!$?) { throw 'Initialization failed' }";
+
+pub(super) fn compose(ids: &str) -> Result<String> {
+    validate_ids(ids)?;
+    let mut result = String::new();
+    for id in ids.split(',') {
+        result.push_str("try { & {\n");
+        if id == "android-gradle" {
+            // Leave room for a custom step even with all four profiles.
+            // Only this shipped Java file (no text blocks) is compacted.
+            // Keep line breaks and never transform PowerShell or user text.
+            const AGENT: &str =
+                include_str!("../../../../scripts/windows/environments/MxcRealPath.java");
+            result.push_str("$agentSource = @'\n");
+            for line in AGENT.lines().map(str::trim) {
+                if !line.is_empty() && !line.starts_with("//") {
+                    result.push_str(line);
+                    result.push('\n');
+                }
+            }
+            result.push_str("'@\n");
+        }
+        result.push_str(lookup(id)?.script);
+        result.push('\n');
+        result.push_str(CHECK_STEP);
+        result.push_str("\n} } catch { throw \"ForgeMCP setup ");
+        result.push_str(id);
+        result.push_str(": $($_.Exception.Message)\" }\n");
+    }
+    Ok(result)
+}
+
+pub(super) fn compose_custom(ids: &str, custom: &str) -> Result<String> {
+    let mut result = if ids.is_empty() {
+        String::new()
+    } else {
+        compose(ids)?
+    };
+    // Compile the reviewed snapshot inside the error boundary, not as part
+    // of the surrounding program. A literal here-string preserves UTF-8
+    // size for ordinary scripts. If a closing delimiter could be present,
+    // encode the snapshot instead of risking a premature termination.
+    result.push_str("try { $customSetup = [ScriptBlock]::Create(");
+    if ["'@", "‘@", "’@", "‚@", "‛@"]
+        .iter()
+        .any(|delimiter| custom.contains(*delimiter))
+    {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        result.push_str("[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('");
+        result.push_str(&STANDARD.encode(custom));
+        result.push_str("'))");
+    } else {
+        result.push_str("@'\n");
+        result.push_str(custom);
+        result.push_str("\n'@");
+    }
+    // Parse exceptions can include arbitrary source lines. Report the step
+    // without returning the snapshot in the command's error stream.
+    result.push_str(" + [Environment]::NewLine + '");
+    result.push_str(&CHECK_STEP.replace('\'', "''"));
+    result.push_str("') } catch { throw 'ForgeMCP setup custom: invalid PowerShell syntax' }\n");
+    result.push_str("try { & $customSetup } catch { throw \"ForgeMCP setup custom: $($_.Exception.Message)\" }\n");
+    Ok(result)
 }
 
 pub(super) fn lookup(id: &str) -> Result<&'static Definition> {
@@ -280,7 +335,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join(",");
         let combined = compose(&all).unwrap();
+        assert!(combined.contains("public final class MxcRealPath"));
         assert!(combined.len() <= super::super::MAX_SETUP_BYTES);
+        let appended = compose_custom(&all, &format!("#{}", "中".repeat(170))).unwrap();
+        assert!(appended.len() <= super::super::MAX_SETUP_BYTES);
         assert!(compose("android-gradle,android-gradle").is_err());
         assert!(compose("node-npm,unknown").is_err());
     }

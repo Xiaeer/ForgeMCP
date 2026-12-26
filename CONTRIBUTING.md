@@ -64,6 +64,7 @@ pwsh -NoProfile -File adapters/remote/test-remote-local.ps1 -WithMxc
 ```powershell
 pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -ProjectBindings
 pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -MultiEnvironment
+pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -CustomScriptModes
 ```
 
 可用 Windows PowerShell 5.1 和 PowerShell 7 分别运行以下合成测试，检查绑定数据、版本复核和各环境初始化。真实隔离效果仍需通过上述 MXC 用例验证。
@@ -72,6 +73,8 @@ pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -Mult
 pwsh -NoProfile -File scripts/windows/acceptance/test-project-binding-helper.ps1
 pwsh -NoProfile -File scripts/windows/acceptance/test-project-bindings-profiles.ps1
 ```
+
+`-CustomScriptModes` 用临时项目检查追加（含零匹配）、独占、停用与恢复、源文件编辑、恰好一次执行、失败停止后续命令及只读 Shell、健康检查和受控 Git 无脚本副作用。`cargo test -p forgemcp-server --lib p5_` 另验证组合字节边界、旧快照读取以及合成 PowerShell 进程的执行，不代替真实 MXC 验收。
 
 `-MultiEnvironment` 在同一临时项目验证四个子目录、标志共存、零匹配、停用 Android 后重启 Core 以及恢复原 JBR、目录授权和私有调试密钥槽内的测试字节。它不代替真实签名。`test-project-bindings-profiles.ps1` 另在独立 PowerShell 进程运行同一组脚本；它不验证 MXC 隔离。
 

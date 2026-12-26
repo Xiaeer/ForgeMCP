@@ -95,7 +95,11 @@ fn short_shell_parent(data_root: &Path, local: &Path) -> Option<PathBuf> {
 // Only active built-ins receive their selected tool data. Inactive choices stay
 // in the registry; custom scripts and legacy projects receive no binding map.
 fn active_tool_bindings(record: &ProjectRecord) -> Result<Option<String>> {
-    let Some(ToolEnvironment::BuiltIn(ids)) = &record.tool_environment else {
+    let Some(ids) = record
+        .tool_environment
+        .as_ref()
+        .and_then(ToolEnvironment::active_ids)
+    else {
         return Ok(None);
     };
     let mut selected = std::collections::BTreeMap::new();
@@ -159,7 +163,8 @@ pub(crate) fn configuration(
             .tool_environment
             .as_ref()
             .map(|setup| setup.script())
-            .transpose()?,
+            .transpose()?
+            .filter(|script| !script.is_empty()),
         tool_bindings: active_tool_bindings(record)?,
         tool_roots: {
             let project = record.clone();
@@ -461,6 +466,15 @@ mod scratch_tests {
         assert!(active_tool_bindings(&record).unwrap().is_none());
         record.tool_environment = Some(ToolEnvironment::PowerShell("Write-Output 1".into()));
         assert!(active_tool_bindings(&record).unwrap().is_none());
+        for (mode, active) in [("append", true), ("exclusive", false), ("off", true)] {
+            record.tool_environment = Some(
+                serde_json::from_value(serde_json::json!({
+                    "custom":{"ids":"android-gradle","mode":mode,"script":"Write-Output 1"}
+                }))
+                .unwrap(),
+            );
+            assert_eq!(active_tool_bindings(&record).unwrap().is_some(), active);
+        }
     }
 
     #[test]

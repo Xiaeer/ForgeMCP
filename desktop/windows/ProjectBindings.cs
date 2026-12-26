@@ -345,8 +345,11 @@ namespace ForgeDesktop
                     return false;
                 }
             }
-            bool saved = await Change("正在保存项目工具选择…",alias => Commands.Execute(install,
-                "tools",project.alias,"bind",ids,json.Serialize(bindings),"--project-id",project.projectId));
+            if (project!=draftProject || draftOriginalIds!=ids || draftOriginalMode=="exclusive") return false;
+            var request=new EnvironmentDraft {revision=draftRevision,ids=ids,mode=draftOriginalMode,
+                script=draftOriginalScript,bindings=bindings};
+            bool saved = await Change("正在保存项目工具选择…",alias => Commands.ExecuteText(install,json.Serialize(request),
+                "tools",alias,"configure","--project-id",project.projectId));
             if (selected == null || selected.projectId != project.projectId) return false;
             DisplayReport(null);
             DisplayEnvironment();
