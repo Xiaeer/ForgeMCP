@@ -1,6 +1,6 @@
 # 构建环境优化执行计划
 
-**P1–P5 已验收。P6 未实施。** 以 `e01d0ed` 的行为为起点。当前项目已能同时启用 Android Gradle、Node.js / npm、Go 和 Rust / Cargo。此次要让每个项目明确选择工具版本，独立启停各环境，并按需追加自定义初始化脚本。
+**P1–P5 已验收。P6 真实项目 Android 专项通过，独立 Android 脚本仍待补验。** 以 `e01d0ed` 的行为为起点。当前项目已能同时启用 Android Gradle、Node.js / npm、Go 和 Rust / Cargo。此次要让每个项目明确选择工具版本，独立启停各环境，并按需追加自定义初始化脚本。
 
 先读[分层设计](build-environment-design.md)、[当前执行边界](forgemcp-4.0-architecture.md#项目构建环境)和[贡献指南](../CONTRIBUTING.md)。按 P1 → P6 实施，每阶段随功能补测试并记录结果。接手时先核对已有改动和验收记录，从首个未完成项继续。数据结构、函数拆分和界面布局由开发者结合现有代码决定。
 
@@ -126,3 +126,24 @@
 | 接口与文档 | 运行架构、Tunnel、客户端升级及远程适配器本地验收。核对本机 CLI 兼容性，同步 README、工具文档、架构说明和设计文档的实现状态 |
 
 每阶段交接记录写明已完成行为、验证命令与结果、未验证项及原因、下一项工作。缺少工具链或离线材料时继续其他可执行检查，单列待补验项。模拟测试和宿主命令不能证明 MXC 隔离通过。遵循仓库本地验收流程，不引入 CI，不操作真实用户项目或生产安装。
+
+### P6 交接记录（2026-12-27）
+
+**迁移、桌面、真实 MXC 和适配器回归通过。** 下表来自当前工作区重新构建的 release、普通 Windows 用户会话、临时运行副本和合成项目。用户提供的真实项目验证单独记录在表后。命令及测试材料见[本地检查](../CONTRIBUTING.md#本地检查)。
+
+| 验证 | 本轮结果 |
+| --- | --- |
+| 旧登记与身份隔离 | 两项 `p6_` 测试通过。Core 快照和管理入口读取无环境、单项、逗号多项与旧独占脚本后，文件字节、登记代数、UUID、授权和禁止目录均保持不变。复用代号不继承旧脚本、工具绑定、缓存选择及私有数据，检查覆盖旧 UUID 下的 `state` 和 `tools`。 |
+| 桌面迁移 | 修复旧项目从独占模式恢复时可能预选全局 JDK、多个缓存目录被预检为就绪的问题。验证旧加密 `build.paths` 首次查看并取消后字节不变，未生成 `build.inventory`。分别运行 `build-desktop.ps1 -TestOnly -TestPanelBindings`、`ForgeMCP-PanelTest.exe --build-environments` 及同一 release 的 `-TestOnly -TestPanel -SkipRustBuild`，专项、完整桌面和托盘均通过。 |
+| 代码与脚本 | Rust 格式检查、全工作区全目标检查、Clippy `-D warnings`、锁定离线 release 构建通过。`cargo test --workspace --locked --offline --no-fail-fast` 全部 378 项通过，未过滤链接用例。改动的 PowerShell 文件解析通过，绑定 helper 和四类环境脚本的合成测试在 Windows PowerShell 5.1 和 PowerShell 7 均通过。 |
+| 真实隔离 | 分别运行 `test-mxc-source-local.ps1` 的 `-WithRust -RepositoryCheck`、`-PanelScratch`、`-ProjectBindings`、`-MultiEnvironment`、`-CustomScriptModes`，全部通过。覆盖仓库登记、禁网、跨项目隔离、只读授权、禁止与恢复、受控 Git、深路径托盘、多环境和自定义脚本。两个已授权 JDK 的旧登记在选择前拒绝执行，明确选择后项目身份和授权不变。重启后两个项目各自使用选定的合成 JDK 启动合成 Wrapper。 |
+| 离线构建 | MXC 内使用 `-ViteFixture` 验证 Vite 6.1.0 和 7.3.1 的 npm 离线安装、类型检查及生产产物。`-GoSdk`、`-RustFixture` 的离线依赖、测试、编译、撤权与恢复均通过，含 Rust 资源编译和链接。 |
+| 接口与适配器 | 旧 CLI `project add --environment node-npm,go`、普通 JSON 数组、带环境清单的列表及 UUID 查询通过。Tunnel 启动器和桥接使用 PowerShell 7 的平台标志检测 Windows，回归覆盖缺失 `OS` 变量。架构、Tunnel 边界、客户端更新、官方客户端本机桥接及响应超时、Remote `-WithMxc` 回环均通过。未连接线上服务。 |
+
+此前嵌套会话中出现的 21 项链接样本权限拒绝、`MXC_DRIVE_ROOT_DENIED`、临时文件 ACL 检查和 PowerShell 5.1 启动失败，均已在普通用户会话复验通过。项目命令仍由 MXC 执行，未放宽隔离或修改机器权限。
+
+**用户提供的 Android 实测结果（新增兼容性提示前）**。旧 JBR 25.0.4.1（b635.79）在打包 Java 路径解析器时遇到与 [JDK-8352728](https://bugs.openjdk.org/browse/JDK-8352728) 一致的访问拒绝。项目改选 JBRSDK 25.0.5.1（b635.117）后，Gradle Wrapper 9.6.1 的启动 JVM、守护进程、Kotlin 与 Java 编译均使用所选 JBR。两次独立 MXC 写入型 Shell 以 `--offline --rerun-tasks` 强制构建，均生成 APK。单测 28/28，Lint 0 错误、8 警告。两次 APK 均通过 v2 验签，调试签名证书指纹一致。未验证真机运行、重启后签名或正式发布签名。
+
+**新增提示后的回归**覆盖了桌面对不同厂商和版本的区分、PowerShell 5.1 和 7 对普通 JVM 通知与无关错误的处理。真实 MXC 中的 `-ProjectBindings` 通过合成工具模拟 JDK-8352728，确认调用端收到原错误和升级建议，初始化失败时不执行用户命令，重新确认修复版后可继续执行。
+
+**待补验的独立脚本**需要专用 Gradle、JBRSDK、Android SDK 和离线 Maven 仓库副本。按贡献指南先运行 `-GradleDistribution` 与 `-JbrSdk` 的 Wrapper 用例，再附加 `-AndroidSdk` 与 `-AndroidMaven`。本轮缺少这些材料，未在新增提示后重跑真实 APK 构建。

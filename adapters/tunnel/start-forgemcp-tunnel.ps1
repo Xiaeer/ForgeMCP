@@ -1002,7 +1002,7 @@ function Open-LauncherLock([string]$ConfigDirectory, [string]$Operation) {
   }
 }
 
-if ($env:OS -ne "Windows_NT") {
+if (-not $IsWindows) {
   throw "The ForgeMCP tunnel launcher is Windows-only."
 }
 

@@ -7,7 +7,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
-if ($env:OS -ne "Windows_NT") { throw "ForgeMCP Tunnel adapter is Windows-only." }
+if (-not $IsWindows) { throw "ForgeMCP Tunnel adapter is Windows-only." }
 
 # Transport-owned secrets and client configuration must terminate at the
 # adapter boundary. The Core bootstrap receives only its CLI contract and the

@@ -486,13 +486,39 @@ namespace ForgeDesktop
             Check(PanelPreferences.SaveBuildPaths(install.Home,json.Serialize(
                 new System.Collections.Generic.Dictionary<string,string>{{"jdk",legacyJdk}})),"seed legacy build preferences");
             string old = PanelPreferences.BuildPaths(install.Home);
+            string legacyFile = Path.Combine(install.Home,"preferences","build.paths");
+            byte[] legacyBytes = File.ReadAllBytes(legacyFile);
+            EditBuildPaths("list");
+            CloseBuildPaths();
+            Check(legacyBytes.SequenceEqual(File.ReadAllBytes(legacyFile)) &&
+                !File.Exists(Path.Combine(install.Home,"preferences","build.inventory")),
+                "first open and cancel preserve exact legacy preference bytes without a new inventory");
+            Func<Expander[]> groups = () => Find<StackPanel>("BuildPaths").Children.OfType<Expander>().ToArray();
+            Func<string,Expander> group = id => groups().Single(g => (string)g.Tag == id);
+            Func<string,string> header = id => ((TextBlock)group(id).Header).Text;
+            var androidProfile = environments.Single(e => e.id == "android-gradle");
+            var legacyProject = new Project { toolEnvironment=androidProfile.id, toolRoots=new[]{legacyJdk} };
+            foreach (string sample in new[]{"JetBrains 25.0.4.1","JetBrains 25.0.5.1","Other 25.0.4.1"})
+            {
+                string[] parts=sample.Split(' ');
+                bool affected = sample=="JetBrains 25.0.4.1";
+                File.WriteAllText(Path.Combine(legacyJdk,"release"),"IMPLEMENTOR=\""+parts[0]+" s.r.o.\"\r\nJAVA_VERSION=\""+parts[1]+"\"\r\n");
+                EditBuildPaths("list");
+                var picked = (BuildChoice)buildEditors["android-gradle/jdk"].SelectedItem;
+                var selection = InitialBindings(androidProfile,buildInventory,legacyProject,true);
+                var bound = PlanBoundBuild(androidProfile,selection,legacyProject,new[]{"jdk"});
+                Check(picked.Path==legacyJdk && picked.Detail.Contains("JDK-8352728")==affected &&
+                    header("android-gradle").Contains("兼容性提醒")==affected &&
+                    PlanBuild(androidProfile,buildInventory,legacyProject).WarnJbr==affected &&
+                    bound.Preview.Contains("25.0.5.1（b635.117）")==affected && !bound.Incomplete && bound.Grants.Count==0,
+                    "JBR warning uses static vendor and version without changing selection or grants");
+                CloseBuildPaths();
+            }
+            File.WriteAllText(Path.Combine(legacyJdk,"release"),"JAVA_VERSION=\"21.0.5\"\r\n");
             EditBuildPaths("list");
             Check(buildInventory.Preferred("android-gradle","jdk") == legacyJdk &&
                 PanelPreferences.BuildInventory(install.Home) == null,"legacy read retains choice without rewriting preferences");
 
-            Func<Expander[]> groups = () => Find<StackPanel>("BuildPaths").Children.OfType<Expander>().ToArray();
-            Func<string,Expander> group = id => groups().Single(g => (string)g.Tag == id);
-            Func<string,string> header = id => ((TextBlock)group(id).Header).Text;
             Check(groups().Select(g => (string)g.Tag).SequenceEqual(new[]{"android-gradle","node-npm","go","rust-cargo"}) &&
                 groups().All(g => !g.IsExpanded) && header("android-gradle").Contains("缺失：Android SDK"),
                 "four collapsed groups expose missing dependencies");
@@ -824,6 +850,13 @@ namespace ForgeDesktop
             var goPlan = PlanBuild(environments.Single(e => e.id == "go"),LoadBuildInventory(),fixture);
             Check(!goPlan.Incomplete && goPlan.Grants.Count == 0 && goPlan.Directories.Contains(@"cache\download") &&
                 goPlan.Confirmation == goEnv.confirmation,"existing Go download grant remains visible after default opt-out");
+            var otherDownload = Path.Combine(root,@"other-go-cache\cache\download");
+            Directory.CreateDirectory(otherDownload);
+            var ambiguous = new Project { toolEnvironment="go",toolRoots=fixture.toolRoots.Concat(new[]{otherDownload}).ToArray() };
+            var legacyPlan = PlanBuild(goEnv,LoadBuildInventory(),ambiguous);
+            Check(legacyPlan.Incomplete && legacyPlan.Preview.Contains("多个已授权目录") &&
+                !InitialBindings(goEnv,LoadBuildInventory(),ambiguous,true).ContainsKey("gomodcache"),
+                "legacy cache ambiguity needs a choice even when the global default omits the cache");
             var rustPlan = PlanBuild(environments.Single(e => e.id == "rust-cargo"),LoadBuildInventory(),fixture);
             Check(!rustPlan.Incomplete && rustPlan.Grants.Count == 0,"reuse narrow Cargo registry grants");
             var android = environments.Single(e => e.id == "android-gradle");
@@ -1096,6 +1129,36 @@ namespace ForgeDesktop
             if (!finished.Disabled)
                 Commands.Execute(install,"shell",finished.alias,"disable","--project-id",finished.projectId);
             Commands.Execute(install,"remove",finished.alias,"--confirm","--project-id",finished.projectId);
+            // Reuse the alias with a fresh, unbound registration. While exclusive
+            // the public list says "custom", but the old JDKs remain candidates.
+            Commands.Execute(install,"add",folder,"--alias",finished.alias,"--environment","android-gradle");
+            await ReadProjects();
+            var replacement=projects.Single(p=>p.alias==finished.alias);
+            Check(replacement.projectId!=finished.projectId && replacement.toolRoots.Length==0 &&
+                ReadProjectBindings(replacement).Count==0 && ReadEnvironmentDraft(replacement).script==null,
+                "alias reuse does not restore grants, bindings or a disabled script");
+            foreach (string path in new[]{oldJdk,alternative})
+                Commands.Execute(install,"tools",replacement.alias,"add",path,"--project-id",replacement.projectId);
+            var paused=ReadEnvironmentDraft(replacement);
+            paused.mode="exclusive";
+            paused.script="$env:FIXTURE='paused'";
+            Commands.ExecuteText(install,json.Serialize(paused),"tools",replacement.alias,"configure","--project-id",replacement.projectId);
+            await ReadProjects();
+            PrepareTools(projects.Single(p=>p.projectId==replacement.projectId),true);
+            click("EnvironmentTab");
+            await ReviewEnvironment("off");
+            bool reviewed=false;
+            exerciseProjectChoices = editors => {
+                var combo=editors["jdk"];
+                reviewed=combo.SelectedItem==null && new[]{oldJdk,alternative}.All(path=>
+                    combo.Items.OfType<BindingOption>().Any(item=>item.Value.path==path));
+            };
+            try { EnvironmentConfigure("android-gradle").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent)); }
+            finally { exerciseProjectChoices=null; }
+            Check(reviewed && ReadEnvironmentDraft(selected).mode=="exclusive" && ReadProjectBindings(selected).Count==0,
+                "resuming a paused legacy environment never preselects a global JDK among multiple grants");
+            BackFromTools();
+            Commands.Execute(install,"remove",replacement.alias,"--confirm","--project-id",replacement.projectId);
             Check(PanelPreferences.SaveBuildInventory(install.Home,json.Serialize(new BuildInventory())),"clear synthetic project binding defaults");
             await ReadProjects();
             Manage(projects.Single(p => p.projectId == originalProject.projectId));

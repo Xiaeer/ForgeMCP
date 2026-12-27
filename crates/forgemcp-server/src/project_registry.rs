@@ -2784,6 +2784,165 @@ mod tests {
         assert_eq!(registry.find("app").unwrap(), &boundary);
     }
 
+    // Exercise both registry readers against a real on-disk pre-binding document.
+    // Keep the filesystem identities from a temporary registration; no host settings.
+    #[test]
+    fn p6_first_read_preserves_legacy_bytes_generation_and_grants() {
+        let tree = TestTree::new();
+        let data = tree.data_root();
+        let file = data.join(REGISTRY_FILE);
+        let env = empty_environment();
+        let sdk1 = tree.project("sdk1");
+        let sdk2 = tree.project("sdk2");
+        synthetic_go(&sdk1, "go1.25.1");
+        synthetic_go(&sdk2, "go1.26.1");
+        let mut registry = ProjectRegistry::open(&data).unwrap();
+        let id = registry
+            .add(&tree.project("old"), Some("old"), false, &env)
+            .unwrap()
+            .record
+            .project_id;
+        for root in [&sdk1, &sdk2] {
+            registry
+                .change_tool_root("old", root, ToolChange::Add, &env)
+                .unwrap();
+        }
+        let roots = registry.find("old").unwrap().tool_roots.clone();
+        let excluded = tree.project("excluded");
+        registry
+            .change_tool_root("old", &excluded, ToolChange::Block, &env)
+            .unwrap();
+        let generation = registry.generation();
+        drop(registry);
+        let baseline: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        for (setup, ids, mode, script) in [
+            (None, "", ScriptMode::Off, None),
+            (Some(serde_json::json!("go")), "go", ScriptMode::Off, None),
+            (
+                Some(serde_json::json!("node-npm,go")),
+                "node-npm,go",
+                ScriptMode::Off,
+                None,
+            ),
+            (
+                Some(serde_json::json!({"power-shell":"# 旧快照"})),
+                "",
+                ScriptMode::Exclusive,
+                Some("# 旧快照"),
+            ),
+        ] {
+            let mut legacy = baseline.clone();
+            let record = legacy["projects"][0].as_object_mut().unwrap();
+            for field in ["environmentBindings", "toolEnvironment", "autoUserTools"] {
+                record.remove(field);
+            }
+            if let Some(setup) = setup {
+                record.insert("toolEnvironment".into(), setup);
+            }
+            let bytes = serde_json::to_vec(&legacy).unwrap();
+            fs::write(&file, &bytes).unwrap();
+            let snapshot = ProjectRegistrySnapshot::load(&data).unwrap();
+            let registry = ProjectRegistry::open(&data).unwrap();
+            for project in [&snapshot.projects()[0], registry.find("old").unwrap()] {
+                assert_eq!(project.project_id, id);
+                assert_eq!(project.tool_roots, roots);
+                assert_eq!(project.excluded_tool_roots, std::slice::from_ref(&excluded));
+                assert!(project.environment_bindings.is_empty());
+                assert!(!project.auto_user_tools);
+                let draft = EnvironmentDraft::stored(project);
+                assert_eq!(
+                    (draft.ids.as_str(), draft.mode, draft.script.as_deref()),
+                    (ids, mode, script)
+                );
+                assert_eq!(
+                    project
+                        .tool_environment
+                        .as_ref()
+                        .and_then(ToolEnvironment::active_ids),
+                    (!ids.is_empty()).then_some(ids)
+                );
+            }
+            assert_eq!(registry.generation(), generation);
+            assert_eq!(snapshot.generation(), generation);
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn p6_reused_alias_has_no_prior_uuid_bindings_grants_or_private_data() {
+        let tree = TestTree::new();
+        let data = tree.data_root();
+        let env = empty_environment();
+        let go = tree.project("goroot");
+        synthetic_go(&go, "go1.26.1");
+        let mut registry = ProjectRegistry::open(&data).unwrap();
+        let setup = PreparedEnvironment {
+            ids: "go".into(),
+            roots: vec![],
+            bindings: BTreeMap::from([(
+                "go".into(),
+                BTreeMap::from([
+                    (
+                        "goroot".into(),
+                        ToolBinding {
+                            path: Some(go),
+                            version: Some("go1.26.1".into()),
+                        },
+                    ),
+                    (
+                        "gomodcache".into(),
+                        ToolBinding {
+                            path: None,
+                            version: None,
+                        },
+                    ),
+                ]),
+            )]),
+        };
+        let old = registry
+            .add_configured(
+                &tree.project("first"),
+                Some("app"),
+                false,
+                &env,
+                Some(setup),
+            )
+            .unwrap()
+            .record;
+        assert!(!old.tool_roots.is_empty());
+        assert!(!old.environment_bindings.is_empty());
+        let script = tree.root.join("previous.ps1");
+        fs::write(&script, "$env:FIXTURE='previous'").unwrap();
+        registry
+            .change_tool_root("app", &script, ToolChange::ImportEnvironment, &env)
+            .unwrap();
+        registry
+            .change_tool_root("app", &tree.project("blocked"), ToolChange::Block, &env)
+            .unwrap();
+        // MXC keeps persistent build data beside state, under <UUID>/tools.
+        let storage = data.join(old.project_id.to_string());
+        let tool_home = storage.join("tools");
+        fs::create_dir_all(&tool_home).unwrap();
+        fs::write(tool_home.join("fixture-cache"), b"old build state").unwrap();
+        fs::create_dir_all(&old.state_root).unwrap();
+        fs::write(old.state_root.join("fixture-cache"), b"old private state").unwrap();
+        registry.remove("app").unwrap();
+        registry
+            .add(&tree.project("second"), Some("app"), false, &env)
+            .unwrap();
+        drop(registry);
+        let registry = ProjectRegistry::open(&data).unwrap();
+        let new = registry.find("app").unwrap();
+        assert_ne!(new.project_id, old.project_id);
+        assert_ne!(new.state_root, old.state_root);
+        assert!(new.tool_environment.is_none() && new.environment_bindings.is_empty());
+        assert!(new.tool_roots.is_empty() && new.excluded_tool_roots.is_empty());
+        assert!(!new.state_root.join("fixture-cache").exists());
+        assert!(!data.join(new.project_id.to_string()).join("tools").exists());
+        assert!(!storage.exists());
+    }
+
     #[test]
     fn p5_legacy_snapshot_is_exclusive_without_rewriting() {
         let old = serde_json::json!({"power-shell":"$env:FIXTURE='legacy'"});

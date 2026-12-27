@@ -11,7 +11,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
-if ($env:OS -ne "Windows_NT") { throw "This Tunnel stdio regression is Windows-only." }
+if (-not $IsWindows) { throw "This Tunnel stdio regression is Windows-only." }
 $client = (Get-Item -LiteralPath ([IO.Path]::GetFullPath($TunnelClient)) -ErrorAction Stop).FullName
 if (-not (Test-Path -LiteralPath $client -PathType Leaf)) { throw "TunnelClient must be an existing executable." }
 $workspace = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\..")).TrimEnd('\')

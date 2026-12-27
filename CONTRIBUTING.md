@@ -27,6 +27,8 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
+运行 `cargo test -p forgemcp-server --lib p6_ --locked --offline` 检查旧登记首次读取和项目身份隔离。桌面旧偏好、真实隔离与独立工具链构建仍需分别验收。
+
 在禁止创建硬链接的 MXC 中，可单独验证文件历史的常规操作。以下命令只排除必须创建硬链接样本的专项模块，其他失败仍需排查。
 
 ```powershell
@@ -59,7 +61,7 @@ pwsh -NoProfile -File adapters/remote/test-remote-local.ps1 -WithMxc
 
 若 `forgemcp doctor` 返回 `MXC_DRIVE_ROOT_DENIED`，Windows 在启动前拒绝了对程序所在磁盘根目录的访问。在 ForgeMCP 的隔离命令中测试另一个 ForgeMCP 时，外层沙箱可能触发此限制。请在沙箱外的普通 Windows 用户会话中重跑 `doctor` 和原验收脚本，项目命令仍由 MXC 执行。不要授予磁盘根目录权限。
 
-`-ProjectBindings` 使用临时项目和两份合成 JDK，检查同一组授权下不同项目的 Wrapper 启动路径、Core 重启、撤权与版本重确认。合成 Wrapper 不证明真实 Gradle 编译。`-ViteFixture`、`-GoSdk`、`-RustFixture` 另覆盖实际可执行文件、缓存与显式选择。可单独运行：
+`-ProjectBindings` 使用临时项目和两份合成 JDK，检查旧项目首次读取不写回、候选不唯一时停止执行、明确选择后保留已有授权，以及同一组授权下不同项目的 Wrapper 启动路径、Core 重启、撤权与版本重确认。用例还会编译临时测试程序模拟 JVM 通知与 JDK-8352728 错误，检查原始诊断、升级建议、阻止命令和重选后恢复。合成 Wrapper 不证明真实 Gradle 编译。`-ViteFixture`、`-GoSdk`、`-RustFixture` 另覆盖实际可执行文件、缓存与显式选择。可单独运行：
 
 ```powershell
 pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -ProjectBindings

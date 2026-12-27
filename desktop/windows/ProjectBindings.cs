@@ -76,16 +76,16 @@ namespace ForgeDesktop
             Dictionary<string,ToolBinding> saved;
             if (project != null && ReadProjectBindings(project).TryGetValue(profile.id,out saved))
                 return new Dictionary<string,ToolBinding>(saved);
-            return InitialBindings(profile,defaults,project);
+            return InitialBindings(profile,defaults,project,ActiveProfile(project,profile));
         }
 
-        private Dictionary<string,ToolBinding> InitialBindings(EnvironmentDefinition profile,BuildInventory defaults,Project project)
+        private Dictionary<string,ToolBinding> InitialBindings(EnvironmentDefinition profile,BuildInventory defaults,Project project,bool previouslySelected)
         {
             var result = new Dictionary<string,ToolBinding>();
             foreach (var dep in profile.dependencies)
             {
                 string path = defaults.Resolve(profile.id,dep);
-                var legacy = ActiveProfile(project,profile) ? LegacyBindingPaths(dep,project).ToArray() : new string[0];
+                var legacy = previouslySelected ? LegacyBindingPaths(dep,project).ToArray() : new string[0];
                 if (legacy.Length > 1) continue; // no implicit choice among authorized candidates
                 if (legacy.Length == 1) path = legacy[0];
                 if (path != null || OptionalBinding(dep)) result[dep.key] = Binding(path,dep);
@@ -142,7 +142,9 @@ namespace ForgeDesktop
                     plan.Lines.Add(dep.label + " · 不使用缓存，不新增授权");
                     continue;
                 }
-                string version = dep.ReadVersion(binding.path);
+                bool warn;
+                string version = dep.ReadVersion(binding.path,out warn);
+                plan.CheckJbr(warn);
                 if (!String.Equals(version,binding.version,StringComparison.Ordinal))
                 {
                     plan.Incomplete = true;

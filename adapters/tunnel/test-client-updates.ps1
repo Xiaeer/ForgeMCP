@@ -112,8 +112,15 @@ function Receive-ClientBytes([uri]$Uri,[int]$Limit) {
   }
   [IO.File]::WriteAllText((Join-Path $lab 'client-compatibility.json'),($policy | ConvertTo-Json -Depth 5),$utf8)
   $fakeId = 'tunnel_' + ('0'*32)
-  $null = ('fixture-' + [Guid]::NewGuid().ToString('N')) | & pwsh -NoProfile -NonInteractive -File $entry -ConfigureConnection -TunnelClientPath (Join-Path $lab 'tunnel-client.exe') -TunnelId $fakeId -ReadKeyFromStdin
-  Assert-Result ($LASTEXITCODE -eq 0) 'private fixture setup'
+  # A Windows caller can provide a minimal environment without the optional OS variable.
+  $previousOS = $env:OS
+  try {
+    Remove-Item Env:OS -ErrorAction SilentlyContinue
+    $null = ('fixture-' + [Guid]::NewGuid().ToString('N')) | & pwsh -NoProfile -NonInteractive -File $entry -ConfigureConnection -TunnelClientPath (Join-Path $lab 'tunnel-client.exe') -TunnelId $fakeId -ReadKeyFromStdin
+    Assert-Result ($LASTEXITCODE -eq 0) 'private fixture setup without OS environment variable'
+  } finally {
+    if ($null -ne $previousOS) { $env:OS = $previousOS }
+  }
   $state = Join-Path $lab 'ForgeMCP-TunnelAdapter-v4\state'
   $key = Join-Path $state 'control-plane-api-key.dpapi'
   $client = Join-Path $state 'client\tunnel-client.exe'

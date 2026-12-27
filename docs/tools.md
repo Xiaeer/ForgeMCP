@@ -26,6 +26,8 @@ ForgeMCP 4.0 提供 28 个工具。客户端应读取 `tools/list` 的所有页�
 
 ## 只读工具
 
+列出项目和查看权限不会把旧环境升级为显式绑定，也不会授予新的目录权限。删除登记后复用同一代号会产生新的项目身份。工具位置、授权及自定义脚本只能通过本机管理操作确认。
+
 | 用途 | 工具 |
 | --- | --- |
 | 发现项目和权限 | `list_projects`、`get_project_capabilities` |
@@ -56,6 +58,7 @@ ForgeMCP 4.0 提供 28 个工具。客户端应读取 `tools/list` 的所有页�
 | 暂存、取消暂存、本地提交 | `git_stage`、`git_unstage`、`git_commit` |
 
 - 检查命令的 `exitCode`、`stderr`、超时和截断标志。MCP 成功返回结果时，命令本身仍可能失败。
+- 如果 `execute_project_shell_write` 在 `ForgeMCP setup android-gradle` 阶段提示 `JDK-8352728`，该次命令尚未执行。请保留原始诊断，让本机用户在该项目选择已验证的 JBRSDK 25.0.5.1（b635.117）或其他包含修复的 JDK。不要尝试改写环境变量或扩大目录授权。
 - 只有 `execute_project_shell_write` 加载本机选定的[项目构建环境](forgemcp-4.0-architecture.md#项目构建环境)。可同时启用 Android Gradle、Node.js / npm、Go 和 Rust / Cargo。将 `cwd` 设为含 Wrapper 的目录（例如 `android`）执行 `.\gradlew.bat --offline :app:assembleOnline`，或在包含 `package.json` 的目录执行 `npm run build`。JDK 24 及以上使用本次 Shell 的临时 Java agent 处理路径解析。工具目录只读，项目专属工具数据在调用后保留，不属于工作区变更报告。目录预检不保证离线依赖齐全。MCP 无权更改环境或授权目录。工具绑定保存在本机项目登记；已选工具失效、失去授权或已知版本变化时，匹配环境的写入型命令会被拒绝。请在本机修复，不要切换到其他已授权候选作为替代。
 - 本机用户可保存自定义初始化脚本快照：追加模式在匹配的内置步骤后执行一次，独占模式仅执行该脚本。无匹配时追加脚本仍运行。只有写入型 Shell 加载；初始化终止错误会阻止后续步骤和用户命令。脚本不会扩大目录授权，MCP 不提供读取快照或更改配置的工具。
 - Rust / Cargo 构建将 `cwd` 设为含 `Cargo.toml` 的起始目录。使用已授权的真实 MSVC 工具链，运行 `cargo check --locked`、`cargo test --locked` 等命令。Cargo 使用项目私有缓存并默认离线。沙箱 PATH 中存在 `rc.exe` 时会自动提供 `RC_PATH`，供构建脚本编译 Windows 资源。若工具链版本不符或缺少组件，请本机用户核对所选工具链。

@@ -111,6 +111,8 @@ Windows x64 本地多项目 MCP 服务器与桌面管理面板。把本机代码
 
 ### 项目构建环境
 
+**从旧版本升级时**，首次查看旧项目会保留原有配置和授权。若同一项有多个符合条件的已授权目录，请在该项目的构建环境里通过「逐项配置」明确选择。删除项目后再用同一代号登记，新项目不会继承旧项目的工具绑定、授权或私有构建数据。
+
 在 **项目管理 → 构建环境** 分别设置 Android Gradle、Node.js / npm、Go 和 Rust / Cargo 的本机默认值。折叠时显示目录预检就绪或缺失项，展开可选路径、浏览添加或仅重新检测这一组。点 **保存本机默认值** 后生效，关闭则放弃编辑。只改 Android 的 JBR 不会更改其他三组、已有项目或目录授权。目录预检不等于实际构建通过。
 
 每种工具可保存多个位置，下拉列表显示版本、目录预检状态及完整路径，选择后可查看发现来源。重新检测合并环境变量、PATH 和常见安装目录的候选项，不覆盖已选的首选项。版本仅通过静态元数据识别，无法识别时显示“版本未知”。可浏览添加多个 JDK/JBR，移除条目不会删除文件或撤销项目授权；若需恢复该条目，请重新浏览添加并保存。
@@ -140,7 +142,9 @@ Rust 项目选择 **Rust / Cargo**。核对 Windows x64 MSVC 工具链目录（`
 
 Cargo 用户目录通常为 `%USERPROFILE%\.cargo`。面板只申请其中的 `registry\index` 和 `registry\cache`。授权前确认里面没有需隔离的私有依赖。将写入型 Shell 的 `cwd` 设为包含 `Cargo.toml` 的目录，运行 `cargo check --locked`、`cargo test --locked` 或 `cargo build --release --locked`。首次导入可能较慢。缺包时在可信联网环境为对应锁文件运行 `cargo fetch --locked` 后重试。Git 依赖需另行准备，例如使用 vendor。
 
-Windows 推荐使用已验证的 JBRSDK 25.0.5.1。JDK 24 及以上会在沙箱内加载临时 Java agent，处理签名锁和 JAR 的真实路径解析。它依赖 JDK 内部实现，不修改已安装的 JDK。
+Windows 推荐使用已验证的 JBRSDK 25.0.5.1（b635.117）。面板检测到 JetBrains JBR 25.0.4.1 时会显示兼容性提醒，保留现有选择和授权。若初始化时加载 `java.security` 失败，错误栈同时包含 `AccessDeniedException` 和 `WindowsPath.toRealPath`，可能遇到了 [JDK-8352728](https://bugs.openjdk.org/browse/JDK-8352728)。在该项目的 Android Gradle「逐项配置」中选择上述版本或其他包含修复的 JDK。无需开放上级目录或修改 Android Studio 的安装文件。
+
+JDK 24 及以上会在沙箱内加载临时 Java agent，处理签名锁和 JAR 的真实路径解析。它依赖 JDK 内部实现，不修改已安装的 JDK。
 
 其他工具可以点击 **导入脚本** 选择已审核的 PowerShell 初始化脚本。点击 **停用环境** 会保留工具数据和调试密钥。移除项目登记会一并删除这些数据。详见[环境配置、隔离与限制](docs/forgemcp-4.0-architecture.md#项目构建环境)。
 

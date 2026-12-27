@@ -48,7 +48,7 @@ if ($null -ne $binding) {
         $jdks = @($candidates | Sort-Object -Unique | Where-Object { Test-JdkRoot $_ })
     }
     if (!$jdks.Count) { throw 'No accessible JDK. Select a JDK or Android Studio jbr root in Build Environments.' }
-    if ($jdks.Count -gt 1) { throw 'Multiple JDKs found. Keep one JDK root authorized for this project.' }
+    if ($jdks.Count -gt 1) { throw 'Multiple JDKs found. Select a JDK in project Build Environments.' }
     $env:JAVA_HOME = $jdks[0]
 }
 $env:ANDROID_USER_HOME = Join-Path $env:FORGEMCP_TOOL_HOME 'android'
@@ -115,9 +115,9 @@ if ($version -and [int]$version.Matches[0].Groups[1].Value -ge 24) {
     [void][IO.Directory]::CreateDirectory($classes)
     [IO.File]::WriteAllText("$agentDir\MxcRealPath.java", $agentSource, $utf8)
     [IO.File]::WriteAllText("$agentDir\manifest", "Premain-Class: MxcRealPath`nCan-Retransform-Classes: true`n", $utf8)
-    & "$env:JAVA_HOME\bin\javac.exe" -proc:none -source 17 -target 17 '-Xlint:-options' -classpath $classes -d $classes "$agentDir\MxcRealPath.java"
-    if ($LASTEXITCODE) { throw 'Could not compile the Java path resolver.' }
-    & "$env:JAVA_HOME\bin\jar.exe" --create --file "$agentDir\realpath.jar" --manifest "$agentDir\manifest" -C $classes .
-    if ($LASTEXITCODE) { throw 'Could not package the Java path resolver.' }
+    Invoke-ForgeResolverTool compile "$env:JAVA_HOME\bin\javac.exe" @(
+        '-proc:none','-source','17','-target','17','-Xlint:-options','-classpath',$classes,'-d',$classes,"$agentDir\MxcRealPath.java")
+    Invoke-ForgeResolverTool package "$env:JAVA_HOME\bin\jar.exe" @(
+        '--create','--file',"$agentDir\realpath.jar",'--manifest',"$agentDir\manifest",'-C',$classes,'.')
     $env:JAVA_TOOL_OPTIONS += " `"-javaagent:$agentDir\realpath.jar`""
 }

@@ -6,6 +6,33 @@ if ($env:FORGEMCP_TOOL_BINDINGS) {
 }
 [Environment]::SetEnvironmentVariable('FORGEMCP_TOOL_BINDINGS', $null)
 
+# Keep this outside the 16 KiB combined profile and custom script budget.
+# Before the resolver exists, javac or jar itself may hit JDK-8352728.
+function Invoke-ForgeResolverTool([string]$stage,[string]$exe,[string[]]$arguments) {
+    # Windows PowerShell treats redirected native stderr as error records,
+    # including ordinary JVM notices. Stream the original diagnostics through.
+    $ErrorActionPreference = 'Continue'
+    $PSNativeCommandUseErrorActionPreference = $false
+    $security = $denied = $realPath = $false
+    & $exe @arguments 2>&1 | ForEach-Object {
+        if ($_ -is [System.Management.Automation.ErrorRecord]) {
+            $line = $_.ToString()
+            [Console]::Error.WriteLine($line)
+            if ($line.Contains('Error loading java.security file')) { $security = $true }
+            if ($line.Contains('AccessDeniedException') -and $line.Contains('java.security')) { $denied = $true }
+            if ($line.Contains('WindowsPath.toRealPath')) { $realPath = $true }
+        } else { $_ }
+    }
+    # In 5.1 even a successful JVM notice can make $? false.
+    if ($LASTEXITCODE -ne 0) {
+        $message = "Could not $stage the Java path resolver."
+        if ($security -and $denied -and $realPath) {
+            $message += ' Possible JDK-8352728. Select JBRSDK 25.0.5.1 (b635.117) or a JDK containing the fix in the project Android Gradle settings. Do not expand directory permissions.'
+        }
+        throw $message
+    }
+}
+
 function Get-ForgeBinding([string]$id) {
     if (!$forgeBindings) { return $null }
     $property = $forgeBindings.bindings.PSObject.Properties[$id]

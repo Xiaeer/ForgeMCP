@@ -277,7 +277,9 @@ namespace ForgeDesktop
                         if (!draftPicks.TryGetValue(profile.id,out picks)) {
                             Dictionary<string,ToolBinding> saved;
                             picks=draftSaved.TryGetValue(profile.id,out saved) ? new Dictionary<string,ToolBinding>(saved) :
-                                InitialBindings(profile,inventory,selected);
+                                // The public profile name is "custom" while exclusive.
+                                // Use the saved IDs to preserve legacy choices on resume.
+                                InitialBindings(profile,inventory,selected,active);
                             draftPicks.Add(profile.id,picks);
                         }
                         else if (!active && !draftSaved.ContainsKey(profile.id))

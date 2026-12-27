@@ -123,6 +123,15 @@ namespace ForgeDesktop
         // project script to determine a version. Bound the metadata read.
         internal string ReadVersion(string root)
         {
+            bool warning;
+            return ReadVersion(root,out warning);
+        }
+
+        internal const string JbrWarning = "兼容性提醒 · JBR 25.0.4.1 在 Windows 隔离环境中可能无法加载 java.security（JDK-8352728）。建议选择已验证的 JBRSDK 25.0.5.1（b635.117）或其他包含修复的 JDK。";
+
+        internal string ReadVersion(string root,out bool warnJbr)
+        {
+            warnJbr = false;
             if (!Matches(root)) return null;
             try
             {
@@ -154,8 +163,14 @@ namespace ForgeDesktop
                         count += read;
                     string contents = System.Text.Encoding.UTF8.GetString(bytes,0,count);
                     if (key == "goroot") return CleanVersion(contents.Split('\n')[0].TrimStart('\uFEFF'));
-                    var match = Regex.Match(contents.TrimStart('\uFEFF'),@"(?m)^JAVA_VERSION=""([^""\r\n]+)""\r?$");
-                    return match.Success ? CleanVersion(match.Groups[1].Value) : null;
+                    contents = contents.TrimStart('\uFEFF');
+                    var match = Regex.Match(contents,@"(?m)^JAVA_VERSION=""([^""\r\n]+)""\r?$");
+                    string version = match.Success ? CleanVersion(match.Groups[1].Value) : null;
+                    // Advisory only. Never infer the vendor from a directory name
+                    // or persist arbitrary release metadata in the inventory.
+                    warnJbr = version == "25.0.4.1" &&
+                        Regex.IsMatch(contents,@"(?m)^IMPLEMENTOR=""JetBrains(?: s\.r\.o\.)?""\r?$");
+                    return version;
                 }
             }
             catch (IOException) { return null; }
@@ -342,6 +357,7 @@ namespace ForgeDesktop
         internal readonly bool Available;
         internal readonly string Version;
         internal readonly bool Omitted;
+        internal readonly bool WarnJbr;
         internal string Path { get { return Omitted ? BuildInventory.NoCache : Entry == null ? null : Entry.path; } }
 
         internal BuildChoice(BuildDependency dep,BuildToolEntry entry,bool omitted = false)
@@ -349,14 +365,14 @@ namespace ForgeDesktop
             Omitted = omitted;
             Entry = entry;
             Available = entry != null && dep.Matches(entry.path);
-            Version = Available ? dep.ReadVersion(entry.path) : null;
+            Version = Available ? dep.ReadVersion(entry.path,out WarnJbr) : null;
             if (entry != null && entry.version == null) entry.version = Version;
         }
 
         public override string ToString()
         {
             return Entry == null ? (Omitted ? "不使用模块缓存" : "使用自动检测") : (Version ?? "版本未知") + " · " +
-                (Available ? "已找到" : "不可用") + " · " + Entry.path;
+                (Available ? (WarnJbr ? "兼容性提醒" : "已找到") : "不可用") + " · " + Entry.path;
         }
 
         internal string Detail
@@ -364,6 +380,7 @@ namespace ForgeDesktop
             get {
                 if (Entry == null) return ToString();
                 string detail = ToString() + "\n来源：" + String.Join("、",Entry.sources);
+                if (WarnJbr) detail += "\n" + BuildDependency.JbrWarning;
                 if (Entry.version != null && !String.Equals(Version,Entry.version,StringComparison.Ordinal))
                     detail += "\n清单原记录版本：" + Entry.version + "；请核对工具变化。";
                 return detail;
@@ -378,6 +395,13 @@ namespace ForgeDesktop
         public readonly List<string> Grants = new List<string>();
         public readonly List<string> Lines = new List<string>();
         public bool Incomplete;
+        public bool WarnJbr;
+        public void CheckJbr(bool warning)
+        {
+            if (!warning || WarnJbr) return;
+            WarnJbr = true;
+            Lines.Add(BuildDependency.JbrWarning);
+        }
         public string Preview { get { return String.Join("\n",Lines); } }
     }
 
@@ -416,13 +440,18 @@ namespace ForgeDesktop
             foreach (var dep in profile.dependencies ?? new BuildDependency[0])
             {
                 // Keep a project's chosen runtime even after defaults change.
-                var existing = granted.Where(dep.Matches).ToArray();
+                var existing = LegacyBindingPaths(dep,project).ToArray();
                 if (existing.Length > 1) {
                     plan.Incomplete = true;
                     plan.Lines.Add(dep.label + " · 多个已授权目录，请在逐项配置中明确选择\n" + String.Join("\n",existing));
                     continue;
                 }
                 string root = existing.FirstOrDefault() ?? defaults.Resolve(profile.id,dep);
+                if (dep.key == "jdk" && root != null) {
+                    bool warn;
+                    dep.ReadVersion(root,out warn);
+                    plan.CheckJbr(warn);
+                }
                 foreach (string child in dep.grants)
                 {
                     string label = child.Length == 0 ? dep.label : dep.label + " · " + child;
@@ -433,9 +462,14 @@ namespace ForgeDesktop
                         // Preserve legacy standalone Gradle dists grants. Other
                         // caches need the entire suffix, not just "download".
                         string suffix = dep.key == "gradle" ? Path.GetFileName(child) : child;
-                        string saved = granted.FirstOrDefault(p => p.EndsWith("\\" + suffix,StringComparison.OrdinalIgnoreCase)
-                            && markers.All(m => BuildDependency.Present(p,m.Substring(child.Length).TrimStart('\\'))));
-                        if (saved != null) path = saved;
+                        var saved = granted.Where(p => p.EndsWith("\\" + suffix,StringComparison.OrdinalIgnoreCase)
+                            && markers.All(m => BuildDependency.Present(p,m.Substring(child.Length).TrimStart('\\')))).ToArray();
+                        if (saved.Length > 1) {
+                            plan.Incomplete = true;
+                            plan.Lines.Add(label + " · 多个已授权目录，请在逐项配置中明确选择\n" + String.Join("\n",saved));
+                            continue;
+                        }
+                        if (saved.Length == 1) path = saved[0];
                     }
                     if (path == null && dep.Optional)
                     {
@@ -450,8 +484,7 @@ namespace ForgeDesktop
                     else if (path == null || !Directory.Exists(path) || !markers.All(m => BuildDependency.Present(path,
                         child.Length == 0 ? m : m.Substring(child.Length).TrimStart('\\'))))
                         state = "未找到，请配置工具位置";
-                    else if (granted.Any(p => String.Equals(ToolDirectory.Key(p),ToolDirectory.Key(path),StringComparison.OrdinalIgnoreCase))
-                        || (child.Length != 0 && existing.Length == 1 && UnderBuildPath(path,existing[0])))
+                    else if (granted.Any(p => UnderBuildPath(path,p)))
                         state = "已授权";
                     else if (dep.key == "jdk" && project != null && project == selected &&
                         path.EndsWith(@"\Android\Android Studio\jbr",StringComparison.OrdinalIgnoreCase) &&
@@ -521,6 +554,12 @@ namespace ForgeDesktop
                         return path == null ? !d.Optional : !d.Matches(path);
                     }).Select(d => d.label).ToArray();
                     header.Text = profile.title + " · " + (missing.Length == 0 ? "目录预检就绪" : "缺失：" + String.Join("、",missing));
+                    var jdk = deps.FirstOrDefault(d => d.key == "jdk");
+                    if (jdk != null && buildInventory.Resolve(profile.id,jdk) != null) {
+                        bool warn;
+                        jdk.ReadVersion(buildInventory.Resolve(profile.id,jdk),out warn);
+                        if (warn) header.Text += " · JBR 兼容性提醒";
+                    }
                     string directories = deps.Any(d => d.Optional) ? PlanBuild(profile,buildInventory,null).Directories : profile.directories;
                     scope.Text = "项目确认时的只读授权范围：" + directories;
                 };
@@ -704,7 +743,8 @@ namespace ForgeDesktop
                 if (!on) {status.Text="未勾选"; status.ToolTip=null; return;}
                 if (legacy != null) {
                     status.Text="旧版解析（尚未绑定） · " +
-                        (legacy.Incomplete || legacy.Grants.Count>0 ? "请逐项核对工具和授权" : "目录预检通过");
+                        (legacy.Incomplete || legacy.Grants.Count>0 ? "请逐项核对工具和授权" : "目录预检通过")+
+                        (legacy.WarnJbr ? "\n"+BuildDependency.JbrWarning : "");
                     status.ToolTip=legacy.Preview;
                     return;
                 }
@@ -717,7 +757,7 @@ namespace ForgeDesktop
                 });
                 status.Text=(plan.Incomplete ? "需配置" : plan.Grants.Count > 0 ?
                     (ActiveProfile(project,profile) ? "待授权，请逐项配置后保存" : "目录预检通过 · 待授权") : "目录预检通过")+
-                    " · "+String.Join("；",versions);
+                    " · "+String.Join("；",versions)+(plan.WarnJbr ? "\n"+BuildDependency.JbrWarning : "");
                 status.ToolTip=plan.Preview;
             };
             Action changed = () => {

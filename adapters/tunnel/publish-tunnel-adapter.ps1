@@ -9,7 +9,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
-if ($env:OS -ne "Windows_NT") { throw "ForgeMCP tunnel adapter publishing is Windows-only." }
+if (-not $IsWindows) { throw "ForgeMCP tunnel adapter publishing is Windows-only." }
 
 $script:SystemSid = "S-1-5-18"
 $script:AdapterFiles = @(

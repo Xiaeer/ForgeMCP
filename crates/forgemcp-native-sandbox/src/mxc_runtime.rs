@@ -95,7 +95,7 @@ if ($env:FORGEMCP_TOOL_SETUP) {
     Remove-Variable init
     [Environment]::SetEnvironmentVariable('FORGEMCP_TOOL_ROOTS', $null)
     Remove-Variable forgeBindings
-    Remove-Item Function:Get-ForgeBinding,Function:Get-ForgeToolVersion
+    Remove-Item Function:Get-ForgeBinding,Function:Get-ForgeToolVersion,Function:Invoke-ForgeResolverTool
 }
 & ([ScriptBlock]::Create($code + [Environment]::NewLine + $check))
 "#;

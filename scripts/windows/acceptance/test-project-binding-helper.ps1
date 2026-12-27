@@ -80,6 +80,30 @@ try {
     $null = Get-ForgeBinding 'android-gradle'
     [IO.File]::Delete("$jdk\bin\jar.exe")
     Assert-Throws { Get-ForgeBinding 'android-gradle' } 'unavailable'
+    # Native stderr is handled differently by Windows PowerShell and pwsh.
+    $native = "$env:WINDIR\System32\cmd.exe"
+    $trace = 'echo Error loading java.security file 1>&2 & echo AccessDeniedException: java.security 1>&2 & echo WindowsPath.toRealPath 1>&2'
+    $originalError = [Console]::Error
+    $capture = New-Object IO.StringWriter
+    try {
+        [Console]::SetError($capture)
+        Invoke-ForgeResolverTool compile $native @('/d','/c','echo Picked up JAVA_TOOL_OPTIONS 1>&2 & exit /b 0')
+        foreach ($stage in 'compile','package') {
+            Assert-Throws { Invoke-ForgeResolverTool $stage $native @('/d','/c',"$trace & exit /b 1") } "Could not $stage the Java path resolver. Possible JDK-8352728. Select JBRSDK 25.0.5.1"
+        }
+        foreach ($other in 'echo AccessDeniedException: java.security 1>&2','echo Error loading java.security file 1>&2',$trace.Replace('WindowsPath.toRealPath','Other')) {
+            $failure = $null
+            try { Invoke-ForgeResolverTool package $native @('/d','/c',"$other & exit /b 1") } catch { $failure=$_.Exception.Message }
+            if ($failure -ne 'Could not package the Java path resolver.') { throw 'Unexpected JDK diagnosis' }
+        }
+        if (!$capture.ToString().Contains('Picked up JAVA_TOOL_OPTIONS') -or !$capture.ToString().Contains('WindowsPath.toRealPath')) {
+            throw 'Native diagnostics lost'
+        }
+    } finally {
+        [Console]::SetError($originalError)
+        $capture.Dispose()
+    }
+    'PASS JDK-8352728 startup diagnostics and ordinary native stderr'
     # Parse and exercise the actual native bootstrap, not a copied launcher.
     $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\..\crates\forgemcp-native-sandbox\src\mxc_runtime.rs'))
     $match = [regex]::Match($source,'(?s)const POWERSHELL_COMMAND: &str = r#"(.*?)"#;')

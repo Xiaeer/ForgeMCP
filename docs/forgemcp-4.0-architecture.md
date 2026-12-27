@@ -197,6 +197,8 @@ Core 在一次只读 MXC 查询中使用 `Get-Command -CommandType Application -
 
 ### 项目构建环境
 
+Core 可直接读取未配置环境、单一环境、逗号分隔的环境列表以及旧独占脚本快照。首次读取不生成显式绑定、不改变现有授权，也不写回登记文件或递增代数。本机用户确认新配置后才持久化选择。项目专属数据按 UUID 区分。删除登记并复用代号不会带回旧绑定、目录授权或私有构建数据。
+
 本节描述当前实现。按环境分类、项目独立选择和默认值继承规则见[构建环境设计方案](build-environment-design.md)。
 
 **项目管理 → 构建环境** 将本机多位置工具清单和首选路径用当前用户 DPAPI 加密保存在 `preferences/build.inventory`。首选项按环境和依赖分别读取，候选清单仍按工具共享；未改动的项沿用 P1 的首选路径。Go 模块缓存区分自动检测、指定路径和显式不使用缓存。后者不建议缓存授权；项目确认此选择后使用 `GOPROXY=off`，不撤销原有授权。四组的就绪状态仅表示目录标志预检通过。首次读取兼容旧 `preferences/build.paths`，确认保存时才写入新文件，保留旧文件。探测只使用内置定义声明的环境变量、常见路径、PATH 和标志文件，按规范化路径合并来源。JDK 的 release、Go 的 VERSION、node.exe 和 rustc.exe 的 PE 版本信息用于静态识别版本，探测不执行程序。清单记录已知版本，显示当前版本及目录预检状态；移除只影响后续选择，重新浏览添加可恢复。项目中的 `gradlew.bat`、`android`、`package.json` 等只影响推荐，不提供授权路径。确认前面板逐项展示目录。保存本机偏好不会更新任何项目。已有绑定按项目 UUID 保留，改默认值不改旧项目；旧项目首次迁移遇到多个候选时须由本机用户选择。
@@ -245,7 +247,9 @@ Vite 默认使用 esbuild 打包配置时，可能因枚举项目上级目录被
 
 面板仅申请 [Cargo 用户目录](https://doc.rust-lang.org/cargo/guide/cargo-home.html)中的 `registry\index` 和 `registry\cache` 两个子目录。每次初始化在 MXC 中用系统 robocopy 增量复制这两棵目录树，跳过联接点。不会导入宿主根目录的配置、凭据、bin 或 Git 检出。设置 `CARGO_NET_OFFLINE=true`，将 `CARGO_HOME` 指向项目专属工具目录下的 cargo，供 Cargo 写锁、解压依赖和复用索引。撤销来源目录后已复制的依赖仍会保留。
 
-该兼容逻辑依赖 JDK 内部实现，已验证 JBRSDK 25.0.5.1。旧版 Java 或不支持该转换的运行时保留自身的路径解析行为。升级 JDK 时需重跑离线 Android 验收，检查构建结果、错误流和 APK 签名。
+在 agent 加载前，`javac` 或 `jar` 自身可能因 Windows 父目录权限在加载 `java.security` 时失败。参见 [OpenJDK 修复 JDK-8352728](https://github.com/openjdk/jdk/commit/7e1051bfcc01aad538376c86354e16e25d2eaf7a) 和 [JBR 25 的修复提交](https://github.com/JetBrains/JetBrainsRuntime/commit/5600cdefdfdf59e535bc295071628225cc23f407)。面板从受限读取的 `release` 文件识别 JetBrains 25.0.4.1，仅作提示。初始化按进程退出码判断结果，保留原始错误流。只有同一失败进程报告安全配置加载失败、`java.security` 访问被拒且错误栈包含 `WindowsPath.toRealPath` 时，才追加版本建议。不会自动切换工具、继续用户命令或调整权限。
+
+该兼容逻辑依赖 JDK 内部实现，已验证 JBRSDK 25.0.5.1（b635.117）。旧版 Java 或不支持该转换的运行时保留自身的路径解析行为。升级 JDK 时需重跑离线 Android 验收，检查构建结果、错误流和 APK 签名。
 
 ## Shell 性能
 

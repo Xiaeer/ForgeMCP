@@ -62,6 +62,8 @@ function New-PrivateProcess([string]$FileName, [string[]]$Arguments) {
   $info.Environment['CONTROL_PLANE_API_KEY'] = 'local-test-marker'
   $info.Environment['OPENAI_API_KEY'] = 'local-test-marker'
   if ($FileName -eq $pwsh) {
+    # The bridge must recognize Windows even with a minimal environment.
+    [void]$info.Environment.Remove('OS')
     $info.Environment['CLOUDFLARED_TUNNEL_TOKEN'] = 'local-test-marker'
     $info.Environment['HTTPS_PROXY'] = 'http://127.0.0.1:1'
   }

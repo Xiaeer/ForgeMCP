@@ -722,10 +722,30 @@ function Test-ProjectBindings {
     $null = Invoke-ProjectCommand @('add',$work,'--alias',$name,'--enable-shell')
     foreach ($jdk in @($a,$b)) { $null = Invoke-ProjectCommand @('tools',$name,'add',$jdk) }
   }
+  # A pre-binding project may grant more than one JDK. Opening the
+  # configuration must not pick one or rewrite the unbound registration.
+  $null = Invoke-ProjectCommand @('tools','binding-a','prepare','android-gradle',$sdk,"$gradle\caches","$gradle\wrapper\dists")
+  $registryFile=Join-Path $data 'registry.json'
+  $before=(Get-FileHash -LiteralPath $registryFile).Hash
+  $legacy=Invoke-ProjectCommand @('list','--json') | ConvertFrom-Json | Where-Object alias -eq 'binding-a'
+  $draft=Invoke-ProjectCommand @('tools','binding-a','environment','--project-id',$legacy.projectId) | ConvertFrom-Json
+  $bindings=Invoke-ProjectCommand @('tools','binding-a','bindings','--project-id',$legacy.projectId) | ConvertFrom-Json -AsHashtable
+  Assert-Acceptance ($draft.ids -eq 'android-gradle' -and $bindings.Count -eq 0 -and
+    (Get-FileHash -LiteralPath $registryFile).Hash -eq $before) 'legacy management reads preserve registry bytes'
+  try {
+    Start-AcceptanceCore
+    $rejected=Invoke-AcceptanceTool 'execute_project_shell_write' @{command='Set-Content ambiguous.txt bad'} 'binding-a'
+    Assert-Acceptance ($rejected.exitCode -ne 0 -and $rejected.stderr -match 'Multiple JDKs found' -and
+      !(Test-Path -LiteralPath "$($dirs['binding-a'])\ambiguous.txt")) 'ambiguous legacy JDK blocks the command'
+  } finally { Stop-AcceptanceCore }
   $picks = @{
     jdk=@{path=$a;version='17.0.1'}; sdk=@{path=$sdk}; gradle=@{path=$gradle}
   }
   Set-FixtureBinding 'binding-a' 'android-gradle' @{'android-gradle'=$picks}
+  $bound=Invoke-ProjectCommand @('list','--json') | ConvertFrom-Json | Where-Object alias -eq 'binding-a'
+  Assert-Acceptance ($bound.projectId -eq $legacy.projectId -and
+    !(Compare-Object $bound.toolRoots $legacy.toolRoots)) 'explicit JDK selection preserves all existing grants'
+  Write-Host 'PASS legacy reads, ambiguous JDK refusal and explicit selection with unchanged grants'
   $picks.jdk = @{path=$b;version='21.0.1'}
   Set-FixtureBinding 'binding-b' 'android-gradle' @{'android-gradle'=$picks}
   $probe = @{command='.\gradlew.bat'}
@@ -756,6 +776,45 @@ function Test-ProjectBindings {
     $picks.jdk.version = '21.0.2'
     Set-FixtureBinding 'binding-b' 'android-gradle' @{'android-gradle'=$picks}
     Assert-ExitSuccess (Invoke-AcceptanceTool 'execute_project_shell_write' $probe.Clone() 'binding-b') 'confirmed replacement version'
+    # Simulate a JVM notice from javac and a failing jar process. The real
+    # MXC bootstrap must preserve stderr, add the hint and skip user code.
+    $stub = Join-Path $fixture 'ResolverFixture.cs'
+    [IO.File]::WriteAllText($stub,@'
+using System;
+class ResolverFixture {
+  static int Main(string[] args) {
+    if (args.Length == 0) return 2;
+    if (args[0] == "-proc:none") {
+      Console.Error.WriteLine("Picked up JAVA_TOOL_OPTIONS");
+      return args.Length == 11 && args[5] == "-Xlint:-options" && System.IO.File.Exists(args[10]) ? 0 : 2;
+    }
+    if (args[0] != "--create" || args.Length != 8 || !System.IO.File.Exists(args[4])) return 2;
+    if (System.IO.File.ReadAllText(System.IO.Path.Combine(Environment.GetEnvironmentVariable("JAVA_HOME"),"release")).Contains("25.0.5.1"))
+      return 0;
+    Console.Error.WriteLine("java.lang.InternalError: Error loading java.security file");
+    Console.Error.WriteLine(@"Caused by: java.nio.file.AccessDeniedException: conf\security\java.security");
+    Console.Error.WriteLine("at java.base/sun.nio.fs.WindowsPath.toRealPath(Unknown Source)");
+    return 1;
+  }
+}
+'@)
+    & "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:exe "/out:$b\bin\javac.exe" $stub
+    Assert-Acceptance ($LASTEXITCODE -eq 0) 'compile synthetic JVM fixture'
+    Copy-Item -LiteralPath "$b\bin\javac.exe" -Destination "$b\bin\jar.exe" -Force
+    [IO.File]::WriteAllLines("$b\release",[string[]]@('JAVA_VERSION="25.0.4.1"','IMPLEMENTOR="JetBrains s.r.o."'))
+    $picks.jdk.version = '25.0.4.1'
+    Set-FixtureBinding 'binding-b' 'android-gradle' @{'android-gradle'=$picks}
+    $denied = Invoke-AcceptanceTool 'execute_project_shell_write' @{command='Set-Content ran bad'} 'binding-b'
+    Assert-Acceptance ($denied.exitCode -ne 0 -and $denied.stderr.Contains('WindowsPath.toRealPath') -and
+        $denied.stderr.Contains('Could not package the Java path resolver.') -and $denied.stderr.Contains('JDK-8352728') -and
+        $denied.stderr.Contains('25.0.5.1') -and ![IO.File]::Exists("$($dirs['binding-b'])\ran")) 'JDK-8352728 setup hint and blocked command'
+    [IO.File]::WriteAllLines("$b\release",[string[]]@('JAVA_VERSION="25.0.5.1"','IMPLEMENTOR="JetBrains s.r.o."'))
+    $picks.jdk.version = '25.0.5.1'
+    Set-FixtureBinding 'binding-b' 'android-gradle' @{'android-gradle'=$picks}
+    $recovered = Invoke-AcceptanceTool 'execute_project_shell_write' @{command='if (Get-Command Invoke-ForgeResolverTool -ErrorAction SilentlyContinue) { throw "Helper leaked" }; .\gradlew.bat'} 'binding-b'
+    Assert-ExitSuccess $recovered 'synthetic JBR after version reconfirmation'
+    Assert-Acceptance ($recovered.stdout.Trim() -eq $b -and !$recovered.stderr.Contains('JDK-8352728')) 'JBR recovery without warning'
+    Write-Host 'PASS synthetic JDK-8352728 failure under MXC, original diagnostics, upgrade hint and recovery'
   } finally { Stop-AcceptanceCore }
   Write-Host 'PASS two project-pinned JDKs, restart, revocation, recovery and in-place replacement'
 }
