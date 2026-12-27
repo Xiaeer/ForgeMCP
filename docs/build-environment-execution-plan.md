@@ -1,6 +1,6 @@
 # 构建环境优化执行计划
 
-**P1–P5 已验收。P6 真实项目 Android 专项通过，独立 Android 脚本仍待补验。** 以 `e01d0ed` 的行为为起点。当前项目已能同时启用 Android Gradle、Node.js / npm、Go 和 Rust / Cargo。此次要让每个项目明确选择工具版本，独立启停各环境，并按需追加自定义初始化脚本。
+**P1–P6 已验收，进入日常使用与维护。** 以 `e01d0ed` 的行为为起点。当前项目已能同时启用 Android Gradle、Node.js / npm、Go 和 Rust / Cargo。每个项目可明确选择工具版本，独立启停各环境，并按需追加自定义初始化脚本。
 
 先读[分层设计](build-environment-design.md)、[当前执行边界](forgemcp-4.0-architecture.md#项目构建环境)和[贡献指南](../CONTRIBUTING.md)。按 P1 → P6 实施，每阶段随功能补测试并记录结果。接手时先核对已有改动和验收记录，从首个未完成项继续。数据结构、函数拆分和界面布局由开发者结合现有代码决定。
 
@@ -146,4 +146,14 @@
 
 **新增提示后的回归**覆盖了桌面对不同厂商和版本的区分、PowerShell 5.1 和 7 对普通 JVM 通知与无关错误的处理。真实 MXC 中的 `-ProjectBindings` 通过合成工具模拟 JDK-8352728，确认调用端收到原错误和升级建议，初始化失败时不执行用户命令，重新确认修复版后可继续执行。
 
-**待补验的独立脚本**需要专用 Gradle、JBRSDK、Android SDK 和离线 Maven 仓库副本。按贡献指南先运行 `-GradleDistribution` 与 `-JbrSdk` 的 Wrapper 用例，再附加 `-AndroidSdk` 与 `-AndroidMaven`。本轮缺少这些材料，未在新增提示后重跑真实 APK 构建。
+**独立 Android 验收已通过。** 在 `c450118` 上重建 Release，核对已测试安装包的 11 项资源与当前输入一致。使用临时项目和独立工具链，项目命令均在普通用户的禁网 MXC 内执行。测试材料位于 Git 忽略的 `target/android-fixture/`，按[贡献指南](../CONTRIBUTING.md#本地检查)准备。
+
+```powershell
+pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -GradleDistribution target/android-fixture/gradle-9.6.1 -JbrSdk target/android-fixture/jbrsdk-25.0.5.1
+pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -GradleDistribution target/android-fixture/gradle-9.6.1 -JbrSdk target/android-fixture/jbrsdk-25.0.5.1 -AndroidSdk target/android-fixture/sdk -AndroidMaven target/android-fixture/maven
+```
+
+1. 第一轮使用 Gradle 9.6.1 和 JBRSDK 25.0.5.1（b635.117）生成真实 Wrapper。验证依赖 JAR、私有文件锁、相邻项目访问拒绝及编译错误传递。撤销缓存授权后构建被拒，仅恢复两个必要子目录的只读授权后编译成功。
+2. 第二轮使用 Android 平台 36、Build Tools 36.0.0、AGP 9.2.0 和 Kotlin 2.2.10。两份全新源码分别执行 `--offline :app:assembleOnline`，Kotlin、Java、调试签名校验及打包任务均实际执行。两份 APK 均通过 v2 验签，证书指纹一致。脚本结束后清理临时项目、APK 和测试密钥。
+
+独立验收覆盖跨 Shell 的调试签名持久化。真机运行、跨系统重启和发布签名未纳入本轮范围。后续变更 JDK、Gradle 或隔离策略时复跑上述两轮。

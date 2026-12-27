@@ -1,6 +1,6 @@
 # 本机工具与项目构建环境的分层设计
 
-**P1–P5 已验收。P6 已通过迁移、桌面、隔离及真实项目 Android 构建与调试签名验证。独立 Android 测试材料仍待补齐。** 开发顺序与验收条件见[分阶段执行计划](build-environment-execution-plan.md)。当前版本的操作步骤见 [README](../README.md#项目构建环境)，执行边界见[架构说明](forgemcp-4.0-architecture.md#项目构建环境)。
+**P1–P6 已验收。** 迁移、桌面、隔离及四类构建环境均已通过回归，包含独立 Android 冷构建与调试签名验证。开发顺序与验收条件见[分阶段执行计划](build-environment-execution-plan.md)。当前版本的操作步骤见 [README](../README.md#项目构建环境)，执行边界见[架构说明](forgemcp-4.0-architecture.md#项目构建环境)。
 
 同一台电脑上，旧项目可能需要 JDK 17，新项目使用 Android Studio 自带的 JBR，另一个项目需要独立安装的 JBRSDK。用户应当只登记一次工具位置，并能让每个项目稳定地使用选定的版本。
 
