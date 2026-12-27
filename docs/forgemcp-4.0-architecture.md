@@ -209,7 +209,9 @@ Core 可直接读取未配置环境、单一环境、逗号分隔的环境列表
 
 本机面板新建项目时使用 `--bindings <JSON>` 与 `--environment`，需覆盖本次启用的每个环境。已有项目用 `project tools <alias> bind <启用标识列表> <JSON> --project-id <UUID>`。每个环境首次绑定需完整确认全部依赖，后续可只提交要更新的依赖。未参与更新的旧环境继续沿用旧版解析。
 
-JSON 按环境标识、依赖键组织。每项都要提供 `path`，用 `path: null` 明确省略可选缓存。面板用 `version: null` 表示确认时版本未知，保存前若检测到版本需重新确认。命令行省略 `version` 字段时由 Core 检测。Core 复核登记身份、目录和标志、版本、禁止项、重叠及最小只读范围，任何一项失败均不发布本次更改。详情只可经本机 `project tools <alias> bindings --project-id <UUID>` 读取，不新增 MCP 工具或普通列表字段。
+JSON 按环境标识、依赖键组织。每项都要提供 `path`，用 `path: null` 明确省略可选缓存。面板用 `version: null` 表示没有可记录的版本。只有 JDK / JBR、Node.js、Go 和 Rust 工具链读不到版本时才显示“版本未知”。Android SDK、用户目录和缓存没有统一版本。保存前若检测到版本变化，需重新确认。命令行省略 `version` 字段时由 Core 检测。Core 复核登记身份、目录和标志、版本、禁止项、重叠及最小只读范围，任何一项失败均不发布本次更改。详情只可经本机 `project tools <alias> bindings --project-id <UUID>` 读取，不新增 MCP 工具或普通列表字段。
+
+逐项配置显示所选目录的完整路径和授权状态，按子目录授权时列出相对范围。待保存预览按环境分组，首次选择直接列出工具和授权目录，改选时保留新旧对比。预览和最终确认窗口均列出实际授权目录的完整路径。
 
 `project tools <alias> env <内置标识>|<setup.ps1>|off` 仅变更环境。`env` 支持单一内置标识；多项改用 `prepare <逗号分隔的标识列表>`，无需增加授权时不传目录。在同一个写入型 Shell 中各项按顺序独立执行，初始化脚本合计最多 16 KiB。`env <setup.ps1>` 默认追加导入的 UTF-8 快照（重新导入已有独占脚本保留独占）。`env off` 停用全部环境和脚本但保留快照。
 

@@ -42,11 +42,12 @@ namespace ForgeDesktop
                 && String.Equals(a.version,b.version,StringComparison.Ordinal);
         }
 
-        private static string BindingText(ToolBinding binding)
+        private static string BindingText(BuildDependency dep,ToolBinding binding)
         {
             if (binding == null) return "尚未确认";
             if (binding.path == null) return "不使用缓存";
-            return (binding.version ?? "版本未知") + " · " + binding.path;
+            string version = dep.VersionText(binding.version);
+            return (version == null ? "" : version + " · ") + binding.path;
         }
 
         private static bool ActiveProfile(Project project,EnvironmentDefinition profile)
@@ -111,22 +112,43 @@ namespace ForgeDesktop
             return "待授权";
         }
 
-        private BuildPlan PlanBoundBuild(EnvironmentDefinition profile,Dictionary<string,ToolBinding> bindings,Project project,IEnumerable<string> onlyKeys = null)
+        private static string BindingHeading(BuildDependency dep,ToolBinding current,ToolBinding prior)
+        {
+            string version = current.path == null ? "不使用缓存" : dep.VersionText(current.version);
+            if (prior == null || BindingEqual(prior,current))
+                return dep.label + (version == null ? "" : " " + version);
+            if (String.Equals(prior.path,current.path,StringComparison.OrdinalIgnoreCase))
+                return dep.label + " " + dep.VersionText(prior.version) + " → " + version;
+            string old = prior.path == null ? "不使用缓存" : dep.VersionText(prior.version);
+            return dep.label + " · 原选择" + (old == null ? "" : " " + old) +
+                (prior.path == null ? "" : "\n" + prior.path) + "\n→ " + (version ?? "新目录");
+        }
+
+        private const string JdkPurpose = "此 JDK / JBR 用于启动 Gradle。项目指定的守护进程 JVM 或编译工具链可能不同。";
+
+        private BuildPlan PlanBoundBuild(EnvironmentDefinition profile,Dictionary<string,ToolBinding> bindings,Project project,
+            IEnumerable<string> onlyKeys = null,Dictionary<string,ToolBinding> previous = null)
         {
             var plan = new BuildPlan { Directories=profile.directories, Confirmation=profile.confirmation };
             if (profile.id == "android-gradle" && (onlyKeys == null || onlyKeys.Contains("jdk")))
-                plan.Lines.Add("此 JDK / JBR 用于启动 Gradle；项目指定的守护进程 JVM 或编译工具链可能不同。");
+                plan.Lines.Add(JdkPurpose);
             foreach (var dep in profile.dependencies.Where(d => onlyKeys == null || onlyKeys.Contains(d.key)))
             {
+                var review = new BindingReview();
+                plan.Reviews.Add(dep.key,review);
                 ToolBinding binding;
                 if (!bindings.TryGetValue(dep.key,out binding) || binding == null ||
                     (binding.path == null && !OptionalBinding(dep)) ||
                     (binding.path != null && BuildDependency.Normalize(binding.path) == null))
                 {
-                    plan.Incomplete = true;
-                    plan.Lines.Add(dep.label + " · 未选择，请配置工具位置");
+                    plan.Incomplete = review.Problem = true;
+                    review.Status = "未选择";
+                    plan.Lines.Add(dep.label + " · " + review.Status + "，请配置工具位置");
                     continue;
                 }
+                ToolBinding prior = null;
+                if (previous != null) previous.TryGetValue(dep.key,out prior);
+                string heading = BindingHeading(dep,binding,prior);
                 if (binding.path == null)
                 {
                     if (dep.key == "gomodcache")
@@ -139,27 +161,38 @@ namespace ForgeDesktop
                         plan.Directories = "仅 Rust 工具链目录。";
                         plan.Confirmation = "Rust 工具链目录只读。此项目继续使用独立的 CARGO_HOME，不导入本机 Cargo 缓存。";
                     }
-                    plan.Lines.Add(dep.label + " · 不使用缓存，不新增授权");
+                    review.Status = "不新增授权";
+                    plan.Lines.Add(heading + " · " + review.Status);
                     continue;
                 }
                 bool warn;
                 string version = dep.ReadVersion(binding.path,out warn);
                 plan.CheckJbr(warn);
+                var grants = dep.grants.Select(child => new {
+                    Child=child, Path=Path.Combine(binding.path,child),
+                    State=BindingGrantState(dep,binding.path,child,project)
+                }).ToArray();
+                plan.Grants.AddRange(grants.Where(g => g.State == "待授权").Select(g => g.Path));
+                review.Problem = grants.Any(g => g.State != "已授权" && g.State != "待授权");
+                var states = grants.Select(g => g.State).Distinct().ToArray();
+                bool mixed = states.Length > 1;
+                review.Status = mixed ? (review.Problem ? "请检查子目录" : "部分待授权") : states.FirstOrDefault() ?? "不新增授权";
+                if (grants.Any(g => g.Child.Length != 0))
+                    review.Detail = "只读范围：" + String.Join("、",grants.Select(g =>
+                        g.Child + (mixed ? "（" + g.State + "）" : "")));
+                string scope = mixed ? "\n" + String.Join("\n",grants.Select(g => g.State + "\n" + g.Path)) :
+                    " · " + review.Status + "\n" + String.Join("\n",grants.Select(g => g.Path));
                 if (!String.Equals(version,binding.version,StringComparison.Ordinal))
                 {
-                    plan.Incomplete = true;
-                    plan.Lines.Add(dep.label + " · 已确认版本 " + (binding.version ?? "未知") +
-                        "，当前检测版本 " + (version ?? "未知") + "；请重新确认。");
+                    string warning = "当前检测版本 " + (version ?? "未知") + "，请重新确认。";
+                    heading += " · " + warning;
+                    if (review.Problem && !mixed) warning += "\n" + review.Status;
+                    review.Problem = true;
+                    review.Status = "版本已变化";
+                    review.Detail = warning + (review.Detail == null ? "" : "\n" + review.Detail);
                 }
-                else plan.Lines.Add(dep.label + " · " + (binding.version ?? "版本未知"));
-                foreach (string child in dep.grants)
-                {
-                    string state = BindingGrantState(dep,binding.path,child,project);
-                    string path = Path.Combine(binding.path,child);
-                    if (state == "待授权") plan.Grants.Add(path);
-                    else if (state != "已授权") plan.Incomplete = true;
-                    plan.Lines.Add((child.Length == 0 ? dep.label : dep.label + " · " + child) + " · " + state + "\n" + path);
-                }
+                plan.Incomplete |= review.Problem;
+                plan.Lines.Add(heading + scope);
             }
             return plan;
         }
@@ -169,7 +202,7 @@ namespace ForgeDesktop
         {
             var current = draft ?? InitialProjectBindings(profile,defaults,project);
             var dialog = CreateDialog(window,"配置 " + profile.title,
-                "为此项目明确选择每项工具。这里只编辑草稿，确认后的授权预览仍可取消。版本变化需重新选择当前版本。",
+                "这里只编辑草稿。保存时可核对完整路径，确认后才会为此项目授予只读权限。",
                 "使用这些选择",project,symbol:"Terminal");
             dialog.Width = 600;
             var panel = (StackPanel)((ScrollViewer)dialog.FindName("Body")).Content;
@@ -177,27 +210,24 @@ namespace ForgeDesktop
             var accept = (Button)dialog.FindName("Accept");
             Func<Dictionary<string,ToolBinding>> values = () => editors.Where(item => item.Value.SelectedItem != null)
                 .ToDictionary(item => item.Key,item => ((BindingOption)item.Value.SelectedItem).Value);
-            var preview = new TextBlock { TextWrapping=TextWrapping.Wrap, FontSize=12.5, LineHeight=19.5, Foreground=Brush("#353D4B") };
-            var previewBox = new Border {
-                Background=Brush("#F6F4EF"), BorderBrush=Brush("#DDD9D0"), BorderThickness=new Thickness(1),
-                CornerRadius=new CornerRadius(9), Padding=new Thickness(12,10,12,10), Margin=new Thickness(0,14,0,0),
-                Child=preview
-            };
+            var refresh = new List<Action<BuildPlan>>();
             Action update = () => {
                 var plan = PlanBoundBuild(profile,values(),project);
                 accept.IsEnabled = !plan.Incomplete;
-                preview.Text = plan.Preview;
-                previewBox.Background = Brush(plan.Incomplete ? "#FDECEB" : plan.WarnJbr ? "#FEF4E1" : "#F6F4EF");
-                previewBox.BorderBrush = Brush(plan.Incomplete ? "#EBB4AE" : plan.WarnJbr ? "#EBC98A" : "#DDD9D0");
-                preview.Foreground = Brush(plan.Incomplete ? "#8E2018" : plan.WarnJbr ? "#7C4207" : "#353D4B");
+                foreach (var render in refresh) render(plan);
             };
             foreach (var dep in profile.dependencies)
             {
-                panel.Children.Add(new TextBlock {
+                var header = new DockPanel { Margin=new Thickness(0,13,0,5) };
+                var status = new TextBlock { FontSize=12.5, VerticalAlignment=VerticalAlignment.Center };
+                DockPanel.SetDock(status,Dock.Right);
+                header.Children.Add(status);
+                header.Children.Add(new TextBlock {
                     Text=dep.label + (OptionalBinding(dep) ? "（可选）" : ""),
                     FontSize=13, FontWeight=FontWeights.SemiBold, Foreground=Brush("#171B22"),
-                    Margin=new Thickness(0,13,0,5)
+                    TextWrapping=TextWrapping.Wrap, Margin=new Thickness(0,0,8,0)
                 });
+                panel.Children.Add(header);
                 var line = new DockPanel();
                 var browse = new Button { Content="浏览…", Tag="Compact", Margin=new Thickness(8,0,0,0) };
                 DockPanel.SetDock(browse,Dock.Right);
@@ -207,6 +237,22 @@ namespace ForgeDesktop
                 System.Windows.Automation.AutomationProperties.SetName(combo,dep.label);
                 line.Children.Add(combo);
                 panel.Children.Add(line);
+                var detail = new TextBlock {
+                    FontSize=12.5, LineHeight=19, TextWrapping=TextWrapping.Wrap, Margin=new Thickness(0,4,0,0)
+                };
+                panel.Children.Add(detail);
+                refresh.Add(plan => {
+                    var review = plan.Reviews[dep.key];
+                    status.Text = review.Status;
+                    status.Foreground = Brush(review.Problem ? "#AE2A20" : review.Status == "已授权" ? "#0C624A" :
+                        review.Status == "不新增授权" ? "#666F7E" : "#8F4A06");
+                    bool jdk = dep.key == "jdk" && profile.id == "android-gradle";
+                    detail.Text = jdk ? String.Join("\n",new[] {review.Detail,JdkPurpose,
+                        plan.WarnJbr ? BuildDependency.JbrWarning : null}.Where(s => s != null)) : review.Detail;
+                    detail.Foreground = Brush(review.Problem ? "#AE2A20" : jdk && plan.WarnJbr ? "#8F4A06" : "#525B6B");
+                    detail.Visibility = String.IsNullOrEmpty(detail.Text) ? Visibility.Collapsed : Visibility.Visible;
+                    System.Windows.Automation.AutomationProperties.SetHelpText(combo,status.Text + " " + detail.Text);
+                });
                 editors.Add(dep.key,combo);
                 ToolBinding chosen;
                 current.TryGetValue(dep.key,out chosen);
@@ -214,12 +260,12 @@ namespace ForgeDesktop
                     .Concat(LegacyBindingPaths(dep,project)).Concat(new[] {defaults.Resolve(profile.id,dep),chosen == null ? null : chosen.path})
                     .Where(p => p != null).Distinct(StringComparer.OrdinalIgnoreCase);
                 foreach (string path in paths)
-                    combo.Items.Add(new BindingOption(Binding(path,dep),dep.Matches(path) ? "当前检测" : "不可用"));
-                if (OptionalBinding(dep)) combo.Items.Add(new BindingOption(Binding(null,dep),""));
+                    combo.Items.Add(new BindingOption(dep,Binding(path,dep),dep.Matches(path) ? "" : "不可用"));
+                if (OptionalBinding(dep)) combo.Items.Add(new BindingOption(dep,Binding(null,dep),""));
                 // Keep a previously confirmed version visible until the user
                 // specifically selects the replacement, even at the same path.
                 if (chosen != null && !combo.Items.OfType<BindingOption>().Any(o => BindingEqual(o.Value,chosen)))
-                    combo.Items.Insert(0,new BindingOption(chosen,"上次确认（版本已变化）"));
+                    combo.Items.Insert(0,new BindingOption(dep,chosen,"上次确认"));
                 combo.SelectedItem = combo.Items.OfType<BindingOption>().FirstOrDefault(o => BindingEqual(o.Value,chosen));
                 combo.SelectionChanged += delegate {
                     combo.ToolTip = combo.SelectedItem == null ? null : combo.SelectedItem.ToString();
@@ -230,14 +276,20 @@ namespace ForgeDesktop
                     string root = FolderPicker.Choose(dialog,"选择 " + dep.label);
                     if (root == null) return;
                     root = BuildDependency.Normalize(root);
-                    if (root == null) { preview.Text = "请选择本机磁盘上的工具目录。"; return; }
+                    if (root == null) {
+                        update();
+                        detail.Text = "请选择本机磁盘上的工具目录。" + (String.IsNullOrEmpty(detail.Text) ? "" : "\n" + detail.Text);
+                        detail.Foreground = Brush("#AE2A20");
+                        detail.Visibility = Visibility.Visible;
+                        return;
+                    }
                     var binding = Binding(root,dep);
                     var option = combo.Items.OfType<BindingOption>().FirstOrDefault(o => BindingEqual(o.Value,binding));
-                    if (option == null) combo.Items.Add(option = new BindingOption(binding,dep.Matches(root) ? "手动选择" : "不可用"));
-                    combo.SelectedItem = option;
+                    if (option == null) combo.Items.Add(option = new BindingOption(dep,binding,dep.Matches(root) ? "" : "不可用"));
+                    if (combo.SelectedItem == option) update();
+                    else combo.SelectedItem = option;
                 };
             }
-            panel.Children.Add(previewBox);
             update();
 #if PANEL_TEST
             if (exerciseProjectChoices != null) exerciseProjectChoices(editors);
@@ -250,9 +302,13 @@ namespace ForgeDesktop
         private sealed class BindingOption
         {
             internal readonly ToolBinding Value;
-            private readonly string state;
-            internal BindingOption(ToolBinding value,string label) { Value=value; state=label; }
-            public override string ToString() { return (String.IsNullOrEmpty(state) ? "" : state + " · ") + BindingText(Value); }
+            private readonly string text;
+            internal BindingOption(BuildDependency dep,ToolBinding value,string label)
+            {
+                Value=value;
+                text=(String.IsNullOrEmpty(label) ? "" : label + " · ") + BindingText(dep,value);
+            }
+            public override string ToString() { return text; }
         }
 
         private async System.Threading.Tasks.Task ApplyLatestProjectBindings()
@@ -311,7 +367,7 @@ namespace ForgeDesktop
                         CornerRadius=new CornerRadius(7), Padding=new Thickness(11,7,11,7),
                         Margin=new Thickness(24,0,0,6),
                         Child=new TextBlock {
-                            Text="当前：" + BindingText(old) + "\n" + currentPermissions + "\n默认：" + BindingText(latest) + "\n" + permissions,
+                            Text="当前：" + BindingText(dep,old) + "\n" + currentPermissions + "\n默认：" + BindingText(dep,latest) + "\n" + permissions,
                             TextWrapping=TextWrapping.Wrap, FontSize=12.5, LineHeight=19,
                             Foreground=Brush(actionable ? "#353D4B" : "#646D7C")
                         }

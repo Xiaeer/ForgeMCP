@@ -403,22 +403,19 @@ namespace ForgeDesktop
                 Dictionary<string,ToolBinding> previous;
                 bool existing=draftSaved.TryGetValue(profile.id,out previous);
                 var changed=new Dictionary<string,ToolBinding>();
+                var missing=new List<string>();
                 foreach (var dep in profile.dependencies) {
                     ToolBinding next=null,old=null;
                     if (existing) previous.TryGetValue(dep.key,out old);
-                    if (!picks.TryGetValue(dep.key,out next)) {plan.Incomplete=true;plan.Lines.Add(profile.title+" · "+dep.label+"：未选择");continue;}
+                    if (!picks.TryGetValue(dep.key,out next)) {missing.Add(dep.key);continue;}
                     bool repair=next.path!=null && dep.grants.Any(c=>BindingGrantState(dep,next.path,c,selected)=="待授权");
                     if (!before || !BindingEqual(old,next) || repair) changed.Add(dep.key,next);
                 }
-                if (!before) plan.Lines.Add((draftMode=="exclusive" ? "保存选择并暂停 " : "启用 ")+profile.title);
-                if (changed.Count==0) continue;
-                updates.Add(profile.id,changed);
-                var detail=PlanBoundBuild(profile,changed,selected,changed.Keys);
-                foreach (var dep in profile.dependencies.Where(d=>changed.ContainsKey(d.key))) {
-                    ToolBinding prior=null;
-                    if (existing) previous.TryGetValue(dep.key,out prior);
-                    plan.Lines.Add(profile.title+" / "+dep.label+"："+BindingText(prior)+" → "+BindingText(changed[dep.key]));
-                }
+                if (before && changed.Count==0 && missing.Count==0) continue;
+                if (plan.Lines.Count!=0) plan.Lines.Add("");
+                plan.Lines.Add((before ? "更新 " : draftMode=="exclusive" ? "保存选择并暂停 " : "启用 ")+profile.title);
+                if (changed.Count!=0) updates.Add(profile.id,changed);
+                var detail=PlanBoundBuild(profile,changed,selected,changed.Keys.Concat(missing),previous);
                 plan.Lines.AddRange(detail.Lines);
                 plan.Grants.AddRange(detail.Grants);plan.Incomplete|=detail.Incomplete;
             }
@@ -432,7 +429,8 @@ namespace ForgeDesktop
             bool dirty=plan.Lines.Count!=0;
             bool editable=selected.Enabled || selected.Disabled;
             bool clearOnly=draftEnabled.Count==0 && updates.Count==0 && draftMode=="off";
-            Text("ManageBuildPreview",dirty ? "待保存更改：\n"+plan.Preview : draftMode=="exclusive" ?
+            Text("ManageBuildPreview",dirty ? "待保存更改：\n"+plan.Preview+
+                (plan.Grants.Count>0 ? "\n\n确认保存后，仅为此项目新增待授权目录及其子目录的只读权限。" : "") : draftMode=="exclusive" ?
                 "独占模式下已勾选的内置环境暂停。改为追加模式或停用脚本可恢复。" :
                 "未修改。勾选或取消勾选可独立启停，保存前不会改变权限。");
             var previewBox = Find<Border>("ManageBuildPreviewBox");

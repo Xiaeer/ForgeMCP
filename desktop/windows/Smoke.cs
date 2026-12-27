@@ -111,6 +111,9 @@ namespace ForgeDesktop
             string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             Check(Commands.DisplayPath(home + @"\demo") == @"%USERPROFILE%\demo" &&
                 Commands.DisplayPath(home + @"-other\demo") == home + @"-other\demo","abbreviate only the actual profile");
+            var cache = new ToolBinding { path=home + @"\demo\cache" };
+            Check(new BindingOption(new BuildDependency { key="npm" },cache,"").ToString() == cache.path,
+                "cache picker shows the full directory without a version placeholder");
             Check(Tunnel.ProxyOrigin("http://127.0.0.1:7890/") == "http://127.0.0.1:7890","proxy origin");
             foreach (string proxy in new[] {"http://user:synthetic-value@proxy.example", "https://proxy.example/?token=synthetic-value",
                 "https://proxy.example/private", "http://proxy.example/#synthetic-value"})
@@ -592,6 +595,8 @@ namespace ForgeDesktop
             Check(buildEditors["android-gradle/jdk"].Items.OfType<BuildChoice>().Count(c => c.Entry != null && c.Version == "21.0.5") == 3,
                 "same-version JDKs separately selectable");
             Check(buildEditors["node-npm/node"].SelectedItem.ToString().Contains("版本未知"),"unknown version clearly displayed");
+            foreach (var key in new[]{"android-gradle/sdk","android-gradle/gradle","node-npm/npm","go/gomodcache","rust-cargo/cargo"})
+                Check(!buildEditors[key].SelectedItem.ToString().Contains("版本未知"),"no version expected for "+key);
             buildInventory.Merge(jdkDep,detectedJdks);
             ShowBuildEditors();
             Check(buildInventory.Preferred("android-gradle","jdk") == legacyJdk &&
@@ -680,11 +685,13 @@ namespace ForgeDesktop
             configured.Remove("sdk");
             ShowBuildChoices();
             Func<string> androidStatus = () => Find<StackPanel>("BuildChoices").Children.OfType<TextBlock>().First().Text;
-            Check(androidStatus().Contains("需配置"),"missing SDK is visible before filling the draft");
+            Check(androidStatus().Contains("需配置") && androidStatus().Contains("Android SDK：未选择"),
+                "missing SDK is visible before filling the draft");
             EditBuildPaths("add");
             SaveBuildLocations();
             Check(!addPlan.Incomplete && configured.ContainsKey("sdk") && configured["jdk"].path == legacyJdk &&
-                androidStatus().Contains("目录预检通过") && !androidStatus().Contains("未选择"),
+                androidStatus().Contains("目录预检通过") && androidStatus().Contains("21.0.5") &&
+                !androidStatus().Contains("Android SDK") && !androidStatus().Contains("版本未知"),
                 "saving defaults fills a missing SDK without replacing the chosen JDK");
             int before = accessDialogs;
             await Register();
@@ -999,6 +1006,30 @@ namespace ForgeDesktop
             foreach(string id in new[]{"node-npm","go","rust-cargo"}) EnvironmentChoice(id).IsChecked=true;
             Check(selected.toolEnvironment=="android-gradle" && Button("SaveBuildChoices").IsEnabled,"multiple checkboxes are a draft");
             string pendingNode = Path.Combine(root,"node");
+            string pending = Find<TextBlock>("ManageBuildPreview").Text;
+            Check(!pending.Contains("尚未确认") && !pending.Contains("→") &&
+                pending.Split('\n').Count(line => line == pendingNode) == 1 &&
+                pending.Split('\n').Count(line => line.StartsWith("npm 离线缓存")) == 1 &&
+                pending.Contains("Node.js 版本未知 · 待授权") && pending.Contains("npm 离线缓存 · 待授权") &&
+                pending.Contains(Path.Combine(root,@"gomodcache\cache\download")),
+                "first enable lists each dependency and exact read scope once without an empty comparison");
+            var android = environments.Single(p => p.id=="android-gradle");
+            var savedAndroid = ReadProjectBindings(selected)[android.id];
+            var partial = PlanBoundBuild(android,savedAndroid,new Project {
+                toolRoots=new[]{Path.Combine(root,@"gradle\caches")}
+            },new[]{"gradle"});
+            Check(!partial.Incomplete && partial.Grants.SequenceEqual(new[]{Path.Combine(root,@"gradle\wrapper\dists")}) &&
+                partial.Preview.Contains("已授权\n"+Path.Combine(root,@"gradle\caches")) &&
+                partial.Preview.Contains("待授权\n"+partial.Grants.Single()) &&
+                partial.Reviews["gradle"].Detail.Contains(@"wrapper\dists（待授权）"),
+                "mixed child grants retain their individual states and paths");
+            var prior = new Dictionary<string,ToolBinding> {
+                {"jdk",new ToolBinding {path=savedAndroid["jdk"].path,version="21.0.0"}}
+            };
+            var upgrade = PlanBoundBuild(android,savedAndroid,selected,new[]{"jdk"},prior);
+            Check(upgrade.Preview.Contains("21.0.0 → 21.0.1") &&
+                upgrade.Preview.Split('\n').Count(line => line == savedAndroid["jdk"].path) == 1,
+                "same-path upgrade shows both versions and only one directory");
             click("EnvironmentDirectories");
             await ApplyToolChange(selected,"block",pendingNode,"blocked");
             click("EnvironmentTab");
@@ -1038,12 +1069,18 @@ namespace ForgeDesktop
                 selected.toolRoots.OrderBy(v=>v).SequenceEqual(allRoots),"restore prior Android binding without new grants");
             // Exercise the real editor and a disable in one transaction.
             var previous = ReadProjectBindings(selected);
+            bool inlineCache = false;
             exerciseProjectChoices = editors => {
                 var combo = editors["gomodcache"];
+                var help = System.Windows.Automation.AutomationProperties.GetHelpText(combo);
+                inlineCache = !combo.SelectedItem.ToString().Contains("版本未知") &&
+                    help.Contains("已授权") && help.Contains(@"cache\download") && !help.Contains(root);
                 combo.SelectedItem = combo.Items.OfType<BindingOption>().Single(option => option.Value.path == null);
+                inlineCache &= System.Windows.Automation.AutomationProperties.GetHelpText(combo).Trim()=="不新增授权";
             };
             try { EnvironmentConfigure("go").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent)); }
             finally { exerciseProjectChoices = null; }
+            Check(inlineCache,"inline permission and relative scope follow the selected cache");
             EnvironmentChoice("rust-cargo").IsChecked=false;
             string preview = Find<TextBlock>("ManageBuildPreview").Text;
             Check(preview.Contains("停用 Rust") && preview.Contains("不使用缓存") && !preview.Contains("Node.js") &&

@@ -119,6 +119,26 @@ namespace ForgeDesktop
             return results;
         }
 
+        // SDK and cache directories have no single tool version to report.
+        private string VersionFile
+        {
+            get {
+                switch (key)
+                {
+                    case "node": return "node.exe";
+                    case "rust": return @"bin\rustc.exe";
+                    case "jdk": return "release";
+                    case "goroot": return "VERSION";
+                    default: return null;
+                }
+            }
+        }
+
+        internal string VersionText(string version)
+        {
+            return VersionFile == null ? null : version ?? "版本未知";
+        }
+
         // Only inspect static metadata. Never launch a candidate or a
         // project script to determine a version. Bound the metadata read.
         internal string ReadVersion(string root)
@@ -132,18 +152,10 @@ namespace ForgeDesktop
         internal string ReadVersion(string root,out bool warnJbr)
         {
             warnJbr = false;
-            if (!Matches(root)) return null;
+            string metadata = VersionFile;
+            if (metadata == null || !Matches(root)) return null;
             try
             {
-                string metadata;
-                switch (key)
-                {
-                    case "node": metadata = "node.exe"; break;
-                    case "rust": metadata = @"bin\rustc.exe"; break;
-                    case "jdk": metadata = "release"; break;
-                    case "goroot": metadata = "VERSION"; break;
-                    default: return null;
-                }
                 string path = Path.Combine(root,metadata);
                 Installation.CheckDirectory(Path.GetDirectoryName(path));
                 if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return null;
@@ -356,6 +368,7 @@ namespace ForgeDesktop
         internal readonly BuildToolEntry Entry;
         internal readonly bool Available;
         internal readonly string Version;
+        private readonly string versionText;
         internal readonly bool Omitted;
         internal readonly bool WarnJbr;
         internal string Path { get { return Omitted ? BuildInventory.NoCache : Entry == null ? null : Entry.path; } }
@@ -366,12 +379,14 @@ namespace ForgeDesktop
             Entry = entry;
             Available = entry != null && dep.Matches(entry.path);
             Version = Available ? dep.ReadVersion(entry.path,out WarnJbr) : null;
+            versionText = dep.VersionText(Version);
             if (entry != null && entry.version == null) entry.version = Version;
         }
 
         public override string ToString()
         {
-            return Entry == null ? (Omitted ? "不使用模块缓存" : "使用自动检测") : (Version ?? "版本未知") + " · " +
+            if (Entry == null) return Omitted ? "不使用模块缓存" : "使用自动检测";
+            return (Available && versionText != null ? versionText + " · " : "") +
                 (Available ? (WarnJbr ? "兼容性提醒" : "已找到") : "不可用") + " · " + Entry.path;
         }
 
@@ -388,12 +403,20 @@ namespace ForgeDesktop
         }
     }
 
+    internal sealed class BindingReview
+    {
+        public string Status;
+        public string Detail;
+        public bool Problem;
+    }
+
     internal sealed class BuildPlan
     {
         public string Directories;
         public string Confirmation;
         public readonly List<string> Grants = new List<string>();
         public readonly List<string> Lines = new List<string>();
+        public readonly Dictionary<string,BindingReview> Reviews = new Dictionary<string,BindingReview>();
         public bool Incomplete;
         public bool WarnJbr;
         public void CheckJbr(bool warning)
@@ -807,14 +830,20 @@ namespace ForgeDesktop
                 }
                 var picks = get();
                 var plan = PlanBoundBuild(profile,picks,project);
-                var versions = profile.dependencies.Select(d => {
-                    ToolBinding choice;
-                    return !picks.TryGetValue(d.key,out choice) ? d.label+"：未选择" :
-                        d.label+"："+(choice.path == null ? "不使用缓存" : (choice.version ?? "版本未知"));
-                });
+                var facts = new List<string>();
+                foreach (var dep in profile.dependencies)
+                {
+                    var review = plan.Reviews[dep.key];
+                    if (review.Problem) facts.Add(dep.label + "：" + review.Status);
+                    else if (picks[dep.key].path == null) facts.Add(dep.label + "：不使用缓存");
+                    else {
+                        string version = dep.VersionText(picks[dep.key].version);
+                        if (version != null) facts.Add(dep.label + " " + version);
+                    }
+                }
                 status.Text=(plan.Incomplete ? "需配置" : plan.Grants.Count > 0 ?
                     (ActiveProfile(project,profile) ? "待授权，请逐项配置后保存" : "目录预检通过 · 待授权") : "目录预检通过")+
-                    " · "+String.Join("；",versions)+(plan.WarnJbr ? "\n"+BuildDependency.JbrWarning : "");
+                    (facts.Count == 0 ? "" : " · "+String.Join("；",facts))+(plan.WarnJbr ? "\n"+BuildDependency.JbrWarning : "");
                 status.Foreground=Brush(plan.Incomplete ? "#AE2A20" : (plan.Grants.Count > 0 || plan.WarnJbr) ? "#8F4A06" : "#0C624A");
                 status.ToolTip=plan.Preview;
                 configure.Style=(Style)window.FindResource(plan.Incomplete ? "ToolActionAccent" : "ToolAction");
