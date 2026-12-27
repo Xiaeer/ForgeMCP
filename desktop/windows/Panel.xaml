@@ -50,6 +50,10 @@
     <PathGeometry x:Key="IconTray" Figures="M 12,3 V 14 M 8,10 L 12,14 L 16,10 M 4,15 V 18.5 Q 4,20 5.5,20 H 18.5 Q 20,20 20,18.5 V 15"/>
     <PathGeometry x:Key="IconShield" Figures="M 12,3 L 19.5,6 V 11.5 C 19.5,16.2 16.3,19.6 12,21 C 7.7,19.6 4.5,16.2 4.5,11.5 V 6 Z M 9,12 L 11,14 L 15.2,9.8"/>
     <PathGeometry x:Key="IconTools" Figures="M 14.5,6.5 A 4.2,4.2 0 0 0 9.6,12.2 L 4.3,17.5 A 1.6,1.6 0 0 0 6.5,19.7 L 11.8,14.4 A 4.2,4.2 0 0 0 17.5,9.5 L 15.2,11.8 L 12.2,8.8 Z"/>
+    <PathGeometry x:Key="IconCheck" Figures="M 4.5,12.5 L 9.5,17.5 L 19.5,6.5"/>
+    <PathGeometry x:Key="IconAlert" Figures="M 12,3.5 L 21,19.5 H 3 Z M 12,9.2 V 13.4 M 12,16.4 V 16.9"/>
+    <PathGeometry x:Key="IconCopy" Figures="M 9,9 H 19 Q 20.5,9 20.5,10.5 V 19.5 Q 20.5,21 19,21 H 9 Q 7.5,21 7.5,19.5 V 10.5 Q 7.5,9 9,9 Z M 5.5,15 H 4.5 Q 3,15 3,13.5 V 4.5 Q 3,3 4.5,3 H 14.5 Q 16,3 16,4.5 V 5.5"/>
+    <PathGeometry x:Key="IconOpenFolder" Figures="M 14,4 H 20 V 10 M 20,4 L 11,13 M 19,14 V 18.5 Q 19,20 17.5,20 H 5.5 Q 4,20 4,18.5 V 6.5 Q 4,5 5.5,5 H 10"/>
 
     <!-- Modern ToolTip -->
     <Style TargetType="ToolTip">
@@ -590,7 +594,9 @@
               <Trigger Property="IsEnabled" Value="False">
                 <Setter TargetName="CheckBoxFrame" Property="Background" Value="{StaticResource CanvasBg}"/>
                 <Setter TargetName="CheckBoxFrame" Property="BorderBrush" Value="{StaticResource LineStrong}"/>
+                <Setter TargetName="CheckMark" Property="Stroke" Value="{StaticResource Muted}"/>
                 <Setter Property="Foreground" Value="{StaticResource DisabledInk}"/>
+                <Setter Property="Cursor" Value="Arrow"/>
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
@@ -644,6 +650,95 @@
         </Setter.Value>
       </Setter>
     </Style>
+    <Style x:Key="SidebarStatusButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+      <Setter Property="Background" Value="{StaticResource CardBg}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource Line}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="11,9"/>
+      <Setter Property="MinHeight" Value="0"/>
+      <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="FocusRing" BorderThickness="2" BorderBrush="Transparent" CornerRadius="12">
+              <Border x:Name="Surface" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                      BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="10">
+                <ContentPresenter Margin="{TemplateBinding Padding}" VerticalAlignment="Center"
+                    HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" RecognizesAccessKey="False"/>
+              </Border>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Surface" Property="Background" Value="{StaticResource InsetBg}"/>
+                <Setter TargetName="Surface" Property="BorderBrush" Value="{StaticResource LineHover}"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="Surface" Property="Background" Value="{StaticResource HoverBg}"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="FocusRing" Property="BorderBrush" Value="{StaticResource FocusStroke}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="BuildGroupExpander" TargetType="Expander">
+      <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+      <Setter Property="Margin" Value="0,8,0,0"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Expander">
+            <Border x:Name="CardBorder" Background="{StaticResource CardBg}" BorderBrush="{StaticResource Line}"
+                    BorderThickness="1" CornerRadius="10">
+              <StackPanel>
+                <ToggleButton Content="{TemplateBinding Header}" ContentTemplate="{TemplateBinding HeaderTemplate}"
+                              IsChecked="{Binding IsExpanded, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+                              Cursor="Hand" FocusVisualStyle="{x:Null}" HorizontalContentAlignment="Stretch">
+                  <ToggleButton.Template>
+                    <ControlTemplate TargetType="ToggleButton">
+                      <Border x:Name="FocusRing" BorderBrush="Transparent" BorderThickness="2" CornerRadius="10">
+                        <Border x:Name="HeaderBox" Background="Transparent" CornerRadius="8" Padding="12,10">
+                          <DockPanel>
+                            <Path x:Name="Arrow" DockPanel.Dock="Left" Data="M 2,0 L 6.5,4.5 L 2,9" Stroke="{StaticResource Muted}" StrokeThickness="1.7"
+                                  StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                  VerticalAlignment="Center" Margin="0,0,10,0"/>
+                            <ContentPresenter ContentSource="Content" VerticalAlignment="Center" TextElement.FontSize="13.5" TextElement.FontWeight="SemiBold"/>
+                          </DockPanel>
+                        </Border>
+                      </Border>
+                      <ControlTemplate.Triggers>
+                        <Trigger Property="IsChecked" Value="True">
+                          <Setter TargetName="Arrow" Property="Data" Value="M 0,2.5 L 4.5,7 L 9,2.5"/>
+                          <Setter TargetName="Arrow" Property="Stroke" Value="{StaticResource Accent}"/>
+                        </Trigger>
+                        <Trigger Property="IsMouseOver" Value="True">
+                          <Setter TargetName="HeaderBox" Property="Background" Value="{StaticResource InsetBg}"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                          <Setter TargetName="FocusRing" Property="BorderBrush" Value="{StaticResource FocusStroke}"/>
+                        </Trigger>
+                      </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                  </ToggleButton.Template>
+                </ToggleButton>
+                <Border x:Name="InnerDivider" Height="1" Background="{StaticResource HoverBg}" Margin="12,0" Visibility="Collapsed"/>
+                <ContentPresenter x:Name="ExpandSite" Visibility="Collapsed"/>
+              </StackPanel>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsExpanded" Value="True">
+                <Setter TargetName="ExpandSite" Property="Visibility" Value="Visible"/>
+                <Setter TargetName="InnerDivider" Property="Visibility" Value="Visible"/>
+                <Setter TargetName="CardBorder" Property="BorderBrush" Value="{StaticResource LineStrong}"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
     <Style TargetType="ProgressBar">
       <Setter Property="Height" Value="5"/>
       <Setter Property="Background" Value="{StaticResource TrackBg}"/>
@@ -675,6 +770,8 @@
       <Setter Property="Foreground" Value="{StaticResource Ink}"/>
       <Setter Property="FontSize" Value="13.5"/>
       <Setter Property="MinHeight" Value="36"/>
+      <Setter Property="Padding" Value="10,5"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
       <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
       <Setter Property="ItemContainerStyle">
         <Setter.Value>
@@ -693,7 +790,13 @@
                       <Path x:Name="Tick" DockPanel.Dock="Right" Data="M 0,4.5 L 3.2,7.6 L 9,1.2" Stroke="{StaticResource Accent}"
                             StrokeThickness="1.8" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
                             VerticalAlignment="Center" Margin="8,0,0,0" Visibility="Collapsed"/>
-                      <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"/>
+                      <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" MaxWidth="560">
+                        <ContentPresenter.Resources>
+                          <Style TargetType="TextBlock">
+                            <Setter Property="TextWrapping" Value="Wrap"/>
+                          </Style>
+                        </ContentPresenter.Resources>
+                      </ContentPresenter>
                     </DockPanel>
                   </Border>
                   <ControlTemplate.Triggers>
@@ -751,7 +854,14 @@
                           Data="M 0,0 L 4,4 L 8,0" Stroke="{StaticResource Muted}" StrokeThickness="1.6"
                           StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
                     <ContentPresenter Content="{TemplateBinding SelectionBoxItem}" VerticalAlignment="Center"
-                                      ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"/>
+                                      ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}">
+                      <ContentPresenter.Resources>
+                        <Style TargetType="TextBlock">
+                          <Setter Property="TextWrapping" Value="NoWrap"/>
+                          <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+                        </Style>
+                      </ContentPresenter.Resources>
+                    </ContentPresenter>
                   </DockPanel>
                 </Border>
               </Border>
@@ -770,7 +880,7 @@
                   <Border Background="{StaticResource CardBg}" BorderBrush="{StaticResource LineStrong}" BorderThickness="1" Padding="4"
                           CornerRadius="9" MinWidth="{TemplateBinding ActualWidth}"
                           MaxHeight="{TemplateBinding MaxDropDownHeight}">
-                    <ScrollViewer CanContentScroll="True" VerticalScrollBarVisibility="Auto">
+                    <ScrollViewer CanContentScroll="False" VerticalScrollBarVisibility="Auto">
                       <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained"/>
                     </ScrollViewer>
                   </Border>
@@ -1234,7 +1344,8 @@
             <TextBlock Text="ForgeMCP" FontSize="18.5" FontWeight="SemiBold" Foreground="{StaticResource Ink}" Margin="10,0,0,1"/>
           </StackPanel>
           <StackPanel DockPanel.Dock="Bottom">
-            <Border Background="{StaticResource CardBg}" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="10" Padding="11,9" Margin="2,0,2,8">
+            <Button x:Name="HealthCardButton" Style="{StaticResource SidebarStatusButton}" Margin="0,0,0,8"
+                    ToolTip="查看运行环境详情" AutomationProperties.Name="运行环境状态">
               <StackPanel>
                 <StackPanel Orientation="Horizontal">
                   <Ellipse x:Name="HealthLight" Width="8.5" Height="8.5" Margin="0,0,8,0" Fill="{StaticResource DisabledInk}"/>
@@ -1242,7 +1353,7 @@
                 </StackPanel>
                 <TextBlock x:Name="Version" Style="{StaticResource MonoCaption}" FontSize="12" Foreground="{StaticResource Muted}" Margin="16.5,2,0,0"/>
               </StackPanel>
-            </Border>
+            </Button>
             <DockPanel x:Name="TrayActions" Margin="0,2,0,0">
               <Button x:Name="ExitPanel" DockPanel.Dock="Right" Style="{StaticResource GhostButton}" Content="退出" FontSize="12.5" MinHeight="32"
                       Padding="9,4" Foreground="{StaticResource InkSoft}" ToolTip="退出 ForgeMCP，停止面板启动的连接"/>
@@ -1275,16 +1386,23 @@
                 <TextBlock Text="项目管理"/>
               </StackPanel>
             </Button>
-            <Button x:Name="ConnectionsNav" Style="{StaticResource Nav}" AutomationProperties.Name="连接设置">
-              <StackPanel Orientation="Horizontal" Margin="4,0,0,0">
-                <Viewbox Width="18" Height="18" Margin="0,0,10,0">
-                  <Canvas Width="24" Height="24">
-                    <Path Data="{StaticResource IconLink}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
-                          StrokeThickness="1.85" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
-                  </Canvas>
-                </Viewbox>
-                <TextBlock Text="连接设置"/>
-              </StackPanel>
+            <Button x:Name="ConnectionsNav" Style="{StaticResource Nav}" HorizontalContentAlignment="Stretch" AutomationProperties.Name="连接设置">
+              <DockPanel Margin="4,0,0,0">
+                <Border x:Name="LiveConnectionBadge" DockPanel.Dock="Right" Width="16" Height="16" CornerRadius="8"
+                        Background="{StaticResource SuccessTint}" BorderBrush="{StaticResource SuccessBorder}" BorderThickness="1"
+                        VerticalAlignment="Center" Visibility="Collapsed" ToolTip="有连接服务正在运行">
+                  <Ellipse Width="6" Height="6" Fill="#128564"/>
+                </Border>
+                <StackPanel Orientation="Horizontal">
+                  <Viewbox Width="18" Height="18" Margin="0,0,10,0">
+                    <Canvas Width="24" Height="24">
+                      <Path Data="{StaticResource IconLink}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                            StrokeThickness="1.85" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                    </Canvas>
+                  </Viewbox>
+                  <TextBlock Text="连接设置"/>
+                </StackPanel>
+              </DockPanel>
             </Button>
             <Button x:Name="HealthNav" Style="{StaticResource Nav}" AutomationProperties.Name="运行环境">
               <StackPanel Orientation="Horizontal" Margin="4,0,0,0">
@@ -1305,6 +1423,12 @@
                 BorderThickness="1" CornerRadius="9" Visibility="Collapsed" Margin="0,10,0,0">
           <DockPanel>
             <Button x:Name="CloseNotice" DockPanel.Dock="Right" Style="{StaticResource GhostButton}" Padding="9,3" MinHeight="26" FontSize="12.5" Margin="10,0,0,0" Content="关闭"/>
+            <Viewbox DockPanel.Dock="Left" Width="15" Height="15" Margin="0,0,9,0" VerticalAlignment="Center">
+              <Canvas Width="24" Height="24">
+                <Path x:Name="NoticeIcon" Data="{StaticResource IconCheck}" Stroke="{StaticResource SuccessText}"
+                      StrokeThickness="2.2" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+              </Canvas>
+            </Viewbox>
             <TextBlock x:Name="NoticeText" FontSize="13" Foreground="{StaticResource SuccessText}" MaxHeight="84" TextTrimming="CharacterEllipsis"/>
           </DockPanel>
         </Border>
@@ -1413,9 +1537,22 @@
                                     </Viewbox>
                                   </Border>
                                   <StackPanel VerticalAlignment="Center">
-                                    <TextBlock Text="{Binding alias}" ToolTip="{Binding alias}" FontSize="15" FontWeight="SemiBold"
-                                               Foreground="{StaticResource Ink}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"/>
-                                    <TextBlock Text="{Binding projectRoot}" ToolTip="{Binding projectRoot}" Style="{StaticResource MonoCaption}"
+                                    <Grid>
+                                      <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto" MaxWidth="100"/>
+                                      </Grid.ColumnDefinitions>
+                                      <Border Grid.Column="1" Visibility="{Binding HasEnvironmentBadge}"
+                                              Background="{StaticResource InsetBg}" BorderBrush="{StaticResource Line}" BorderThickness="1"
+                                              CornerRadius="5" Padding="6,1" Margin="8,0,0,0" VerticalAlignment="Center"
+                                              ToolTip="{Binding EnvironmentTooltip}">
+                                        <TextBlock Text="{Binding EnvironmentBadge}" FontSize="11.5" Foreground="{StaticResource InkSoft}"
+                                                   TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" MaxWidth="78"/>
+                                      </Border>
+                                      <TextBlock Text="{Binding alias}" ToolTip="{Binding alias}" FontSize="15" FontWeight="SemiBold"
+                                                 Foreground="{StaticResource Ink}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"/>
+                                    </Grid>
+                                    <TextBlock Text="{Binding DisplayRoot}" ToolTip="{Binding DisplayRoot}" Style="{StaticResource MonoCaption}"
                                                FontSize="12.5" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
                                   </StackPanel>
                                 </DockPanel>
@@ -1557,13 +1694,19 @@
                 </StackPanel>
               </Border>
               <Border Visibility="{Binding Visibility, ElementName=ConnectionSummary}" Background="{StaticResource SidebarBg}"
-                      BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" Padding="12,6" Margin="0,0,0,11">
-                <WrapPanel x:Name="ConnectionSummary">
-                  <TextBlock x:Name="ConnectionLabel" Style="{StaticResource Caption}" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource InkSoft}" Margin="0,0,10,0"/>
-                  <TextBlock x:Name="ConnectionGrantCount" Style="{StaticResource Caption}" FontSize="13" FontWeight="SemiBold"
-                             Foreground="{StaticResource Ink}" Margin="0,0,14,0"/>
-                  <TextBlock x:Name="ConnectionGrantHint" Style="{StaticResource Caption}" Visibility="Collapsed"/>
-                </WrapPanel>
+                      BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" Padding="12,5" Margin="0,0,0,11">
+                <DockPanel>
+                  <Button x:Name="GoGrantProjects" DockPanel.Dock="Right" Style="{StaticResource GhostButton}"
+                          Content="前往授权 →" Foreground="{StaticResource AccentDeep}" FontSize="12.5" FontWeight="SemiBold"
+                          Padding="8,2" MinHeight="24" Margin="8,0,-4,0" Visibility="Collapsed" VerticalAlignment="Center"
+                          ToolTip="跳转到项目管理，为当前连接分配项目权限"/>
+                  <WrapPanel x:Name="ConnectionSummary" VerticalAlignment="Center">
+                    <TextBlock x:Name="ConnectionLabel" Style="{StaticResource Caption}" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource InkSoft}" Margin="0,0,10,0"/>
+                    <TextBlock x:Name="ConnectionGrantCount" Style="{StaticResource Caption}" FontSize="13" FontWeight="SemiBold"
+                               Foreground="{StaticResource Ink}" Margin="0,0,14,0"/>
+                    <TextBlock x:Name="ConnectionGrantHint" Style="{StaticResource Caption}" Visibility="Collapsed"/>
+                  </WrapPanel>
+                </DockPanel>
               </Border>
             </StackPanel>
             <ScrollViewer x:Name="ConnectionScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
@@ -1743,7 +1886,10 @@
                     <StackPanel>
                       <DockPanel>
                         <Button x:Name="Connect" DockPanel.Dock="Right" Content="启动隧道" Style="{StaticResource Primary}"/>
-                        <TextBlock x:Name="CloudStatus" Style="{StaticResource H2}" Text="尚未配置"/>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                          <Ellipse x:Name="CloudStatusDot" Width="8.5" Height="8.5" Margin="0,0,9,0" Fill="{StaticResource DisabledInk}" VerticalAlignment="Center"/>
+                          <TextBlock x:Name="CloudStatus" Style="{StaticResource H2}" Text="尚未配置"/>
+                        </StackPanel>
                       </DockPanel>
                       <TextBlock x:Name="CloudTip" Style="{StaticResource Caption}" Margin="0,8,0,0" Text="需要 PowerShell 7 和已有的 tunnel-client 连接凭据。退出 ForgeMCP 会停止由面板启动的隧道。"/>
                       <Border Background="{StaticResource InsetBg}" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="7" Padding="11,7" Margin="0,10,0,0">
@@ -1785,15 +1931,29 @@
                           <DockPanel>
                             <Button x:Name="GetClient" DockPanel.Dock="Right" Content="获取官方版" Style="{StaticResource SubtleAccentButton}" ToolTip="从 OpenAI 的 GitHub 发行页下载并校验 Windows x64 客户端" Margin="8,0,0,0"/>
                             <Button x:Name="PickClient" DockPanel.Dock="Right" Content="浏览" Margin="8,0,0,0"/>
-                            <TextBox x:Name="ClientPath" FontFamily="Consolas, Microsoft YaHei UI" ToolTip="仅支持校验通过的兼容客户端" AutomationProperties.Name="隧道客户端路径"/>
+                            <Grid>
+                              <TextBox x:Name="ClientPath" FontFamily="Consolas, Microsoft YaHei UI" ToolTip="仅支持校验通过的兼容客户端" AutomationProperties.Name="隧道客户端路径"/>
+                              <TextBlock Style="{StaticResource Watermark}" Tag="{Binding Text,ElementName=ClientPath}" Text="选择或获取官方兼容版 tunnel-client.exe"/>
+                            </Grid>
                           </DockPanel>
                           <TextBlock Text="隧道 ID" Style="{StaticResource Field}"/>
-                          <TextBox x:Name="TunnelId" FontFamily="Consolas, Microsoft YaHei UI" MaxLength="39" ToolTip="tunnel_ 开头的完整 ID" AutomationProperties.Name="隧道 ID"/>
+                          <Grid>
+                            <TextBox x:Name="TunnelId" FontFamily="Consolas, Microsoft YaHei UI" MaxLength="39" IsUndoEnabled="False" ToolTip="tunnel_ 开头的完整 ID" AutomationProperties.Name="隧道 ID"/>
+                            <TextBlock Style="{StaticResource Watermark}" Tag="{Binding Text,ElementName=TunnelId}" Text="tunnel_ 开头的完整隧道 ID"/>
+                          </Grid>
                           <TextBlock Text="控制平面 API 密钥" Style="{StaticResource Field}"/>
-                          <PasswordBox x:Name="ApiKey" MaxLength="4096" AutomationProperties.Name="控制平面 API 密钥"/>
+                          <Grid>
+                            <PasswordBox x:Name="ApiKey" MaxLength="4096" AutomationProperties.Name="控制平面 API 密钥"/>
+                            <TextBlock x:Name="ApiKeyPlaceholder" IsHitTestVisible="False" Foreground="{StaticResource PlaceholderInk}"
+                                       FontSize="13.5" Margin="11,0,10,0" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
+                                       Text="粘贴隧道控制平面 API 密钥"/>
+                          </Grid>
                           <TextBlock Margin="0,5,0,0" Style="{StaticResource Caption}" Text="密钥由 Windows 加密保存在当前账户下。"/>
                           <Expander Header="HTTP 代理（可选）" Margin="0,11,0,0">
-                            <TextBox x:Name="Proxy" FontFamily="Consolas, Microsoft YaHei UI" Margin="0,7,0,0" ToolTip="仅用于隧道客户端" AutomationProperties.Name="HTTP 代理地址"/>
+                            <Grid Margin="0,7,0,0">
+                              <TextBox x:Name="Proxy" FontFamily="Consolas, Microsoft YaHei UI" IsUndoEnabled="False" ToolTip="仅用于隧道客户端，请勿填写账号或密码" AutomationProperties.Name="HTTP 代理地址"/>
+                              <TextBlock Style="{StaticResource Watermark}" Tag="{Binding Text,ElementName=Proxy}" Text="例如 http://127.0.0.1:7890"/>
+                            </Grid>
                           </Expander>
                           <WrapPanel Margin="0,14,0,0">
                             <Button x:Name="SaveCloud" Content="保存配置" Style="{StaticResource Primary}"/>
@@ -1853,7 +2013,13 @@
                 </Border>
                 <Border Style="{StaticResource Card}" Padding="20,17">
                   <StackPanel>
-                    <TextBlock Text="本地数据" Style="{StaticResource H2}"/>
+                    <DockPanel>
+                      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                        <Button x:Name="CopyLocalRoot" Style="{StaticResource GhostButton}" Padding="9,3" MinHeight="28" FontSize="12.5" Content="复制路径" ToolTip="复制完整的本地数据目录路径，可能包含用户名"/>
+                        <Button x:Name="OpenLocalRoot" Style="{StaticResource GhostButton}" Padding="9,3" MinHeight="28" FontSize="12.5" Margin="4,0,0,0" Content="打开目录" ToolTip="在资源管理器中打开本地数据目录"/>
+                      </StackPanel>
+                      <TextBlock Text="本地数据" Style="{StaticResource H2}"/>
+                    </DockPanel>
                     <Border Background="{StaticResource InsetBg}" BorderBrush="{StaticResource Line}" BorderThickness="1"
                             CornerRadius="7" Padding="10,6" Margin="0,9,0,8">
                       <TextBlock x:Name="LocalRoot" Style="{StaticResource MonoCaption}" FontSize="12.5" Foreground="{StaticResource Ink}"/>
@@ -1867,7 +2033,18 @@
         </Grid>
       </DockPanel>
     </Grid>
-    <Grid x:Name="Shade" Visibility="Collapsed" Background="#52171B22">
+    <Grid x:Name="Shade" Visibility="Collapsed" Background="#52171B22" ClipToBounds="True">
+      <Border x:Name="ShadeBackdrop" Background="Transparent"/>
+      <Border HorizontalAlignment="Right" Width="16" Margin="0,0,472,0" IsHitTestVisible="False"
+              Visibility="{Binding Visibility, ElementName=ProjectPane}">
+        <Border.Background>
+          <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+            <GradientStop Color="#00171B22" Offset="0"/>
+            <GradientStop Color="#14171B22" Offset="0.6"/>
+            <GradientStop Color="#28171B22" Offset="1"/>
+          </LinearGradientBrush>
+        </Border.Background>
+      </Border>
       <Border x:Name="ProjectPane" HorizontalAlignment="Right" Width="472" Background="{StaticResource SidebarBg}"
               BorderBrush="{StaticResource LineStrong}" BorderThickness="1,0,0,0" Padding="22,15,18,13">
         <DockPanel>
@@ -1884,55 +2061,112 @@
             <TextBlock x:Name="SheetTitle" Style="{StaticResource H2}" FontSize="20" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
                        ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
           </DockPanel>
-          <TextBlock DockPanel.Dock="Bottom" x:Name="SheetError" Foreground="{StaticResource DangerText}" FontSize="12.5" MaxHeight="117" TextTrimming="CharacterEllipsis" Margin="0,10,4,0">
-            <TextBlock.Style>
-              <Style TargetType="TextBlock" BasedOn="{StaticResource {x:Type TextBlock}}">
+          <Border DockPanel.Dock="Bottom" Background="{StaticResource DangerTint}" BorderBrush="{StaticResource DangerBorder}"
+                  BorderThickness="1" CornerRadius="8" Padding="11,8" Margin="0,8,4,0">
+            <Border.Style>
+              <Style TargetType="Border">
                 <Style.Triggers>
-                  <Trigger Property="Text" Value=""><Setter Property="Visibility" Value="Collapsed"/></Trigger>
+                  <DataTrigger Binding="{Binding Text, ElementName=SheetError}" Value="">
+                    <Setter Property="Visibility" Value="Collapsed"/>
+                  </DataTrigger>
+                  <DataTrigger Binding="{Binding Text, ElementName=SheetError}" Value="{x:Null}">
+                    <Setter Property="Visibility" Value="Collapsed"/>
+                  </DataTrigger>
                 </Style.Triggers>
               </Style>
-            </TextBlock.Style>
-          </TextBlock>
+            </Border.Style>
+            <TextBlock x:Name="SheetError" Foreground="{StaticResource DangerText}" FontSize="12.5" LineHeight="19" MaxHeight="117" TextTrimming="CharacterEllipsis"/>
+          </Border>
+          <Border x:Name="SheetFooter" DockPanel.Dock="Bottom" Visibility="Collapsed" BorderBrush="{StaticResource Line}"
+                  BorderThickness="0,1,0,0" Padding="0,12,4,0" Margin="0,8,0,0">
+            <Grid>
+              <DockPanel x:Name="AddFooter" Visibility="Collapsed">
+                <Button x:Name="Register" Style="{StaticResource Primary}" Content="确认添加" DockPanel.Dock="Right" MinWidth="124"/>
+                <Button x:Name="CancelAdd" Content="取消" DockPanel.Dock="Right" Margin="0,0,8,0" MinWidth="78"/>
+                <TextBlock Style="{StaticResource Caption}" VerticalAlignment="Center" Text="可随时在管理中修改权限"/>
+              </DockPanel>
+              <DockPanel x:Name="BuildFooter" Visibility="Collapsed">
+                <Button x:Name="SaveBuildPaths" Content="保存本机默认值" Style="{StaticResource Primary}" DockPanel.Dock="Right"/>
+                <Button x:Name="DetectBuildPaths" Content="重新检测全部" DockPanel.Dock="Left"/>
+              </DockPanel>
+            </Grid>
+          </Border>
           <ScrollViewer x:Name="ProjectPaneScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
             <Grid Margin="0,0,6,0">
               <StackPanel x:Name="BuildSheet" Visibility="Collapsed">
-                <TextBlock Style="{StaticResource Caption}" Text="展开环境以选择默认工具和缓存。目录预检只检查标志文件，不代表离线依赖齐全或构建成功。保存仅更新本机默认值，不修改已有项目或授予目录权限。"/>
-                <StackPanel x:Name="BuildPaths"/>
-                <WrapPanel HorizontalAlignment="Right" Margin="0,18,0,0">
-                  <Button x:Name="DetectBuildPaths" Content="重新检测全部" Margin="0,0,8,0"/>
-                  <Button x:Name="SaveBuildPaths" Content="保存本机默认值" Style="{StaticResource Primary}"/>
-                </WrapPanel>
+                <Border Background="{StaticResource InsetBg}" BorderBrush="{StaticResource Line}" BorderThickness="1"
+                        CornerRadius="9" Padding="12,9" Margin="0,0,0,4">
+                  <TextBlock Style="{StaticResource Caption}" Text="展开环境以选择默认工具和缓存。目录预检只检查标志文件，不代表离线依赖齐全或构建成功。保存仅更新本机默认值，不修改已有项目或授予目录权限。"/>
+                </Border>
+                <StackPanel x:Name="BuildPaths" Margin="0,2,0,8"/>
               </StackPanel>
               <StackPanel x:Name="AddSheet">
                 <TextBlock Text="项目文件夹" Style="{StaticResource Field}" Margin="0,2,0,6"/>
                 <DockPanel>
                   <Button x:Name="BrowseProject" Content="浏览" DockPanel.Dock="Right" Margin="8,0,0,0"/>
-                  <TextBox x:Name="ProjectPath" FontFamily="Consolas, Microsoft YaHei UI" AutomationProperties.Name="项目文件夹路径"/>
+                  <Grid>
+                    <TextBox x:Name="ProjectPath" FontFamily="Consolas, Microsoft YaHei UI" AutomationProperties.Name="项目文件夹路径"/>
+                    <TextBlock Style="{StaticResource Watermark}" Tag="{Binding Text,ElementName=ProjectPath}" Text="选择或粘贴本地代码文件夹路径"/>
+                  </Grid>
                 </DockPanel>
                 <TextBlock Text="项目代号" Style="{StaticResource Field}"/>
-                <TextBox x:Name="Alias" FontFamily="Consolas, Microsoft YaHei UI" MaxLength="64" AutomationProperties.Name="项目代号"/>
-                <TextBlock Style="{StaticResource Caption}" Margin="0,5,0,16" Text="可用英文字母、数字、点、连字符和下划线。"/>
-                <Border Background="{StaticResource CardBg}" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="11" Padding="15,13">
+                <Grid>
+                  <TextBox x:Name="Alias" FontFamily="Consolas, Microsoft YaHei UI" MaxLength="64" AutomationProperties.Name="项目代号"/>
+                  <TextBlock Style="{StaticResource Watermark}" Tag="{Binding Text,ElementName=Alias}" Text="例如 my-app"/>
+                </Grid>
+                <TextBlock Style="{StaticResource Caption}" Margin="0,5,0,14" Text="可用英文字母、数字、点、连字符和下划线。"/>
+                <Border Background="{StaticResource CardBg}" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="11" Padding="15,12">
                   <StackPanel>
                     <TextBlock Text="文件读写" FontSize="14.5" FontWeight="SemiBold" Foreground="{StaticResource Ink}"/>
-                    <TextBlock Style="{StaticResource Caption}" Margin="0,5,0,12" Text="默认仅本地 MCP 可读写。请先检查项目中是否存放密钥。添加后可在「管理」中单独授权 ChatGPT 隧道或 Gemini。"/>
-                    <Border Height="1" Background="{StaticResource HoverBg}" Margin="0,0,0,12"/>
+                    <TextBlock Style="{StaticResource Caption}" Margin="0,4,0,10" Text="默认仅本地 MCP 可读写。请先检查项目中是否存放密钥。添加后可在「管理」中单独授权 ChatGPT 隧道或 Gemini。"/>
+                    <Border Height="1" Background="{StaticResource HoverBg}" Margin="0,0,0,10"/>
                     <CheckBox x:Name="AllowShell" FontSize="13.5" FontWeight="SemiBold" Content="允许隔离命令和受控 Git"/>
-                    <TextBlock x:Name="AllowHint" Margin="30,5,0,0" Style="{StaticResource Caption}"/>
+                    <TextBlock x:Name="AllowHint" Margin="30,4,0,0" Style="{StaticResource Caption}"/>
                   </StackPanel>
                 </Border>
-                <DockPanel Margin="0,16,0,6">
-                  <Button x:Name="AddBuildPaths" DockPanel.Dock="Right" Content="本机默认值" MinHeight="30" Padding="10,4"/>
-                  <TextBlock Style="{StaticResource H2}" Text="构建环境" VerticalAlignment="Center"/>
-                </DockPanel>
-                <StackPanel x:Name="BuildChoices"/>
-                <TextBlock x:Name="BuildPreview" Style="{StaticResource Caption}" Margin="0,6,0,0" TextWrapping="Wrap"/>
-                <Button x:Name="Register" Style="{StaticResource Primary}" Content="确认添加" Margin="0,20,0,0" HorizontalAlignment="Right" MinWidth="112"/>
+                <Border Background="{StaticResource CardBg}" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="11" Padding="15,12" Margin="0,10,0,8">
+                  <StackPanel>
+                    <DockPanel Margin="0,0,0,8">
+                      <Button x:Name="AddBuildPaths" DockPanel.Dock="Right" Style="{StaticResource ToolAction}" Content="本机默认值" MinHeight="28" Padding="10,3"/>
+                      <TextBlock FontSize="14.5" FontWeight="SemiBold" Foreground="{StaticResource Ink}" Text="构建环境" VerticalAlignment="Center"/>
+                    </DockPanel>
+                    <Border Height="1" Background="{StaticResource HoverBg}" Margin="0,0,0,4"/>
+                    <StackPanel x:Name="BuildChoices"/>
+                    <Border x:Name="AddBuildPreviewBox" Background="{StaticResource InsetBg}" BorderBrush="{StaticResource Line}" BorderThickness="1"
+                            CornerRadius="8" Padding="11,8" Margin="0,10,0,0">
+                      <TextBlock x:Name="BuildPreview" Style="{StaticResource Caption}" LineHeight="19.5" TextWrapping="Wrap"/>
+                    </Border>
+                  </StackPanel>
+                </Border>
               </StackPanel>
               <StackPanel x:Name="ManageSheet">
-                <Border Background="{StaticResource InsetBg}" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="7" Padding="10,5" Margin="0,0,0,9">
-                  <TextBlock x:Name="SelectedPath" Style="{StaticResource MonoCaption}" FontSize="12.5" Foreground="{StaticResource InkSoft}"
-                             ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                <Border Background="{StaticResource InsetBg}" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="7" Padding="10,4,5,4" Margin="0,0,0,9">
+                  <DockPanel>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="6,0,0,0">
+                      <TextBlock x:Name="PathCopied" Text="已复制" Visibility="Collapsed" Foreground="{StaticResource SuccessText}" FontSize="12" Margin="0,0,4,0"/>
+                      <Button x:Name="CopyProjectPath" Style="{StaticResource GhostButton}" Width="24" Height="24" MinHeight="24" Padding="0"
+                              ToolTip="复制完整项目路径，可能包含用户名" AutomationProperties.Name="复制项目路径">
+                        <Viewbox Width="13" Height="13">
+                          <Canvas Width="24" Height="24">
+                            <Path Data="{StaticResource IconCopy}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  StrokeThickness="1.9" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                          </Canvas>
+                        </Viewbox>
+                      </Button>
+                      <Button x:Name="OpenProjectFolder" Style="{StaticResource GhostButton}" Width="24" Height="24" MinHeight="24" Padding="0" Margin="2,0,0,0"
+                              ToolTip="在资源管理器中打开项目文件夹" AutomationProperties.Name="打开项目文件夹">
+                        <Viewbox Width="13" Height="13">
+                          <Canvas Width="24" Height="24">
+                            <Path Data="{StaticResource IconOpenFolder}" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  StrokeThickness="1.9" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                          </Canvas>
+                        </Viewbox>
+                      </Button>
+                    </StackPanel>
+                    <TextBlock x:Name="SelectedPath" Style="{StaticResource MonoCaption}" FontSize="12.5" Foreground="{StaticResource InkSoft}"
+                               TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                               ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+                  </DockPanel>
                 </Border>
                 <Border Style="{StaticResource Card}" CornerRadius="11" Padding="14,10" Margin="0,0,0,9">
                   <StackPanel>
@@ -2081,6 +2315,12 @@
                   </Canvas>
                 </Viewbox>
               </Button>
+              <Viewbox DockPanel.Dock="Left" Width="15" Height="15" Margin="0,0,9,0" VerticalAlignment="Center">
+                <Canvas Width="24" Height="24">
+                  <Path x:Name="ToolsNoticeIcon" Data="{StaticResource IconCheck}" Stroke="{StaticResource SuccessText}"
+                        StrokeThickness="2.2" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                </Canvas>
+              </Viewbox>
               <TextBlock x:Name="ToolsMessage" MaxHeight="65" TextTrimming="CharacterEllipsis"
                          ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" FontSize="13" LineHeight="20"/>
             </DockPanel>
@@ -2190,46 +2430,74 @@
                 </Border>
               </Grid>
             </DockPanel>
-            <ScrollViewer x:Name="EnvironmentPage" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-              <StackPanel Margin="0,0,5,0">
-                <DockPanel Margin="0,2,0,16">
-                  <Button x:Name="DisableEnvironment" DockPanel.Dock="Right" Content="停用自定义脚本" VerticalAlignment="Center" Margin="16,0,0,0"/>
-                  <StackPanel>
-                    <TextBlock x:Name="EnvironmentStatus" Style="{StaticResource H2}"/>
-                    <TextBlock x:Name="EnvironmentHint" Style="{StaticResource Caption}" Margin="0,4,0,0"/>
+            <DockPanel x:Name="EnvironmentPage" Visibility="Collapsed">
+              <Border DockPanel.Dock="Bottom" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Padding="0,11,5,0" Margin="0,6,0,0">
+                <DockPanel>
+                  <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="CancelBuildChoices" Content="放弃更改" Margin="0,0,8,0"/>
+                    <Button x:Name="SaveBuildChoices" Style="{StaticResource Primary}" Content="保存配置" MinWidth="104"/>
+                  </StackPanel>
+                  <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="EnvironmentDirectories" Content="查看目录权限" Margin="0,0,10,0"/>
+                    <Border x:Name="EnvironmentDirtyBadge" Visibility="Collapsed" Background="{StaticResource AccentTint}"
+                            BorderBrush="{StaticResource AccentBorder}" BorderThickness="1" CornerRadius="5" Padding="8,3" VerticalAlignment="Center">
+                      <TextBlock Text="有未保存更改" Foreground="{StaticResource AccentDeep}" FontSize="12" FontWeight="SemiBold"/>
+                    </Border>
                   </StackPanel>
                 </DockPanel>
-                <WrapPanel Margin="0,0,0,12">
-                  <Button x:Name="EditBuildPaths" Content="本机默认值" Margin="0,0,8,0"/>
-                  <Button x:Name="ApplyLatestBuildPaths" Content="应用最新全局配置" Margin="0,0,8,0"/>
-                  <Button x:Name="RefreshBuildPaths" Content="重新检测"/>
-                </WrapPanel>
-                <StackPanel x:Name="ManageBuildChoices" AutomationProperties.Name="项目构建环境"/>
-
-                <Border Style="{StaticResource Card}" Padding="20,17">
-                  <StackPanel>
-                    <TextBlock Text="自定义脚本" Style="{StaticResource H2}"/>
-                    <TextBlock x:Name="CustomEnvironmentStatus" Style="{StaticResource Caption}" Margin="0,5,0,0"/>
-                    <TextBlock Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,5,0,8" Text="仅写入型 Shell 运行已保存快照。追加模式在匹配的内置环境后执行；独占模式暂停内置环境。组合脚本（含包装）最多 16 KiB。"/>
-                    <ComboBox x:Name="CustomEnvironmentMode" SelectedIndex="0" Margin="0,0,0,8" AutomationProperties.Name="自定义脚本模式">
-                      <ComboBoxItem Content="停用（保留快照）"/>
-                      <ComboBoxItem Content="追加模式（推荐）"/>
-                      <ComboBoxItem Content="独占模式"/>
-                    </ComboBox>
-                    <WrapPanel>
-                      <Button x:Name="ImportEnvironment" Content="导入脚本…" Margin="0,0,8,0"/>
-                      <Button x:Name="ViewEnvironment" Content="查看脚本"/>
-                    </WrapPanel>
-                  </StackPanel>
-                </Border>
-                <TextBlock x:Name="ManageBuildPreview" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,8,0,8"/>
-                <WrapPanel Margin="0,4,0,16">
-                  <Button x:Name="SaveBuildChoices" Style="{StaticResource Primary}" Content="保存配置" Margin="0,0,8,0"/>
-                  <Button x:Name="CancelBuildChoices" Content="放弃更改" Margin="0,0,8,0"/>
-                  <Button x:Name="EnvironmentDirectories" Content="查看目录权限"/>
-                </WrapPanel>
-              </StackPanel>
-            </ScrollViewer>
+              </Border>
+              <ScrollViewer x:Name="EnvironmentScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel Margin="0,0,5,0">
+                  <DockPanel Margin="0,2,0,14">
+                    <Button x:Name="DisableEnvironment" DockPanel.Dock="Right" Content="停用自定义脚本" Style="{StaticResource DangerButton}"
+                            Padding="12,5" MinHeight="32" FontSize="12.5" VerticalAlignment="Center" Margin="16,0,0,0"/>
+                    <StackPanel>
+                      <TextBlock x:Name="EnvironmentStatus" Style="{StaticResource H2}"/>
+                      <TextBlock x:Name="EnvironmentHint" Style="{StaticResource Caption}" Margin="0,3,0,0"/>
+                    </StackPanel>
+                  </DockPanel>
+                  <Border Style="{StaticResource Card}" Padding="20,16" Margin="0,0,0,12">
+                    <StackPanel>
+                      <DockPanel Margin="0,0,0,10">
+                        <WrapPanel DockPanel.Dock="Right" VerticalAlignment="Center" Margin="12,0,0,0">
+                          <Button x:Name="EditBuildPaths" Style="{StaticResource ToolAction}" Content="本机默认值" Margin="0,0,8,0"/>
+                          <Button x:Name="ApplyLatestBuildPaths" Style="{StaticResource ToolAction}" Content="应用最新全局配置" Margin="0,0,8,0"/>
+                          <Button x:Name="RefreshBuildPaths" Style="{StaticResource ToolAction}" Content="重新检测"/>
+                        </WrapPanel>
+                        <TextBlock Text="内置构建环境" Style="{StaticResource H2}" VerticalAlignment="Center"/>
+                      </DockPanel>
+                      <Border Height="1" Background="{StaticResource HoverBg}" Margin="0,0,0,4"/>
+                      <StackPanel x:Name="ManageBuildChoices" AutomationProperties.Name="项目构建环境"/>
+                    </StackPanel>
+                  </Border>
+                  <Border Style="{StaticResource Card}" Padding="20,16" Margin="0,0,0,12">
+                    <StackPanel>
+                      <DockPanel>
+                        <Border DockPanel.Dock="Right" Background="{StaticResource InsetBg}" BorderBrush="{StaticResource Line}" BorderThickness="1"
+                                CornerRadius="5" Padding="8,2" VerticalAlignment="Center" Margin="12,0,0,0">
+                          <TextBlock x:Name="CustomEnvironmentStatus" Style="{StaticResource Caption}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource InkSoft}"/>
+                        </Border>
+                        <TextBlock Text="自定义脚本" Style="{StaticResource H2}" VerticalAlignment="Center"/>
+                      </DockPanel>
+                      <TextBlock Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,6,0,12" Text="仅写入型 Shell 运行已保存快照。追加模式在匹配的内置环境后执行；独占模式暂停内置环境。组合脚本（含包装）最多 16 KiB。"/>
+                      <WrapPanel VerticalAlignment="Center">
+                        <ComboBox x:Name="CustomEnvironmentMode" SelectedIndex="0" Width="216" MinHeight="34" Margin="0,0,10,0" AutomationProperties.Name="自定义脚本模式">
+                          <ComboBoxItem Content="停用（保留快照）"/>
+                          <ComboBoxItem Content="追加模式（推荐）"/>
+                          <ComboBoxItem Content="独占模式"/>
+                        </ComboBox>
+                        <Button x:Name="ImportEnvironment" Style="{StaticResource ToolAction}" MinHeight="34" Content="导入脚本…" Margin="0,0,8,0"/>
+                        <Button x:Name="ViewEnvironment" Style="{StaticResource ToolAction}" MinHeight="34" Content="查看脚本"/>
+                      </WrapPanel>
+                    </StackPanel>
+                  </Border>
+                  <Border x:Name="ManageBuildPreviewBox" Background="{StaticResource InsetBg}" BorderBrush="{StaticResource Line}"
+                          BorderThickness="1" CornerRadius="10" Padding="15,12" Margin="0,0,0,8">
+                    <TextBlock x:Name="ManageBuildPreview" Style="{StaticResource Caption}" LineHeight="20" TextWrapping="Wrap"/>
+                  </Border>
+                </StackPanel>
+              </ScrollViewer>
+            </DockPanel>
             <DockPanel x:Name="DirectoryPage" Visibility="Collapsed">
               <DockPanel DockPanel.Dock="Top" Margin="0,0,5,12">
                 <Button DockPanel.Dock="Right" x:Name="AddTool" Style="{StaticResource Primary}" Content="添加目录" Margin="8,0,0,0"/>
@@ -2246,7 +2514,7 @@
                   <ComboBoxItem Content="自动和系统授权"/><ComboBoxItem Content="已禁止"/>
                 </ComboBox>
                 <Grid>
-                  <TextBox x:Name="DirectoryText" Padding="36,7,12,7" AutomationProperties.Name="按程序名或路径筛选目录"/>
+                  <TextBox x:Name="DirectoryText" Padding="36,7,35,7" AutomationProperties.Name="按程序名或路径筛选目录"/>
                   <Viewbox Width="15" Height="15" HorizontalAlignment="Left" Margin="13,0,0,0" IsHitTestVisible="False">
                     <Canvas Width="24" Height="24">
                       <Path Data="{StaticResource IconSearch}" Stroke="{StaticResource Muted}" StrokeThickness="2"
@@ -2255,6 +2523,16 @@
                   </Viewbox>
                   <TextBlock Text="按程序名或路径筛选目录" Margin="38,0,10,0" Style="{StaticResource Watermark}"
                              Tag="{Binding Text, ElementName=DirectoryText}"/>
+                  <Button x:Name="ClearDirectorySearch" Style="{StaticResource GhostButton}"
+                          ToolTip="清空筛选" AutomationProperties.Name="清空目录筛选" HorizontalAlignment="Right"
+                          Width="26" Height="26" Padding="0" MinHeight="26" Margin="0,0,7,0" Visibility="Collapsed">
+                    <Viewbox Width="10" Height="10">
+                      <Canvas Width="24" Height="24">
+                        <Path Data="{StaticResource IconClose}" Stroke="{StaticResource Muted}" StrokeThickness="2.4"
+                              StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                      </Canvas>
+                    </Viewbox>
+                  </Button>
                 </Grid>
               </DockPanel>
               <Border DockPanel.Dock="Bottom" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Padding="0,8,0,0" Margin="0,2,5,0">
@@ -2267,8 +2545,52 @@
                       <DataTemplate>
                         <Border Style="{StaticResource Card}" Padding="16,12" Margin="0,0,5,7">
                           <DockPanel>
-                            <Button DockPanel.Dock="Right" Style="{StaticResource ToolAction}" Content="{Binding Action}"
-                                    Tag="{Binding}" Margin="14,0,0,0" IsEnabled="{Binding CanChange}"/>
+                            <Button DockPanel.Dock="Right" Content="{Binding Action}"
+                                    Tag="{Binding}" Margin="14,0,0,0" IsEnabled="{Binding CanChange}">
+                              <Button.Style>
+                                <Style TargetType="Button" BasedOn="{StaticResource ToolAction}">
+                                  <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Operation}" Value="add">
+                                      <Setter Property="Background" Value="{StaticResource AccentTint}"/>
+                                      <Setter Property="BorderBrush" Value="{StaticResource AccentBorder}"/>
+                                      <Setter Property="Foreground" Value="{StaticResource AccentDeep}"/>
+                                    </DataTrigger>
+                                    <MultiDataTrigger>
+                                      <MultiDataTrigger.Conditions>
+                                        <Condition Binding="{Binding Operation}" Value="add"/>
+                                        <Condition Binding="{Binding IsMouseOver, RelativeSource={RelativeSource Self}}" Value="True"/>
+                                      </MultiDataTrigger.Conditions>
+                                      <Setter Property="Background" Value="#F9E0D1"/>
+                                      <Setter Property="BorderBrush" Value="#DC9D7E"/>
+                                    </MultiDataTrigger>
+                                    <DataTrigger Binding="{Binding Operation}" Value="remove">
+                                      <Setter Property="BorderBrush" Value="{StaticResource DangerBorder}"/>
+                                      <Setter Property="Foreground" Value="{StaticResource DangerText}"/>
+                                    </DataTrigger>
+                                    <MultiDataTrigger>
+                                      <MultiDataTrigger.Conditions>
+                                        <Condition Binding="{Binding Operation}" Value="remove"/>
+                                        <Condition Binding="{Binding IsMouseOver, RelativeSource={RelativeSource Self}}" Value="True"/>
+                                      </MultiDataTrigger.Conditions>
+                                      <Setter Property="Background" Value="{StaticResource DangerTint}"/>
+                                      <Setter Property="BorderBrush" Value="#D48880"/>
+                                    </MultiDataTrigger>
+                                    <DataTrigger Binding="{Binding Operation}" Value="block">
+                                      <Setter Property="BorderBrush" Value="{StaticResource DangerBorder}"/>
+                                      <Setter Property="Foreground" Value="{StaticResource DangerText}"/>
+                                    </DataTrigger>
+                                    <MultiDataTrigger>
+                                      <MultiDataTrigger.Conditions>
+                                        <Condition Binding="{Binding Operation}" Value="block"/>
+                                        <Condition Binding="{Binding IsMouseOver, RelativeSource={RelativeSource Self}}" Value="True"/>
+                                      </MultiDataTrigger.Conditions>
+                                      <Setter Property="Background" Value="{StaticResource DangerTint}"/>
+                                      <Setter Property="BorderBrush" Value="#D48880"/>
+                                    </MultiDataTrigger>
+                                  </Style.Triggers>
+                                </Style>
+                              </Button.Style>
+                            </Button>
                             <Border DockPanel.Dock="Left" Style="{StaticResource ToolBadge}" MinWidth="74" Margin="0,0,14,0">
                               <TextBlock Text="{Binding Label}" TextAlignment="Center" Foreground="{Binding Color}" FontSize="12" FontWeight="SemiBold"/>
                             </Border>
@@ -2291,15 +2613,22 @@
         </DockPanel>
       </Grid>
     </Grid>
-    <Border x:Name="Busy" Background="#5C181C24" Visibility="Collapsed">
-      <Border Width="348" Background="{StaticResource CardBg}" BorderBrush="{StaticResource LineStrong}" BorderThickness="1"
-              CornerRadius="13" Padding="24,22" HorizontalAlignment="Center" VerticalAlignment="Center">
-        <StackPanel>
-          <TextBlock x:Name="BusyText" FontWeight="SemiBold" FontSize="14.5" Foreground="{StaticResource Ink}" Text="正在准备…" Margin="0,0,0,15"/>
-          <ProgressBar IsIndeterminate="True" Height="5"/>
-          <Button x:Name="CancelDownload" Content="取消" HorizontalAlignment="Center" Visibility="Collapsed" Margin="0,15,0,0"/>
-        </StackPanel>
-      </Border>
+    <Border x:Name="Busy" Background="#5C181C24" Visibility="Collapsed" ClipToBounds="True">
+      <Grid HorizontalAlignment="Center" VerticalAlignment="Center" Margin="24">
+        <Border Background="{StaticResource CardBg}" CornerRadius="13">
+          <Border.Effect>
+            <DropShadowEffect BlurRadius="22" ShadowDepth="5" Direction="270" Color="#181C24" Opacity="0.22"/>
+          </Border.Effect>
+        </Border>
+        <Border Width="348" Background="{StaticResource CardBg}" BorderBrush="{StaticResource LineStrong}" BorderThickness="1"
+                CornerRadius="13" Padding="24,22">
+          <StackPanel>
+            <TextBlock x:Name="BusyText" FontWeight="SemiBold" FontSize="14.5" Foreground="{StaticResource Ink}" Text="正在准备…" Margin="0,0,0,15"/>
+            <ProgressBar IsIndeterminate="True" Height="5"/>
+            <Button x:Name="CancelDownload" Content="取消" HorizontalAlignment="Center" Visibility="Collapsed" Margin="0,15,0,0"/>
+          </StackPanel>
+        </Border>
+      </Grid>
     </Border>
   </Grid>
 </Window>

@@ -28,7 +28,7 @@ namespace ForgeDesktop
             bool remotePage = connectionPage == ConnectionPage.Gemini || connectionPage == ConnectionPage.Custom;
             bool occupied = remotePage && Visible("RemoteOccupied");
             Show("ConnectionSummary",!occupied);
-            if (occupied) return;
+            if (occupied) { Show("GoGrantProjects",false); return; }
 
             string id = connectionPage == ConnectionPage.Local ? "local" :
                 connectionPage == ConnectionPage.Cloud ? "gateway" : RemoteProfileId();
@@ -41,6 +41,7 @@ namespace ForgeDesktop
                 Text("ConnectionLabel",hint);
                 Show("ConnectionGrantCount",false);
                 Show("ConnectionGrantHint",false);
+                Show("GoGrantProjects",false);
                 return;
             }
 
@@ -49,6 +50,7 @@ namespace ForgeDesktop
             Text("ConnectionGrantCount","已授权 " + grants + " 个项目");
             Show("ConnectionGrantCount",true);
             Show("ConnectionGrantHint",grants == 0);
+            Show("GoGrantProjects",grants == 0);
             if (grants == 0)
                 Text("ConnectionGrantHint",projects.Length == 0 ? "请先在「项目管理」中添加项目。" :
                     "请在「项目管理 → 管理 → 连接访问权限」中授权。");
@@ -77,9 +79,10 @@ namespace ForgeDesktop
         {
             var rows = Find<ItemsControl>("AccessRows");
             rows.AddHandler(ComboBox.SelectionChangedEvent,new SelectionChangedEventHandler(SelectAccess));
-            KeepPickerOnScroll(rows,"ProjectPaneScroll");
-            KeepPickerOnScroll(Find<ComboBox>("CustomLevel"),"ProjectPaneScroll");
-            KeepPickerOnScroll(Find<ComboBox>("RemoteLimit"),"ConnectionScroll");
+            KeepPickerOnScroll(rows,Find<ScrollViewer>("ProjectPaneScroll"));
+            KeepPickerOnScroll(Find<ComboBox>("CustomLevel"),Find<ScrollViewer>("ProjectPaneScroll"));
+            KeepPickerOnScroll(Find<ComboBox>("RemoteLimit"),Find<ScrollViewer>("ConnectionScroll"));
+            KeepPickerOnScroll(Find<ComboBox>("CustomEnvironmentMode"),Find<ScrollViewer>("EnvironmentScroll"));
             Click("ToggleCustomAccess",() => ShowCustomAccess(!Visible("CustomAccess")));
             Box("CustomProfile").TextChanged += delegate { ValidateCustomAccess(); };
             Find<ComboBox>("CustomLevel").ItemsSource = AccessLabels.Skip(1).ToArray();
@@ -91,13 +94,13 @@ namespace ForgeDesktop
         }
 
         // A closed, focused ComboBox otherwise changes permissions when a user scrolls the page.
-        private void KeepPickerOnScroll(FrameworkElement element, string scrollName)
+        private static void KeepPickerOnScroll(FrameworkElement element, ScrollViewer scroll)
         {
             element.PreviewMouseWheel += (sender,e) => {
                 var picker = Keyboard.FocusedElement as ComboBox;
                 if (picker == null || !element.IsKeyboardFocusWithin || picker.IsDropDownOpen) return;
                 e.Handled = true;
-                Find<ScrollViewer>(scrollName).RaiseEvent(new MouseWheelEventArgs(e.MouseDevice,e.Timestamp,e.Delta) {
+                scroll.RaiseEvent(new MouseWheelEventArgs(e.MouseDevice,e.Timestamp,e.Delta) {
                     RoutedEvent = UIElement.MouseWheelEvent
                 });
             };
@@ -195,12 +198,7 @@ namespace ForgeDesktop
             if (!CanChangeAccess(row,level)) return;
             Show("AccessSaved",false);
             var dialog = AccessDialog(row,level);
-#if PANEL_TEST
-            bool accepted = ExerciseAccessDialog(dialog);
-#else
-            bool accepted = dialog.ShowDialog() == true;
-#endif
-            if (!accepted || !CanChangeAccess(row,level)) return;
+            if (!ApproveDialog(dialog) || !CanChangeAccess(row,level)) return;
             bool saved = await Change("正在更新连接访问权限…",alias =>
                 Commands.Execute(install,"access",alias,row.Profile,AccessValues[level],"--project-id",row.Project.projectId));
             if (saved && selected != null && selected.projectId == row.Project.projectId &&

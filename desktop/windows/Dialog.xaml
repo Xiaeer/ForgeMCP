@@ -8,22 +8,32 @@
   <!-- Kept self-contained so a failure to load the main panel can also be reported here. -->
   <Window.Resources>
     <SolidColorBrush x:Key="CardBg" Color="#FFFFFF"/>
+    <SolidColorBrush x:Key="CanvasBg" Color="#F3F2EE"/>
     <SolidColorBrush x:Key="SidebarBg" Color="#FAF9F5"/>
     <SolidColorBrush x:Key="InsetBg" Color="#F6F4EF"/>
     <SolidColorBrush x:Key="HoverBg" Color="#ECE9E2"/>
     <SolidColorBrush x:Key="Ink" Color="#171B22"/>
     <SolidColorBrush x:Key="InkSoft" Color="#353D4B"/>
     <SolidColorBrush x:Key="Muted" Color="#525B6B"/>
+    <SolidColorBrush x:Key="DisabledInk" Color="#848C9A"/>
     <SolidColorBrush x:Key="Accent" Color="#C5461B"/>
+    <SolidColorBrush x:Key="AccentDeep" Color="#9F330F"/>
     <SolidColorBrush x:Key="AccentTint" Color="#FCEEE6"/>
     <SolidColorBrush x:Key="AccentBorder" Color="#E8B89F"/>
     <SolidColorBrush x:Key="FocusStroke" Color="#D4501E"/>
+    <SolidColorBrush x:Key="FocusHalo" Color="#66D4501E"/>
     <SolidColorBrush x:Key="Line" Color="#DDD9D0"/>
     <SolidColorBrush x:Key="LineStrong" Color="#C5C0B5"/>
     <SolidColorBrush x:Key="LineHover" Color="#9E988B"/>
+    <SolidColorBrush x:Key="ScrollThumbDrag" Color="#6E695F"/>
     <SolidColorBrush x:Key="DangerText" Color="#AE2A20"/>
     <SolidColorBrush x:Key="DangerTint" Color="#FDECEB"/>
     <SolidColorBrush x:Key="DangerBorder" Color="#EBB4AE"/>
+    <SolidColorBrush x:Key="SuccessText" Color="#0C624A"/>
+    <SolidColorBrush x:Key="SuccessTint" Color="#E6F5EE"/>
+    <SolidColorBrush x:Key="SuccessBorder" Color="#B0DBC9"/>
+    <SolidColorBrush x:Key="WarnTint" Color="#FEF4E1"/>
+    <SolidColorBrush x:Key="WarnBorder" Color="#EBC98A"/>
     <PathGeometry x:Key="Info" Figures="M12,2.5 A9.5,9.5 0 1 1 12,21.5 A9.5,9.5 0 1 1 12,2.5 M12,7.5 V8 M12,11 V16.5"/>
     <PathGeometry x:Key="Disconnect" Figures="M12,2.5 V11 M6.8,5.8 A8.5,8.5 0 1 0 17.2,5.8"/>
     <PathGeometry x:Key="Tray" Figures="M3.5,14.5 V18.5 Q3.5,20.5 5.5,20.5 H18.5 Q20.5,20.5 20.5,18.5 V14.5 M12,3.5 V15 M7.5,10.5 L12,15 16.5,10.5"/>
@@ -183,6 +193,11 @@
                 <Setter TargetName="Hover" Property="Background" Value="Transparent"/>
                 <Setter Property="Foreground" Value="{StaticResource Ink}"/>
               </MultiTrigger>
+              <Trigger Property="Tag" Value="Compact">
+                <Setter Property="Padding" Value="12,5"/>
+                <Setter Property="MinHeight" Value="34"/>
+                <Setter Property="FontSize" Value="13"/>
+              </Trigger>
               <Trigger Property="IsPressed" Value="True">
                 <Setter TargetName="Hover" Property="Background" Value="#20171B22"/>
               </Trigger>
@@ -212,6 +227,242 @@
                 </MultiTrigger.Conditions>
                 <Setter TargetName="FocusRing" Property="BorderBrush" Value="{StaticResource DangerText}"/>
               </MultiTrigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="Surface" Property="Background" Value="{StaticResource CanvasBg}"/>
+                <Setter TargetName="Surface" Property="BorderBrush" Value="{StaticResource Line}"/>
+                <Setter Property="Foreground" Value="{StaticResource DisabledInk}"/>
+                <Setter Property="Cursor" Value="Arrow"/>
+              </Trigger>
+              <MultiTrigger>
+                <MultiTrigger.Conditions>
+                  <Condition Property="Tag" Value="Primary"/>
+                  <Condition Property="IsEnabled" Value="False"/>
+                </MultiTrigger.Conditions>
+                <Setter TargetName="Surface" Property="BorderBrush" Value="#9B310D"/>
+                <Setter TargetName="Surface" Property="Background">
+                  <Setter.Value>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                      <GradientStop Color="#D24E20" Offset="0"/>
+                      <GradientStop Color="#B93D13" Offset="1"/>
+                    </LinearGradientBrush>
+                  </Setter.Value>
+                </Setter>
+                <Setter Property="Foreground" Value="{StaticResource CardBg}"/>
+                <Setter Property="Opacity" Value="0.48"/>
+              </MultiTrigger>
+              <MultiTrigger>
+                <MultiTrigger.Conditions>
+                  <Condition Property="Tag" Value="Danger"/>
+                  <Condition Property="IsEnabled" Value="False"/>
+                </MultiTrigger.Conditions>
+                <Setter TargetName="Surface" Property="BorderBrush" Value="#92221A"/>
+                <Setter TargetName="Surface" Property="Background">
+                  <Setter.Value>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                      <GradientStop Color="#CA372C" Offset="0"/>
+                      <GradientStop Color="#AE2A20" Offset="1"/>
+                    </LinearGradientBrush>
+                  </Setter.Value>
+                </Setter>
+                <Setter Property="Foreground" Value="{StaticResource CardBg}"/>
+                <Setter Property="Opacity" Value="0.48"/>
+              </MultiTrigger>
+              <MultiTrigger>
+                <MultiTrigger.Conditions>
+                  <Condition Property="Tag" Value="Ghost"/>
+                  <Condition Property="IsEnabled" Value="False"/>
+                </MultiTrigger.Conditions>
+                <Setter TargetName="Surface" Property="Background" Value="Transparent"/>
+                <Setter TargetName="Surface" Property="BorderBrush" Value="Transparent"/>
+              </MultiTrigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="CheckBox">
+      <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+      <Setter Property="FontSize" Value="13.5"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="CheckBox">
+            <Border x:Name="FocusSurface" CornerRadius="6.5" BorderThickness="2" BorderBrush="Transparent" Padding="2,2,4,2">
+              <StackPanel Orientation="Horizontal">
+                <Border x:Name="CheckBoxFrame" Width="18" Height="18" CornerRadius="5" Background="{StaticResource CardBg}"
+                        BorderBrush="{StaticResource LineHover}" BorderThickness="1.4" VerticalAlignment="Center" Margin="0,0,9,0">
+                  <Path x:Name="CheckMark" Data="M 4,9.2 L 7.4,12.5 L 13.8,5.5" Stroke="{StaticResource CardBg}"
+                        StrokeThickness="2" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                        Visibility="Collapsed"/>
+                </Border>
+                <ContentPresenter VerticalAlignment="Center" RecognizesAccessKey="False"/>
+              </StackPanel>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="CheckBoxFrame" Property="BorderBrush" Value="{StaticResource ScrollThumbDrag}"/>
+              </Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="CheckBoxFrame" Property="Background" Value="{StaticResource Accent}"/>
+                <Setter TargetName="CheckBoxFrame" Property="BorderBrush" Value="{StaticResource AccentDeep}"/>
+                <Setter TargetName="CheckMark" Property="Visibility" Value="Visible"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="FocusSurface" Property="BorderBrush" Value="{StaticResource FocusStroke}"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="CheckBoxFrame" Property="Background" Value="{StaticResource CanvasBg}"/>
+                <Setter TargetName="CheckBoxFrame" Property="BorderBrush" Value="{StaticResource LineStrong}"/>
+                <Setter TargetName="CheckMark" Property="Stroke" Value="{StaticResource Muted}"/>
+                <Setter Property="Foreground" Value="{StaticResource DisabledInk}"/>
+                <Setter Property="Cursor" Value="Arrow"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="ComboBox">
+      <Setter Property="Background" Value="{StaticResource CardBg}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource LineStrong}"/>
+      <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="MinHeight" Value="34"/>
+      <Setter Property="Padding" Value="10,5"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="ItemContainerStyle">
+        <Setter.Value>
+          <Style TargetType="ComboBoxItem">
+            <Setter Property="Padding" Value="10,7"/>
+            <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="HorizontalContentAlignment" Value="Left"/>
+            <Setter Property="Template">
+              <Setter.Value>
+                <ControlTemplate TargetType="ComboBoxItem">
+                  <Border x:Name="ItemBg" Background="Transparent" BorderBrush="Transparent" BorderThickness="1.5"
+                          CornerRadius="6" Padding="{TemplateBinding Padding}" Margin="0,1">
+                    <DockPanel>
+                      <Path x:Name="Tick" DockPanel.Dock="Right" Data="M 0,4.5 L 3.2,7.6 L 9,1.2" Stroke="{StaticResource Accent}"
+                            StrokeThickness="1.8" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                            VerticalAlignment="Center" Margin="8,0,0,0" Visibility="Collapsed"/>
+                      <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" MaxWidth="560">
+                        <ContentPresenter.Resources>
+                          <Style TargetType="TextBlock">
+                            <Setter Property="TextWrapping" Value="Wrap"/>
+                          </Style>
+                        </ContentPresenter.Resources>
+                      </ContentPresenter>
+                    </DockPanel>
+                  </Border>
+                  <ControlTemplate.Triggers>
+                    <Trigger Property="IsSelected" Value="True">
+                      <Setter TargetName="ItemBg" Property="Background" Value="{StaticResource AccentTint}"/>
+                      <Setter TargetName="ItemBg" Property="BorderBrush" Value="{StaticResource AccentBorder}"/>
+                      <Setter Property="Foreground" Value="{StaticResource AccentDeep}"/>
+                      <Setter Property="FontWeight" Value="SemiBold"/>
+                      <Setter TargetName="Tick" Property="Visibility" Value="Visible"/>
+                    </Trigger>
+                    <Trigger Property="IsHighlighted" Value="True">
+                      <Setter TargetName="ItemBg" Property="Background" Value="{StaticResource HoverBg}"/>
+                      <Setter TargetName="ItemBg" Property="BorderBrush" Value="{StaticResource LineStrong}"/>
+                      <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+                    </Trigger>
+                    <MultiTrigger>
+                      <MultiTrigger.Conditions>
+                        <Condition Property="IsSelected" Value="True"/>
+                        <Condition Property="IsHighlighted" Value="True"/>
+                      </MultiTrigger.Conditions>
+                      <Setter TargetName="ItemBg" Property="Background" Value="#F6D9C7"/>
+                      <Setter TargetName="ItemBg" Property="BorderBrush" Value="{StaticResource FocusStroke}"/>
+                      <Setter Property="Foreground" Value="{StaticResource AccentDeep}"/>
+                      <Setter TargetName="Tick" Property="Visibility" Value="Visible"/>
+                    </MultiTrigger>
+                    <Trigger Property="IsKeyboardFocused" Value="True">
+                      <Setter TargetName="ItemBg" Property="BorderBrush" Value="{StaticResource FocusStroke}"/>
+                    </Trigger>
+                    <MultiTrigger>
+                      <MultiTrigger.Conditions>
+                        <Condition Property="IsSelected" Value="True"/>
+                        <Condition Property="IsKeyboardFocused" Value="True"/>
+                      </MultiTrigger.Conditions>
+                      <Setter TargetName="ItemBg" Property="Background" Value="#F6D9C7"/>
+                      <Setter TargetName="ItemBg" Property="BorderBrush" Value="{StaticResource FocusStroke}"/>
+                      <Setter Property="Foreground" Value="{StaticResource AccentDeep}"/>
+                      <Setter TargetName="Tick" Property="Visibility" Value="Visible"/>
+                    </MultiTrigger>
+                  </ControlTemplate.Triggers>
+                </ControlTemplate>
+              </Setter.Value>
+            </Setter>
+          </Style>
+        </Setter.Value>
+      </Setter>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBox">
+            <Grid>
+              <Border x:Name="Halo" CornerRadius="8.5" BorderThickness="2" BorderBrush="Transparent">
+                <Border x:Name="Frame" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                        BorderThickness="1" CornerRadius="6.5">
+                  <DockPanel Margin="{TemplateBinding Padding}">
+                    <Path x:Name="Chevron" DockPanel.Dock="Right" Margin="6,0,3,0" VerticalAlignment="Center"
+                          Data="M 0,0 L 4,4 L 8,0" Stroke="{StaticResource Muted}" StrokeThickness="1.6"
+                          StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+                    <ContentPresenter Content="{TemplateBinding SelectionBoxItem}" VerticalAlignment="Center"
+                                      ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}">
+                      <ContentPresenter.Resources>
+                        <Style TargetType="TextBlock">
+                          <Setter Property="TextWrapping" Value="NoWrap"/>
+                          <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+                        </Style>
+                      </ContentPresenter.Resources>
+                    </ContentPresenter>
+                  </DockPanel>
+                </Border>
+              </Border>
+              <ToggleButton Focusable="False" ClickMode="Press" Cursor="Hand"
+                            IsChecked="{Binding IsDropDownOpen, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
+                <ToggleButton.Template>
+                  <ControlTemplate TargetType="ToggleButton"><Border Background="Transparent"/></ControlTemplate>
+                </ToggleButton.Template>
+              </ToggleButton>
+              <Popup x:Name="PART_Popup" Placement="Bottom" Focusable="False" AllowsTransparency="True"
+                     IsOpen="{TemplateBinding IsDropDownOpen}">
+                <Grid Margin="6,4,6,8">
+                  <Border Background="{StaticResource CardBg}" CornerRadius="9">
+                    <Border.Effect><DropShadowEffect BlurRadius="14" ShadowDepth="4" Direction="270" Color="#181C24" Opacity="0.16"/></Border.Effect>
+                  </Border>
+                  <Border Background="{StaticResource CardBg}" BorderBrush="{StaticResource LineStrong}" BorderThickness="1" Padding="4"
+                          CornerRadius="9" MinWidth="{TemplateBinding ActualWidth}"
+                          MaxHeight="{TemplateBinding MaxDropDownHeight}">
+                    <ScrollViewer CanContentScroll="False" VerticalScrollBarVisibility="Auto">
+                      <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained"/>
+                    </ScrollViewer>
+                  </Border>
+                </Grid>
+              </Popup>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Frame" Property="BorderBrush" Value="{StaticResource LineHover}"/></Trigger>
+              <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                <Setter TargetName="Frame" Property="BorderBrush" Value="{StaticResource Accent}"/>
+                <Setter TargetName="Halo" Property="BorderBrush" Value="{StaticResource FocusHalo}"/>
+              </Trigger>
+              <Trigger Property="IsDropDownOpen" Value="True">
+                <Setter TargetName="Frame" Property="BorderBrush" Value="{StaticResource Accent}"/>
+                <Setter TargetName="Chevron" Property="Data" Value="M 0,4 L 4,0 L 8,4"/>
+                <Setter TargetName="Chevron" Property="Stroke" Value="{StaticResource Accent}"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="Frame" Property="Background" Value="{StaticResource CanvasBg}"/>
+                <Setter TargetName="Frame" Property="BorderBrush" Value="{StaticResource Line}"/>
+                <Setter Property="Foreground" Value="{StaticResource DisabledInk}"/>
+              </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>

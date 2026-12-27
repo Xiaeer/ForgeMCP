@@ -13,7 +13,7 @@ namespace ForgeDesktop
         // and clicking the close button or pressing Escape never grants access.
         private static Window CreateDialog(Window owner, string title, string message, string action,
             Project project = null, string label = null, string value = null, bool danger = false,
-            string cancel = "取消", string symbol = "Info")
+            string cancel = "取消", string symbol = "Info", bool monospace = false, bool preview = false)
         {
             Window dialog;
             using (var stream = Installation.Resource("Dialog.xaml"))
@@ -44,6 +44,16 @@ namespace ForgeDesktop
             }
             set("DetailLabel",label);
             set("DetailValue",value);
+            if (monospace || preview)
+            {
+                var detailText = (TextBlock)dialog.FindName("DetailValue");
+                detailText.FontWeight = FontWeights.Normal;
+                detailText.FontSize = 12.5;
+                detailText.LineHeight = 19.5;
+                detailText.Margin = new Thickness(0,4,0,0);
+                if (monospace)
+                    detailText.FontFamily = new FontFamily("Consolas, Microsoft YaHei UI");
+            }
             var safe = (Button)dialog.FindName("Cancel");
             var accept = (Button)dialog.FindName("Accept");
             safe.Content = cancel;
@@ -66,6 +76,15 @@ namespace ForgeDesktop
             System.Windows.Input.FocusManager.SetFocusedElement(dialog,safe);
             dialog.Loaded += delegate { safe.Focus(); };
             return dialog;
+        }
+
+        private bool ApproveDialog(Window dialog)
+        {
+#if PANEL_TEST
+            return ExerciseAccessDialog(dialog);
+#else
+            return dialog.ShowDialog() == true;
+#endif
         }
 
         private bool Confirm(string title, string message, string action,

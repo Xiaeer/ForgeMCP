@@ -239,16 +239,16 @@ namespace ForgeDesktop
             });
             Click("CopyRemote", () => {
                 if (remote == null || remote.Exited) return;
-                System.Windows.Clipboard.SetText(remote.Control.endpoint);
-                Notify("已复制服务器地址。请粘贴到" + (customRemote ? "客户端的 MCP 设置中。" : " Gemini 的自定义应用设置中。"),false);
+                TryCopyText(remote.Control.endpoint,
+                    "已复制服务器地址。请粘贴到" + (customRemote ? "客户端的 MCP 设置中。" : " Gemini 的自定义应用设置中。"),
+                    Box("RemoteEndpoint"));
             });
             Click("OpenGeminiLog", () => {
                 if (lastGeminiLog != null && !customRemote) lastGeminiLog.OpenFile();
             });
             Click("CopyGeminiLog", () => {
                 if (lastGeminiLog == null || customRemote) return;
-                System.Windows.Clipboard.SetText(lastGeminiLog.Snapshot());
-                Notify("已复制 Gemini 最近的本机连接日志，不含配对码、令牌或项目内容。",false);
+                TryCopyText(lastGeminiLog.Snapshot(),"已复制 Gemini 最近的本机连接日志，不含配对码、令牌或项目内容。");
             });
             Click("ToggleGeminiLog", () => {
                 logExpanded = !logExpanded;
@@ -257,11 +257,11 @@ namespace ForgeDesktop
             });
             Click("CopyRemoteProbe", () => {
                 if (remote == null || remote.Exited) return;
-                System.Windows.Clipboard.SetText("Use the connected ForgeMCP app to call list_projects now. " +
+                TryCopyText("Use the connected ForgeMCP app to call list_projects now. " +
                     "Return only the number of projects. If the call fails, report the error. " +
-                    "Do not read or modify any files or run commands.");
-                Notify(customRemote ? "已复制测试提示。请粘贴到客户端对话中并发送。" :
-                    "已复制测试提示。在 Gemini 对话中输入 @ 选中刚添加的应用，再粘贴并发送。",false);
+                    "Do not read or modify any files or run commands.",
+                    customRemote ? "已复制测试提示。请粘贴到客户端对话中并发送。" :
+                    "已复制测试提示。在 Gemini 对话中输入 @ 选中刚添加的应用，再粘贴并发送。");
             });
             Click("RevealRemote", () => {
                 if (Visible("RemoteCredentials") || remote == null || remote.Exited) { HideRemoteCredentials(); return; }
@@ -494,6 +494,7 @@ namespace ForgeDesktop
             bool onRemotePage = connectionPage == ConnectionPage.Custom || connectionPage == ConnectionPage.Gemini;
             ShowRemotePage(onRemotePage ? connectionPage == ConnectionPage.Custom : customRemote);
             DrawConnectionSummary();
+            UpdateLiveConnectionIndicator();
             Find<ScrollViewer>("ConnectionScroll").ScrollToTop();
             current.Dispose();
             if (current.Log != null) DrawGeminiLog();
@@ -568,6 +569,7 @@ namespace ForgeDesktop
                     else Notify("服务已启动，但无法保存 Gemini 地址和端口。",true);
                 }
                 ShowRemotePage(customRemote);
+                UpdateLiveConnectionIndicator();
                 Find<ScrollViewer>("ConnectionScroll").ScrollToTop();
             }
             catch

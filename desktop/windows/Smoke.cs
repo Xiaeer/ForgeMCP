@@ -103,6 +103,23 @@ namespace ForgeDesktop
 
         private void TestDialogs()
         {
+            var diagnostic = Commands.Explain("Authorization: Bearer synthetic-value\n" +
+                "client_secret=synthetic-value\nhttps://user:synthetic-value@proxy.example\n" +
+                @"C:\Users\Example User\project\file.txt (Windows error 5)");
+            Check(!diagnostic.Contains("synthetic-value") && !diagnostic.Contains("Example User") &&
+                diagnostic.Contains(@"%USERPROFILE%\project\file.txt (Windows error 5)"),"redact credentials and account in diagnostics");
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            Check(Commands.DisplayPath(home + @"\demo") == @"%USERPROFILE%\demo" &&
+                Commands.DisplayPath(home + @"-other\demo") == home + @"-other\demo","abbreviate only the actual profile");
+            Check(Tunnel.ProxyOrigin("http://127.0.0.1:7890/") == "http://127.0.0.1:7890","proxy origin");
+            foreach (string proxy in new[] {"http://user:synthetic-value@proxy.example", "https://proxy.example/?token=synthetic-value",
+                "https://proxy.example/private", "http://proxy.example/#synthetic-value"})
+            {
+                bool refused = false;
+                try { Tunnel.ProxyOrigin(proxy); }
+                catch (ArgumentException failure) { refused = !failure.Message.Contains("synthetic-value"); }
+                Check(refused,"reject invalid proxy before process creation without echoing it");
+            }
             string denied = Commands.Explain("approved application ancestor could not be locked [MXC_DRIVE_ROOT_DENIED]. Windows error 5");
             Check(denied.Contains("若正在沙箱内") && denied.Contains("请勿授权整个磁盘") && denied.Contains("Windows error 5") &&
                 !Commands.Explain("approved application ancestor could not be locked (Windows error 5).").Contains("沙箱内"),
@@ -383,7 +400,7 @@ namespace ForgeDesktop
                 Find<TextBlock>("ConnectionLabel").Text == ConnectionName(id) &&
                 Find<TextBlock>("ConnectionGrantCount").Text == "已授权 " + count + " 个项目",
                 "project count for " + id);
-            Check(Visible("ConnectionGrantHint") == (count == 0) && (count != 0 ||
+            Check(Visible("GoGrantProjects") == (count == 0) && Visible("ConnectionGrantHint") == (count == 0) && (count != 0 ||
                 Find<TextBlock>("ConnectionGrantHint").Text.Contains(projects.Length == 0 ?
                     "添加项目" : "项目管理 → 管理 → 连接访问权限")),"guidance only for ungranted " + id);
         }
@@ -658,7 +675,8 @@ namespace ForgeDesktop
                 "narrow cache grants and combined profiles\n" + addPlan.Preview);
             EditBuildPaths("add");
             CloseBuildPaths();
-            Check(addPlan.Grants.Count == 11 && Visible("AddSheet"),"preserve add preview after editing defaults");
+            Check(addPlan.Grants.Count == 11 && Visible("AddSheet") && Visible("SheetFooter") &&
+                Visible("AddFooter") && !Visible("BuildFooter"),"preserve add preview and actions after editing defaults");
             configured.Remove("sdk");
             ShowBuildChoices();
             Func<string> androidStatus = () => Find<StackPanel>("BuildChoices").Children.OfType<TextBlock>().First().Text;
@@ -668,7 +686,12 @@ namespace ForgeDesktop
             Check(!addPlan.Incomplete && configured.ContainsKey("sdk") && configured["jdk"].path == legacyJdk &&
                 androidStatus().Contains("目录预检通过") && !androidStatus().Contains("未选择"),
                 "saving defaults fills a missing SDK without replacing the chosen JDK");
+            int before = accessDialogs;
             await Register();
+            Check(accessDialogs == before + 1 && Visible("AddSheet") && addPlan.Grants.Count == 11 &&
+                json.Deserialize<Project[]>(Commands.Execute(install,"list","--json")).Length == 0,
+                "cancel add authorization preserves draft without registering or granting");
+            await ConfirmRegistration();
             var fixture = projects.Single(p => p.alias == "build-test");
             Check(fixture.Disabled && fixture.toolRoots.Length == 11 && fixture.toolEnvironment == "android-gradle,node-npm,go,rust-cargo",
                 "add and authorize together without enabling shell");
@@ -736,7 +759,7 @@ namespace ForgeDesktop
             Find<CheckBox>("AllowShell").IsChecked = false;
             Find<StackPanel>("BuildChoices").Children.OfType<CheckBox>()
                 .Single(c => ((EnvironmentDefinition)c.Tag).id == "android-gradle").IsChecked = true;
-            await Register();
+            await ConfirmRegistration();
             var secondFixture = projects.Single(p => p.alias == "build-second");
             Check(readBindings(secondFixture)["android-gradle"]["jdk"].path == studio &&
                 readBindings(fixture)["android-gradle"]["jdk"].path == legacyJdk,"each project binds a distinct JBR");
@@ -820,7 +843,7 @@ namespace ForgeDesktop
             Find<StackPanel>("BuildChoices").Children.OfType<CheckBox>()
                 .Single(c => ((EnvironmentDefinition)c.Tag).id == "go").IsChecked = true;
             Check(!addPlan.Incomplete && addPlan.Grants.SequenceEqual(new[]{go}),"add sheet requests only GOROOT for Go");
-            await Register();
+            await ConfirmRegistration();
             var goProject = projects.Single(p => p.alias == "go-no-cache");
             Check(goProject.toolEnvironment == "go" && goProject.toolRoots.SequenceEqual(new[]{go}) && goProject.Disabled &&
                 readBindings(goProject)["go"]["gomodcache"].path == null,
@@ -888,6 +911,13 @@ namespace ForgeDesktop
             Console.WriteLine("PASS reusable build paths, multi-profile add, blocked grant and one-step repair");
         }
 
+        private async Task ConfirmRegistration()
+        {
+            accessDialogChoice = "Accept";
+            try { await Register(); }
+            finally { accessDialogChoice = "Cancel"; }
+        }
+
         private async Task TestSavedEnvironment(string lab)
         {
             // Use an independent temporary project so bound grants cannot alter
@@ -945,7 +975,14 @@ namespace ForgeDesktop
             EnvironmentChoice("android-gradle").IsChecked=true;
             await ChangeAccessInView(save,"Cancel");
             Check(selected.toolEnvironment==null && selected.toolRoots.Length==0,"cancel confirmation persists nothing");
-            BackFromTools();click("OpenEnvironment");
+            click("EnvironmentDirectories");
+            click("ToolsBack");
+            Check(Visible("ToolsPage") && Visible("EnvironmentDirtyBadge"),"cancel back from another tab keeps the environment draft");
+            accessDialogChoice = "Accept";
+            try { click("ToolsBack"); }
+            finally { accessDialogChoice = "Cancel"; }
+            Check(!Visible("ToolsPage") && !Visible("EnvironmentDirtyBadge"),"confirmed back discards draft");
+            click("OpenEnvironment");
             Check(EnvironmentChoice("android-gradle").IsChecked==false,"reopen cancelled edit restores persisted checkboxes");
             EnvironmentChoice("android-gradle").IsChecked=true;
             await ChangeAccessInView(save,"Accept");
@@ -1226,6 +1263,12 @@ namespace ForgeDesktop
             project.clientAccess.Add("local","sandboxed-exec");
             SwitchConnection(ConnectionPage.Cloud);
             CheckGrantSummary("gateway",0);
+            Find<PasswordBox>("ApiKey").Password = "synthetic";
+            Check(!Visible("ApiKeyPlaceholder"),"hide placeholder when entering key");
+            PressConnectionButton("GoGrantProjects");
+            Check(Visible("ProjectsPage") && Visible("ApiKeyPlaceholder") &&
+                Find<PasswordBox>("ApiKey").Password.Length == 0,"grant navigation clears key and restores placeholder");
+            Navigate("Connections");
             var custom = projects[1];
             custom.clientAccess = new System.Collections.Generic.Dictionary<string,string> {
                 { "gateway","edit" }, { "gemini","read-only" }, { "my-editor","read-only" }
@@ -1243,7 +1286,7 @@ namespace ForgeDesktop
             Check(Visible("CustomRemote") && Visible("RemoteCallback") && !Visible("RemoteAdvanced") &&
                 Find<ComboBox>("RemoteLimit").SelectedIndex == 0 && Box("RemoteRedirect").Text == "",
                 "custom connection starts with separate defaults");
-            Check(!Visible("ConnectionGrantCount") && !Visible("ConnectionGrantHint"),
+            Check(!Visible("GoGrantProjects") && !Visible("ConnectionGrantCount") && !Visible("ConnectionGrantHint"),
                 "no grant claim until a client ID is supplied");
             Render("remote-custom-empty");
             foreach (var id in Profiles)
@@ -1316,6 +1359,14 @@ namespace ForgeDesktop
                 !Visible("VerifyShell"),"no implicit grants for all-off project");
             window.Width = window.MinWidth;
             window.Height = window.MinHeight;
+            CloseSheet();
+            project.toolEnvironment = "android-gradle,node-npm,go,rust-cargo";
+            Find<ItemsControl>("Projects").Items.Refresh();
+            Render("projects-small");
+            Check(project.EnvironmentBadge == "Android +3" && project.EnvironmentTooltip.Contains("Rust"),
+                "compact badge keeps the full environment list available");
+            project.toolEnvironment = null;
+            Find<ItemsControl>("Projects").Items.Refresh();
             Manage(project);
             Render("manage-small");
             Check(GrantPicker(2).ActualWidth > 155 && Find<ScrollViewer>("ProjectPaneScroll").ScrollableHeight > 0,
@@ -1483,6 +1534,11 @@ namespace ForgeDesktop
             SelectToolPage(true);
             Box("DirectoryText").Text = "CMAKE";
             Check(Find<ItemsControl>("ToolDirectories").Items.Count == 1,"case-insensitive directory filter and deduplication");
+            Check(Visible("ClearDirectorySearch"),"show clear action for active directory filter");
+            PressConnectionButton("ClearDirectorySearch");
+            Check(!Visible("ClearDirectorySearch") && Box("DirectoryText").Text == "" &&
+                Find<ItemsControl>("ToolDirectories").Items.Count > 1,"clear directory filter restores rows");
+            Box("DirectoryText").Text = "CMAKE";
             Find<ComboBox>("DirectoryFilter").SelectedIndex = 4;
             Check(Visible("NoDirectories"),"directory status combined with path");
             window.Height=690;
@@ -1845,7 +1901,7 @@ namespace ForgeDesktop
                 await StartRemote();
                 Check(remote != null && !remote.Exited && remote.Control.port.ToString() == port,
                     "remote process stayed alive after reading its control frame");
-                Check(Visible("RemoteRunning") && !Visible("RemoteSettings") && Visible("OpenGemini") &&
+                Check(Visible("LiveConnectionBadge") && Visible("RemoteRunning") && !Visible("RemoteSettings") && Visible("OpenGemini") &&
                     Visible("CopyRemoteProbe") && !Visible("RemoteCredentials") && !Visible("ManualId") &&
                     Find<TextBlock>("RemoteProgress").Text.Contains("等待"),"startup is not a platform test");
                 Check(Box("RemoteSecret").Text == "" && Box("RemoteEndpoint").Text == "https://mcp.example.com/mcp",
@@ -1880,7 +1936,7 @@ namespace ForgeDesktop
                 CheckGrantSummary("gemini",0);
                 await TestRemoteProgress();
                 PressConnectionButton("RemoteStop");
-                Check(remote == null && !Visible("RemoteRunning") && !Visible("CopyRemoteProbe") &&
+                Check(remote == null && !Visible("LiveConnectionBadge") && !Visible("RemoteRunning") && !Visible("CopyRemoteProbe") &&
                     Box("RemoteId").Text == "" && Box("RemoteEndpoint").Text == "", "control data cleared on stop");
                 Check(Visible("GeminiLogCard") && lastGeminiLog.Snapshot().Contains("本机服务结束"),
                     "the completed Gemini log stays available after stop");

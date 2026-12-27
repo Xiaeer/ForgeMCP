@@ -61,7 +61,7 @@ namespace ForgeDesktop
             templates.Add(new DataTemplateKey(typeof(ToolGroup)),window.FindResource("ToolGroupCard"));
             ClickAsync("OpenTools", () => OpenTools(selected,true));
             ClickAsync("OpenEnvironment", () => OpenTools(selected,true,true));
-            Click("ToolsBack", BackFromTools);
+            Click("ToolsBack", RequestBackFromTools);
             Click("DismissToolNotice", () => Show("ToolsNotice",false));
             Click("ProgramsTab", () => SelectToolPage(false));
             Click("DirectoriesTab", () => SelectToolPage(true));
@@ -111,8 +111,12 @@ namespace ForgeDesktop
             });
             ClickAsync("AddTool", GrantTool);
             ClickAsync("AutoTools", () => UpdateTools("auto", selected.autoUserTools ? "off" : "on"));
+            Click("ClearDirectorySearch", () => { Box("DirectoryText").Clear(); Box("DirectoryText").Focus(); });
             Find<ComboBox>("DirectoryFilter").SelectionChanged += delegate { FilterDirectories(); };
-            Box("DirectoryText").TextChanged += delegate { FilterDirectories(); };
+            Box("DirectoryText").TextChanged += delegate {
+                Show("ClearDirectorySearch",Box("DirectoryText").Text.Length > 0);
+                FilterDirectories();
+            };
             Find<Grid>("ToolsPage").AddHandler(System.Windows.Controls.Button.ClickEvent,
                 new RoutedEventHandler(async (sender,e) => {
                     var button = e.OriginalSource as Button;
@@ -165,7 +169,7 @@ namespace ForgeDesktop
             Show("Shade",true);
             Find<Grid>("Workspace").IsEnabled = false;
             Text("ToolProject",project.alias);
-            Text("ToolProjectPath",project.projectRoot);
+            Text("ToolProjectPath",project.DisplayRoot);
             Button("ToolsBack").ToolTip = fromManage ? "返回项目设置" : "返回项目列表";
             SelectToolPage(!project.Enabled);
             DisplayDirectories(null);
@@ -175,6 +179,7 @@ namespace ForgeDesktop
         private void ClearTools()
         {
             draftProject = null;
+            Show("EnvironmentDirtyBadge",false);
             draftScript = draftOriginalScript = draftRevision = null;
             reportLoaded = false;
             toolRows = new ToolRow[0];
@@ -187,6 +192,7 @@ namespace ForgeDesktop
             toolQuery = "";
             Box("ToolName").Clear();
             Box("DirectoryText").Clear();
+            Show("ClearDirectorySearch",false);
             Find<CheckBox>("WindowsTools").IsChecked = false;
             SetSearchControls();
             Find<ComboBox>("DirectoryFilter").SelectedIndex = 0;
@@ -202,6 +208,15 @@ namespace ForgeDesktop
             Find<DockPanel>("DirectoryPage").IsEnabled = true;
             Show("ToolsNotice",false);
             Text("ToolsMessage","");
+        }
+
+        private void RequestBackFromTools()
+        {
+            if (draftProject == selected && Visible("EnvironmentDirtyBadge") &&
+                !ApproveDialog(CreateDialog(window,"放弃构建环境更改？",
+                    "返回后将丢失此项目尚未保存的工具选择和脚本更改。",
+                    "放弃更改",selected,danger:true,cancel:"继续编辑",symbol:"Warning"))) return;
+            BackFromTools();
         }
 
         private void BackFromTools()
@@ -225,7 +240,7 @@ namespace ForgeDesktop
             Show("EnvironmentPage",environment);
             if (environment)
             {
-                Find<ScrollViewer>("EnvironmentPage").ScrollToTop();
+                Find<ScrollViewer>("EnvironmentScroll").ScrollToTop();
                 DisplayEnvironment();
             }
         }
@@ -307,8 +322,9 @@ namespace ForgeDesktop
                 Button("ViewEnvironment").IsEnabled=false;
                 Button("DisableEnvironment").IsEnabled=false;
                 Find<ComboBox>("CustomEnvironmentMode").IsEnabled=false;
+                Show("EnvironmentDirtyBadge",false);
                 Text("ManageBuildPreview","");
-                Text("EnvironmentHint","无法读取项目工具选择："+error.Message);
+                Text("EnvironmentHint","无法读取项目工具选择："+Commands.DisplayDiagnostic(error.Message));
             }
         }
 
@@ -419,6 +435,33 @@ namespace ForgeDesktop
             Text("ManageBuildPreview",dirty ? "待保存更改：\n"+plan.Preview : draftMode=="exclusive" ?
                 "独占模式下已勾选的内置环境暂停。改为追加模式或停用脚本可恢复。" :
                 "未修改。勾选或取消勾选可独立启停，保存前不会改变权限。");
+            var previewBox = Find<Border>("ManageBuildPreviewBox");
+            var previewText = Find<TextBlock>("ManageBuildPreview");
+            if (dirty && plan.Incomplete)
+            {
+                previewBox.Background = Brush("#FDECEB");
+                previewBox.BorderBrush = Brush("#EBB4AE");
+                previewText.Foreground = Brush("#8E2018");
+            }
+            else if (dirty)
+            {
+                previewBox.Background = Brush("#FCEEE6");
+                previewBox.BorderBrush = Brush("#E8B89F");
+                previewText.Foreground = Brush("#353D4B");
+            }
+            else if (draftMode == "exclusive")
+            {
+                previewBox.Background = Brush("#FEF4E1");
+                previewBox.BorderBrush = Brush("#EBC98A");
+                previewText.Foreground = Brush("#5A3408");
+            }
+            else
+            {
+                previewBox.Background = Brush("#F6F4EF");
+                previewBox.BorderBrush = Brush("#DDD9D0");
+                previewText.Foreground = Brush("#525B6B");
+            }
+            Show("EnvironmentDirtyBadge",dirty);
             Button("SaveBuildChoices").IsEnabled=dirty && !plan.Incomplete && !scanning && (editable || clearOnly);
             Button("CancelBuildChoices").IsEnabled=dirty && !scanning;
             Button("ApplyLatestBuildPaths").IsEnabled=!dirty && editable && !scanning && draftEnabled.Count!=0 && draftMode!="exclusive";
@@ -442,13 +485,8 @@ namespace ForgeDesktop
             if (plan.Grants.Count>0)
                 message+="\n授权后项目命令可读取所列新增目录及其子目录中的所有文件。请避开密钥和无关的私有依赖。";
             var dialog=CreateDialog(window,"保存项目构建环境？",message,
-                "确认保存",project,"配置预览",plan.Preview,symbol:"Terminal");
-#if PANEL_TEST
-            bool accepted=ExerciseAccessDialog(dialog);
-#else
-            bool accepted=dialog.ShowDialog()==true;
-#endif
-            if (!accepted || selected!=project || project!=draftProject || busy || scanning || !Visible("EnvironmentPage")) return;
+                "确认保存",project,"配置预览",plan.Preview,symbol:"Terminal",preview:true);
+            if (!ApproveDialog(dialog) || selected!=project || project!=draftProject || busy || scanning || !Visible("EnvironmentPage")) return;
             foreach (var pair in updates) {
                 var profile=environments.Single(p=>p.id==pair.Key);
                 if (PlanBoundBuild(profile,pair.Value,project,onlyKeys:pair.Value.Keys).Incomplete) {
@@ -519,7 +557,7 @@ namespace ForgeDesktop
         {
             if (draftProject!=selected || draftScript==null) return;
             CreateDialog(window,"查看 UTF-8 脚本快照","仅查看，不会运行。源文件修改后需要重新导入。",
-                null,selected,"脚本内容",draftScript,cancel:"关闭",symbol:"Terminal").ShowDialog();
+                null,selected,"脚本内容",draftScript,cancel:"关闭",symbol:"Terminal",monospace:true).ShowDialog();
         }
 
         private void DisplayDirectories(ToolReport report, bool keepScroll = false, ToolDirectory[] prepared = null)

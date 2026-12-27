@@ -5,6 +5,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace ForgeDesktop
 {
@@ -110,10 +111,6 @@ namespace ForgeDesktop
                     {
                         // Configuration tools may echo their input. Do not surface
                         // client output from operations handling credentials.
-#if PANEL_TEST
-                        if (key != null)
-                            Console.Error.WriteLine(System.Text.RegularExpressions.Regex.Replace(problem,"test-only-[a-f0-9]+","[fixture]"));
-#endif
                         if (key != null)
                             throw new IOException("连接配置未完成。请核对客户端文件、隧道 ID 和密钥，确认没有其他隧道在运行。");
                         throw new IOException(Explain(problem.Length == 0 ? text : problem));
@@ -125,6 +122,27 @@ namespace ForgeDesktop
                     if (!process.HasExited) process.Kill();
                 }
             }
+        }
+
+        // Summaries and diagnostics can end up in screenshots. Keep the original
+        // path for explicit copy, launch, configuration and authorization review.
+        internal static string DisplayPath(string path)
+        {
+            if (String.IsNullOrEmpty(path)) return path;
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (home.Length > 3 && path.StartsWith(home,StringComparison.OrdinalIgnoreCase) &&
+                (path.Length == home.Length || path[home.Length] == '\\' || path[home.Length] == '/'))
+                return "%USERPROFILE%" + path.Substring(home.Length);
+            return path;
+        }
+
+        internal static string DisplayDiagnostic(string message)
+        {
+            if (String.IsNullOrEmpty(message)) return message;
+            string safe = Regex.Replace(message,
+                @"(?im)^.*(?:\b(?:authorization|api[_-]?key|client[_-]?secret|(?:access|refresh|id)?[_-]?token|password|pairing(?:[_-]?code)?)[""']?\s*[:=]\s*|\bbearer\s+\S+|https?://[^\s/]*@|tunnel_[a-z0-9]{32}|sk-[\w-]{16,}).*$",
+                "[已隐藏敏感诊断]");
+            return Regex.Replace(safe,@"(?i)[a-z]:[\\/]+users[\\/]+[^\\/\r\n""'<>|]+","%USERPROFILE%");
         }
 
         internal static string Explain(string error)
@@ -152,6 +170,7 @@ namespace ForgeDesktop
             else if (reason.Contains("MXC") || reason.Contains("Shell verification"))
                 hint = "无法启动隔离命令。文件工具仍可使用，请在运行环境页重新检测。";
             else if (reason.Contains("must not") || reason.Contains("must be")) hint = "所选目录不符合项目授权条件。";
+            reason = DisplayDiagnostic(reason);
             return hint + (reason.Length == 0 ? "" : "\n" + reason.Substring(0, Math.Min(600, reason.Length)));
         }
     }
@@ -190,6 +209,17 @@ namespace ForgeDesktop
             return start;
         }
 
+        internal static string ProxyOrigin(string value)
+        {
+            if (String.IsNullOrWhiteSpace(value)) return "";
+            Uri uri;
+            if (!Uri.TryCreate(value,UriKind.Absolute,out uri) || (uri.Scheme != "http" && uri.Scheme != "https") ||
+                !String.IsNullOrEmpty(uri.UserInfo) || uri.PathAndQuery != "/" || !String.IsNullOrEmpty(uri.Fragment) ||
+                value.Contains("@") || value.Contains("\\") || value.Any(Char.IsWhiteSpace))
+                throw new ArgumentException("请只填写 HTTP 或 HTTPS 代理地址和端口，不能包含账号、密码、路径或参数。");
+            return uri.GetLeftPart(UriPartial.Authority);
+        }
+
         public void Configure(string client, string id, string proxy, SecureString key, bool replace)
         {
             if (Running) throw new IOException("请先停止连接。");
@@ -197,6 +227,8 @@ namespace ForgeDesktop
                 throw new IOException("请选择可信的 tunnel-client.exe 文件。");
             if (!System.Text.RegularExpressions.Regex.IsMatch(id, @"^tunnel_[a-z0-9]{32}$"))
                 throw new IOException("隧道 ID 应为 tunnel_ 加 32 位小写字母或数字。");
+            // Only pass a validated proxy origin on the child command line.
+            proxy = ProxyOrigin(proxy);
             install.InstallAdapter();
             var args = new System.Collections.Generic.List<string> {
                 "-ConfigureConnection", "-TunnelClientPath", Path.GetFullPath(client),

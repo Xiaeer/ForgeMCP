@@ -522,11 +522,15 @@ namespace ForgeDesktop
         private void EditBuildPaths(string origin)
         {
             if (scanning) return;
+            var inventory = LoadBuildInventory();
             returnFromBuild = origin;
             Sheet(false,"本机构建环境");
             Show("ManageSheet",false);
             Show("BuildSheet",true);
-            buildInventory = LoadBuildInventory();
+            Show("SheetFooter",true);
+            Show("AddFooter",false);
+            Show("BuildFooter",true);
+            buildInventory = inventory;
             Find<StackPanel>("BuildPaths").Children.Clear(); // open collapsed, independent of last visit
             ShowBuildEditors();
         }
@@ -540,13 +544,18 @@ namespace ForgeDesktop
             foreach (var profile in environments)
             {
                 var deps = profile.dependencies ?? new BuildDependency[0];
-                var fields = new StackPanel { Margin=new Thickness(14,4,0,12) };
-                var group = new Expander { Tag=profile.id, Content=fields, IsExpanded=opened.Contains(profile.id),
-                    HorizontalContentAlignment=HorizontalAlignment.Stretch, Margin=new Thickness(0,8,0,0) };
+                var fields = new StackPanel { Margin=new Thickness(14,8,14,13) };
+                var group = new Expander {
+                    Tag=profile.id, Content=fields, IsExpanded=opened.Contains(profile.id),
+                    Style=(Style)window.FindResource("BuildGroupExpander")
+                };
                 var header = new TextBlock { FontWeight=FontWeights.SemiBold, TextWrapping=TextWrapping.Wrap };
                 group.Header = header;
                 list.Children.Add(group);
-                var scope = new TextBlock { Style=(Style)window.FindResource("Caption"), TextWrapping=TextWrapping.Wrap };
+                var scope = new TextBlock {
+                    Style=(Style)window.FindResource("Caption"), TextWrapping=TextWrapping.Wrap,
+                    Margin=new Thickness(0,2,0,4)
+                };
                 if (!String.IsNullOrEmpty(profile.directories)) fields.Children.Add(scope);
                 Action summary = () => {
                     var missing = deps.Where(d => {
@@ -554,19 +563,22 @@ namespace ForgeDesktop
                         return path == null ? !d.Optional : !d.Matches(path);
                     }).Select(d => d.label).ToArray();
                     header.Text = profile.title + " · " + (missing.Length == 0 ? "目录预检就绪" : "缺失：" + String.Join("、",missing));
+                    bool jbrWarn = false;
                     var jdk = deps.FirstOrDefault(d => d.key == "jdk");
                     if (jdk != null && buildInventory.Resolve(profile.id,jdk) != null) {
-                        bool warn;
-                        jdk.ReadVersion(buildInventory.Resolve(profile.id,jdk),out warn);
-                        if (warn) header.Text += " · JBR 兼容性提醒";
+                        jdk.ReadVersion(buildInventory.Resolve(profile.id,jdk),out jbrWarn);
+                        if (jbrWarn) header.Text += " · JBR 兼容性提醒";
                     }
+                    header.Foreground = Brush(missing.Length > 0 || jbrWarn ? "#8F4A06" : "#171B22");
                     string directories = deps.Any(d => d.Optional) ? PlanBuild(profile,buildInventory,null).Directories : profile.directories;
                     scope.Text = "项目确认时的只读授权范围：" + directories;
                 };
                 foreach (var dep in deps) AddBuildEditor(fields,profile.id,dep,summary);
                 summary();
-                var detect = new Button { Content="重新检测此环境", HorizontalAlignment=HorizontalAlignment.Left,
-                    Margin=new Thickness(0,9,0,0) };
+                var detect = new Button {
+                    Content="重新检测此环境", Style=(Style)window.FindResource("ToolAction"),
+                    HorizontalAlignment=HorizontalAlignment.Left, Margin=new Thickness(0,11,0,0)
+                };
                 detect.Click += delegate {
                     foreach (var dep in deps) buildInventory.Merge(dep,dep.Candidates());
                     ShowBuildEditors();
@@ -577,17 +589,31 @@ namespace ForgeDesktop
 
         private void AddBuildEditor(StackPanel list,string profile,BuildDependency dep,Action summary)
         {
-            list.Children.Add(new TextBlock {Text=dep.label + (dep.Optional ? "（可选）" : ""),Style=(Style)window.FindResource("Field")});
+            list.Children.Add(new TextBlock {
+                Text=dep.label + (dep.Optional ? "（可选）" : ""),
+                Style=(Style)window.FindResource("Field"), Margin=new Thickness(0,10,0,5)
+            });
             var line = new DockPanel();
-            var browse = new Button { Content="浏览添加", Margin=new Thickness(8,0,0,0) };
-            var remove = new Button { Content="移除", Margin=new Thickness(8,0,0,0), IsEnabled=false,
-                ToolTip="仅从本机工具清单移除，不删除文件、不撤销项目授权" };
+            var browse = new Button {
+                Content="浏览添加", Style=(Style)window.FindResource("ToolAction"),
+                Margin=new Thickness(7,0,0,0)
+            };
+            var remove = new Button {
+                Content="移除", Style=(Style)window.FindResource("DangerButton"),
+                Padding=new Thickness(10,5,10,5), MinHeight=32, FontSize=12.5,
+                Margin=new Thickness(6,0,0,0), IsEnabled=false,
+                ToolTip="仅从本机工具清单移除，不删除文件、不撤销项目授权"
+            };
             DockPanel.SetDock(remove,Dock.Right);
             DockPanel.SetDock(browse,Dock.Right);
             line.Children.Add(remove);
             line.Children.Add(browse);
-            var choices = new ComboBox { MinWidth=100, MaxDropDownHeight=250, ClipToBounds=true };
+            var choices = new ComboBox {
+                MinWidth=100, MinHeight=32, FontSize=12.5,
+                Padding=new Thickness(10,4,10,4), MaxDropDownHeight=250, ClipToBounds=true
+            };
             System.Windows.Automation.AutomationProperties.SetName(choices,dep.label);
+            KeepPickerOnScroll(choices,Find<ScrollViewer>("ProjectPaneScroll"));
             buildEditors.Add(BuildInventory.Slot(profile,dep.key),choices);
             var status = new TextBlock { Style=(Style)window.FindResource("Caption"), TextWrapping=TextWrapping.Wrap, Margin=new Thickness(0,5,0,0) };
             foreach (var entry in buildInventory.VisibleEntries(dep.key))
@@ -600,11 +626,17 @@ namespace ForgeDesktop
             Action show = () => {
                 var choice = (BuildChoice)choices.SelectedItem;
                 string path = buildInventory.Resolve(profile,dep);
+                BuildChoice active = choice.Entry != null ? choice : path == null ? null :
+                    new BuildChoice(dep,buildInventory.VisibleEntries(dep.key).First(e =>
+                        String.Equals(e.path,path,StringComparison.OrdinalIgnoreCase)));
                 status.Text = choice.Omitted ? "仅用标准库或已备齐 vendor 时无需模块缓存。不会申请缓存权限。" :
                     choice.Entry != null ? choice.Detail : path == null ?
                     (dep.Optional ? "未检测到可选缓存；标准库或完整 vendor 项目可以继续。" : "自动检测未找到，请浏览添加目录") :
-                    "自动检测 · " + new BuildChoice(dep,buildInventory.VisibleEntries(dep.key).First(e =>
-                        String.Equals(e.path,path,StringComparison.OrdinalIgnoreCase))).Detail;
+                    "自动检测 · " + active.Detail;
+                bool missing = !choice.Omitted && (active == null ? !dep.Optional : !active.Available);
+                bool warn = active != null && (active.WarnJbr ||
+                    (active.Entry.version != null && !String.Equals(active.Version,active.Entry.version,StringComparison.Ordinal)));
+                status.Foreground = Brush(missing ? "#AE2A20" : warn ? "#8F4A06" : "#525B6B");
                 choices.ToolTip = path;
                 remove.IsEnabled = choice.Entry != null;
             };
@@ -669,16 +701,20 @@ namespace ForgeDesktop
         private void CloseBuildPaths()
         {
             Show("BuildSheet",false);
+            Show("BuildFooter",false);
             buildInventory = null;
             if (returnFromBuild == "add")
             {
                 Show("AddSheet",true);
+                Show("SheetFooter",true);
+                Show("AddFooter",true);
                 Text("SheetTitle","添加项目");
                 Text("SheetError","");
                 ShowBuildChoices();
             }
             else if (returnFromBuild == "tools")
             {
+                Show("SheetFooter",false);
                 Show("ProjectPane",false);
                 Show("ToolsPage",true);
                 DisplayEnvironment();
@@ -732,20 +768,41 @@ namespace ForgeDesktop
             bool recommended,Func<Dictionary<string,ToolBinding>> get,Action<bool> toggle,
             Action<Dictionary<string,ToolBinding>> set,Project project,Action preview,BuildPlan legacy = null,bool canConfigure = true)
         {
-            var check = new CheckBox {Tag=profile,Content=profile.title + (recommended ? "   ·   检测到项目特征" : ""),
-                Margin=new Thickness(0,6,0,2),IsEnabled=editable,IsChecked=enabled};
-            var status = new TextBlock {Margin=new Thickness(25,0,0,4),TextWrapping=TextWrapping.Wrap};
-            var configure = new Button {Content="逐项配置 " + profile.title,HorizontalAlignment=HorizontalAlignment.Left,
-                Margin=new Thickness(25,0,0,8),IsEnabled=editable && canConfigure};
+            if (rows.Children.Count > 0)
+                rows.Children.Add(new Border { Height=1, Background=Brush("#ECE9E2"), Margin=new Thickness(0,8,0,8) });
+            var check = new CheckBox {
+                Tag=profile, Content=profile.title + (recommended ? "  ·  检测到项目特征" : ""),
+                FontSize=14, FontWeight=FontWeights.SemiBold,
+                Margin=new Thickness(0,2,0,1), IsEnabled=editable, IsChecked=enabled
+            };
+            var status = new TextBlock {
+                Style=(Style)window.FindResource("Caption"), LineHeight=19,
+                Margin=new Thickness(29,2,0,2), TextWrapping=TextWrapping.Wrap
+            };
+            var configure = new Button {
+                Content="逐项配置 " + profile.title, Style=(Style)window.FindResource("ToolAction"),
+                HorizontalAlignment=HorizontalAlignment.Left, MinHeight=30, Padding=new Thickness(11,4,11,4),
+                Margin=new Thickness(29,5,0,2), IsEnabled=editable && canConfigure
+            };
             Action refresh = () => {
                 bool on = check.IsChecked == true;
                 configure.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
-                if (!on) {status.Text="未勾选"; status.ToolTip=null; return;}
-                if (legacy != null) {
+                if (!on)
+                {
+                    status.Text="未勾选";
+                    status.Foreground=Brush("#666F7E");
+                    status.ToolTip=null;
+                    return;
+                }
+                if (legacy != null)
+                {
+                    bool attention = legacy.Incomplete || legacy.Grants.Count > 0 || legacy.WarnJbr;
                     status.Text="旧版解析（尚未绑定） · " +
                         (legacy.Incomplete || legacy.Grants.Count>0 ? "请逐项核对工具和授权" : "目录预检通过")+
                         (legacy.WarnJbr ? "\n"+BuildDependency.JbrWarning : "");
+                    status.Foreground=Brush(attention ? "#8F4A06" : "#0C624A");
                     status.ToolTip=legacy.Preview;
+                    configure.Style=(Style)window.FindResource(attention ? "ToolActionAccent" : "ToolAction");
                     return;
                 }
                 var picks = get();
@@ -758,7 +815,9 @@ namespace ForgeDesktop
                 status.Text=(plan.Incomplete ? "需配置" : plan.Grants.Count > 0 ?
                     (ActiveProfile(project,profile) ? "待授权，请逐项配置后保存" : "目录预检通过 · 待授权") : "目录预检通过")+
                     " · "+String.Join("；",versions)+(plan.WarnJbr ? "\n"+BuildDependency.JbrWarning : "");
+                status.Foreground=Brush(plan.Incomplete ? "#AE2A20" : (plan.Grants.Count > 0 || plan.WarnJbr) ? "#8F4A06" : "#0C624A");
                 status.ToolTip=plan.Preview;
+                configure.Style=(Style)window.FindResource(plan.Incomplete ? "ToolActionAccent" : "ToolAction");
             };
             Action changed = () => {
                 try {toggle(check.IsChecked == true); refresh(); preview();}
@@ -790,11 +849,38 @@ namespace ForgeDesktop
                 addPlan.Lines.Add(profile.title);
                 addPlan.Lines.AddRange(plan.Lines);
                 addPlan.Incomplete |= plan.Incomplete;
+                addPlan.WarnJbr |= plan.WarnJbr;
             }
-            Button("Register").Content = addPlan.Grants.Count == 0 ? "确认添加" : "添加项目并授权";
+            Button("Register").Content = addPlan.Grants.Count == 0 ? "确认添加" : "核对授权…";
             Text("BuildPreview",profiles.Length == 0 ? "可多选。仅在允许隔离命令后生效。" :
                 "仅对此项目授予下列待授权目录及其子目录的只读权限。请核对完整路径与工具版本。\n\n" + addPlan.Preview +
                 (addPlan.Incomplete ? "\n\n请先补齐或重新确认所选环境，再添加项目。也可取消勾选尚不使用的环境。" : ""));
+            var previewBox = Find<Border>("AddBuildPreviewBox");
+            var previewText = Find<TextBlock>("BuildPreview");
+            if (profiles.Length == 0)
+            {
+                previewBox.Background = Brush("#F6F4EF");
+                previewBox.BorderBrush = Brush("#DDD9D0");
+                previewText.Foreground = Brush("#525B6B");
+            }
+            else if (addPlan.Incomplete)
+            {
+                previewBox.Background = Brush("#FDECEB");
+                previewBox.BorderBrush = Brush("#EBB4AE");
+                previewText.Foreground = Brush("#8E2018");
+            }
+            else if (addPlan.Grants.Count > 0 || addPlan.WarnJbr)
+            {
+                previewBox.Background = Brush("#FEF4E1");
+                previewBox.BorderBrush = Brush("#EBC98A");
+                previewText.Foreground = Brush("#5A3408");
+            }
+            else
+            {
+                previewBox.Background = Brush("#E6F5EE");
+                previewBox.BorderBrush = Brush("#B0DBC9");
+                previewText.Foreground = Brush("#0C624A");
+            }
         }
 
         private void AddBuildArguments(List<string> args)

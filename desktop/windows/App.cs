@@ -32,6 +32,7 @@ namespace ForgeDesktop
     {
         public string alias { get; set; }
         public string projectRoot { get; set; }
+        public string DisplayRoot { get { return Commands.DisplayPath(projectRoot); } }
         public string shellState { get; set; }
         public string projectId { get; set; }
         public string[] toolRoots { get; set; }
@@ -67,6 +68,36 @@ namespace ForgeDesktop
                 if (clientAccess.Count == 1 && clientAccess.ContainsKey("local")) return "#4A5362";
                 return "#2D3645";
             }
+        }
+        private string[] EnvironmentLabels()
+        {
+            if (String.IsNullOrEmpty(toolEnvironment)) return new string[0];
+            return toolEnvironment.Split(',').Select(id => {
+                switch (id)
+                {
+                    case "custom": return "自定义脚本";
+                    case "android-gradle": return "Android";
+                    case "node-npm": return "Node.js";
+                    case "go": return "Go";
+                    case "rust-cargo": return "Rust";
+                    default: return id;
+                }
+            }).ToArray();
+        }
+        public string EnvironmentBadge
+        {
+            get {
+                var labels = EnvironmentLabels();
+                return labels.Length > 1 ? labels[0] + " +" + (labels.Length-1) : String.Join("",labels);
+            }
+        }
+        public string EnvironmentTooltip
+        {
+            get { return String.IsNullOrEmpty(toolEnvironment) ? null : "已配置构建环境：" + String.Join(" · ",EnvironmentLabels()); }
+        }
+        public Visibility HasEnvironmentBadge
+        {
+            get { return String.IsNullOrEmpty(toolEnvironment) ? Visibility.Collapsed : Visibility.Visible; }
         }
     }
 
@@ -134,7 +165,7 @@ namespace ForgeDesktop
             Text("Version", "ForgeMCP " + Version);
             Text("SetupVersion", Version + "   /   Windows x64");
             Text("InstallPath", install.Home);
-            Text("LocalRoot", install.Home);
+            Text("LocalRoot", Commands.DisplayPath(install.Home));
             if (setup)
             {
                 window.Closing += (sender,e) => { e.Cancel = busy; };
@@ -156,12 +187,33 @@ namespace ForgeDesktop
             BindWorkspace();
             BindPanelLifetime();
             window.PreviewKeyDown += (sender, e) => {
+                if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control &&
+                    !busy && Visible("ToolsPage"))
+                {
+                    if (Visible("ToolListPage")) { Box("ToolName").Focus(); Box("ToolName").SelectAll(); e.Handled = true; }
+                    else if (Visible("DirectoryPage")) { Box("DirectoryText").Focus(); Box("DirectoryText").SelectAll(); e.Handled = true; }
+                }
                 if (e.Key == Key.Escape && !busy && Visible("Shade"))
                 {
                     var combo = Keyboard.FocusedElement as ComboBox;
                     if ((combo != null && combo.IsDropDownOpen) || Keyboard.FocusedElement is ComboBoxItem) return;
-                    if (Visible("BuildSheet")) CloseBuildPaths();
-                    else if (Visible("ToolsPage")) BackFromTools();
+                    if (Visible("ToolsPage"))
+                    {
+                        if (ReferenceEquals(Keyboard.FocusedElement,Box("ToolName")) && Box("ToolName").Text.Length > 0)
+                        {
+                            Box("ToolName").Clear();
+                            e.Handled = true;
+                            return;
+                        }
+                        if (ReferenceEquals(Keyboard.FocusedElement,Box("DirectoryText")) && Box("DirectoryText").Text.Length > 0)
+                        {
+                            Box("DirectoryText").Clear();
+                            e.Handled = true;
+                            return;
+                        }
+                        RequestBackFromTools();
+                    }
+                    else if (Visible("BuildSheet")) CloseBuildPaths();
                     else CloseSheet();
                     e.Handled = true;
                 }
@@ -184,6 +236,7 @@ namespace ForgeDesktop
                     RefreshCloud();
                     Notify(hint, true);
                 }
+                if (!busy) UpdateLiveConnectionIndicator();
                 UpdateTrayStatus();
             };
             window.Loaded += async delegate {
@@ -214,7 +267,7 @@ namespace ForgeDesktop
             catch (OperationCanceledException) { }
             catch (Exception error)
             {
-                Text("SetupError",error.Message);
+                Text("SetupError",Commands.DisplayDiagnostic(error.Message));
                 window.Height = Math.Max(window.Height,550);
             }
         }
@@ -251,15 +304,66 @@ namespace ForgeDesktop
             if (!value) UpdateTrayStatus();
         }
 
+        private void UpdateLiveConnectionIndicator()
+        {
+            Show("LiveConnectionBadge",tunnel.Running || (remote != null && !remote.Exited));
+        }
+
+        private bool TryCopyText(string text, string successMessage, TextBox fallback = null)
+        {
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                try
+                {
+                    Clipboard.SetText(text);
+                    if (!String.IsNullOrEmpty(successMessage)) Notify(successMessage,false);
+                    return true;
+                }
+                catch (System.Runtime.InteropServices.COMException)
+                {
+                    if (attempt < 2) System.Threading.Thread.Sleep(25);
+                }
+            }
+            if (fallback != null)
+            {
+                fallback.SelectAll();
+                fallback.Focus();
+            }
+            Notify(fallback != null ? "剪贴板正在使用，请按 Ctrl+C 复制。" : "剪贴板正在使用，请稍后再试。",true);
+            return false;
+        }
+
+        private void OpenFolder(string folder)
+        {
+            if (String.IsNullOrEmpty(folder) || folder.Length < 4 || !Char.IsLetter(folder[0]) ||
+                folder[1] != ':' || folder[2] != '\\' || !Directory.Exists(folder))
+            {
+                Notify("找不到目标文件夹，请检查路径是否存在。",true);
+                return;
+            }
+            string explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe");
+            using (Process.Start(new ProcessStartInfo {
+                FileName = explorer,
+                Arguments = "\"" + Path.GetFullPath(folder).TrimEnd('\\') + "\"",
+                UseShellExecute = false
+            })) { }
+        }
+
         private void Notify(string message, bool problem)
         {
+            if (problem) message = Commands.DisplayDiagnostic(message);
+            var iconData = (Geometry)window.FindResource(problem ? "IconAlert" : "IconCheck");
+            var tone = Brush(problem ? "#AE2A20" : "#0C624A");
             if (Visible("ToolsPage"))
             {
                 Text("ToolsMessage",message);
                 var bar = Find<Border>("ToolsNotice");
                 bar.Background = Brush(problem ? "#FDECEB" : "#E6F5EE");
                 bar.BorderBrush = Brush(problem ? "#EBB4AE" : "#B0DBC9");
-                Find<TextBlock>("ToolsMessage").Foreground = Brush(problem ? "#AE2A20" : "#0C624A");
+                Find<TextBlock>("ToolsMessage").Foreground = tone;
+                var icon = Find<System.Windows.Shapes.Path>("ToolsNoticeIcon");
+                icon.Data = iconData;
+                icon.Stroke = tone;
                 Show("ToolsNotice",true);
                 return;
             }
@@ -271,7 +375,10 @@ namespace ForgeDesktop
             }
             Text("NoticeText", message);
             Find<TextBlock>("NoticeText").ToolTip = message;
-            Find<TextBlock>("NoticeText").Foreground = Brush(problem ? "#AE2A20" : "#0C624A");
+            Find<TextBlock>("NoticeText").Foreground = tone;
+            var noticeIcon = Find<System.Windows.Shapes.Path>("NoticeIcon");
+            noticeIcon.Data = iconData;
+            noticeIcon.Stroke = tone;
             var notice = Find<Border>("Notice");
             notice.Background = Brush(problem ? "#FDECEB" : "#E6F5EE");
             notice.BorderBrush = Brush(problem ? "#EBB4AE" : "#B0DBC9");
@@ -323,8 +430,29 @@ namespace ForgeDesktop
         {
             foreach (var page in new[] {"Projects","Connections","Health"})
                 Click(page + "Nav", () => Navigate(page));
+            Click("HealthCardButton", () => Navigate("Health"));
+            Click("GoGrantProjects", () => Navigate("Projects"));
             Click("CloseNotice", () => Show("Notice", false));
             Click("CloseSheet", () => { if (Visible("BuildSheet")) CloseBuildPaths(); else CloseSheet(); });
+            Click("CancelAdd", CloseSheet);
+            Find<Border>("ShadeBackdrop").MouseLeftButtonDown += delegate {
+                // Don't discard an add, build or custom access draft on an outside click.
+                if (!busy && Visible("ManageSheet") && !Visible("ToolsPage") && !Visible("CustomAccess"))
+                    CloseSheet();
+            };
+            Click("CopyProjectPath", () => {
+                if (selected == null) return;
+                Show("PathCopied",TryCopyText(selected.projectRoot,null));
+            });
+            Click("OpenProjectFolder", () => {
+                if (selected != null) OpenFolder(selected.projectRoot);
+            });
+            Click("CopyLocalRoot", () => TryCopyText(install.Home,"已复制本地数据目录路径。"));
+            Click("OpenLocalRoot", () => OpenFolder(install.Home));
+            Find<PasswordBox>("ApiKey").PasswordChanged += delegate {
+                using (var key = Find<PasswordBox>("ApiKey").SecurePassword)
+                    Show("ApiKeyPlaceholder",key.Length == 0);
+            };
             BindBuildPaths();
             foreach (ConnectionPage page in Enum.GetValues(typeof(ConnectionPage)))
                 Click(page + "Tab", () => SwitchConnection(page));
@@ -371,19 +499,7 @@ namespace ForgeDesktop
                 Find<PasswordBox>("ApiKey").Clear();
                 RefreshCloud();
             });
-            Click("CopyConfig", () => {
-                try
-                {
-                    Clipboard.SetText(Box("ConfigJson").Text);
-                    Notify("已复制本地 MCP 配置。", false);
-                }
-                catch (System.Runtime.InteropServices.COMException)
-                {
-                    Box("ConfigJson").SelectAll();
-                    Box("ConfigJson").Focus();
-                    Notify("剪贴板正在使用，请按 Ctrl+C 复制。", true);
-                }
-            });
+            Click("CopyConfig", () => TryCopyText(Box("ConfigJson").Text,"已复制本地 MCP 配置。",Box("ConfigJson")));
             Find<ItemsControl>("Projects").AddHandler(System.Windows.Controls.Button.ClickEvent,
                 new RoutedEventHandler(async (sender,e) => {
                     var button = e.OriginalSource as Button;
@@ -452,8 +568,12 @@ namespace ForgeDesktop
             Show("ToolsPage",false);
             Show("AddSheet", adding);
             Show("BuildSheet",false);
+            Show("SheetFooter",adding);
+            Show("AddFooter",adding);
+            Show("BuildFooter",false);
             Find<ScrollViewer>("ProjectPaneScroll").ScrollToTop();
             Show("ManageSheet", !adding);
+            Show("PathCopied",false);
             Text("SheetError","");
             Text("SheetTitle",title);
             if (adding) ResetAddBuildChoices();
@@ -463,6 +583,9 @@ namespace ForgeDesktop
         {
             if (Visible("ToolsPage")) ClearTools();
             Show("ToolsPage",false);
+            Show("SheetFooter",false);
+            Show("AddFooter",false);
+            Show("BuildFooter",false);
             Show("Shade",false);
             Find<Grid>("Workspace").IsEnabled = !busy;
             selected = null;
@@ -509,6 +632,18 @@ namespace ForgeDesktop
             string original = projects.Any(p => p.alias == name) ? name : null;
             var args = new List<string> {"add", path, "--alias",name};
             AddBuildArguments(args);
+            if (addPlan.Grants.Count > 0)
+            {
+                var dialog = CreateDialog(window,"添加项目并授权工具目录？",
+                    "项目命令将能读取下列目录及其子目录中的所有文件。请核对版本和完整路径，避开密钥与无关的私有文件。" +
+                    (enable ? "本次同时启用隔离命令。" : "授权会保存，启用隔离命令后生效。"),
+                    "添加项目并授权",new Project { alias=name, projectRoot=path },
+                    "构建环境与只读目录",addPlan.Preview,symbol:"Terminal",preview:true);
+                if (!ApproveDialog(dialog)) return;
+                PreviewBuildChoices();
+                if (addPlan.Incomplete)
+                    throw new InvalidDataException("确认期间工具目录或版本发生变化，请重新核对。");
+            }
             if (enable) args.Add("--enable-shell");
             Busy(true, enable ? "正在验证项目并启动 MXC…" : "正在添加项目…");
             try
@@ -528,7 +663,7 @@ namespace ForgeDesktop
         {
             selected = project;
             Sheet(false,project.alias);
-            Text("SelectedPath",project.projectRoot);
+            Text("SelectedPath",project.DisplayRoot);
             DisplayAccess(project);
             Text("Permission",project.Enabled ? "项目 Shell  ·  已启用" :
                 project.Disabled ? "项目 Shell  ·  已停用" : "项目 Shell  ·  待验证");
@@ -608,7 +743,8 @@ namespace ForgeDesktop
 
         private void CopyProbe()
         {
-            Clipboard.SetText(ProbeText(selected));
+            Show("PathCopied",false);
+            if (!TryCopyText(ProbeText(selected),null)) return;
             Text("ProbeHint",selected.Enabled ?
                 "已复制。粘贴后会检查权限，有执行权限时会运行一条只读命令。" :
                 "已复制。粘贴到对话中，检查当前连接的项目权限。");
@@ -770,6 +906,9 @@ namespace ForgeDesktop
             bool saved = File.Exists(install.Config);
             bool shell = File.Exists(install.Shell);
             Text("CloudStatus",running ? "隧道进程运行中" : !shell ? "需要 PowerShell 7" : saved ? "已配置，尚未启动" : "尚未配置");
+            Find<TextBlock>("CloudStatus").Foreground = Brush(running ? "#0C624A" : !shell ? "#8F4A06" : "#171B22");
+            Find<Ellipse>("CloudStatusDot").Fill = Brush(running ? "#128564" : !shell ? "#C96A1E" : "#848C9A");
+            UpdateLiveConnectionIndicator();
             Show("ClientMaintenance", saved && !running && shell && !cloudEditing);
             RenderClientVersions();
             Show("GetRuntime",!shell && !running);
@@ -792,7 +931,15 @@ namespace ForgeDesktop
         {
             string path = Box("ClientPath").Text.Trim().Trim('"');
             string id = Box("TunnelId").Text.Trim();
-            string proxy = Box("Proxy").Text.Trim();
+            string proxy;
+            try { proxy = Tunnel.ProxyOrigin(Box("Proxy").Text.Trim()); }
+            catch (ArgumentException)
+            {
+                Find<PasswordBox>("ApiKey").Clear();
+                Box("Proxy").Clear();
+                Box("Proxy").Focus();
+                throw;
+            }
             bool replace = File.Exists(install.Config);
             if (replace && !Confirm("替换现有隧道配置？","保存会覆盖已有的连接设置和加密密钥。请确认客户端文件来自可信来源。",
                 "替换配置",danger:true,symbol:"Lock")) return;
@@ -926,7 +1073,7 @@ namespace ForgeDesktop
                     IconBorder=remoteOk?"#DDD9D0":badBorder, IconColor=remoteOk?"#2E3542":bad, Divider=noDivider}
             };
             Show("DetailsBox",!String.IsNullOrEmpty(failure));
-            Box("Details").Text = failure ?? "";
+            Box("Details").Text = Commands.DisplayDiagnostic(failure ?? "");
         }
 
         [STAThread]
@@ -963,7 +1110,7 @@ namespace ForgeDesktop
 #if PANEL_TEST
                 Console.Error.WriteLine(error);
 #else
-                CreateDialog(null,"ForgeMCP 无法启动",error.Message,null,danger:true,cancel:"关闭",symbol:"Warning").ShowDialog();
+                CreateDialog(null,"ForgeMCP 无法启动",Commands.DisplayDiagnostic(error.Message),null,danger:true,cancel:"关闭",symbol:"Warning").ShowDialog();
 #endif
                 return 1;
             }

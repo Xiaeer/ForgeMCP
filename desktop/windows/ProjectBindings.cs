@@ -171,25 +171,39 @@ namespace ForgeDesktop
             var dialog = CreateDialog(window,"配置 " + profile.title,
                 "为此项目明确选择每项工具。这里只编辑草稿，确认后的授权预览仍可取消。版本变化需重新选择当前版本。",
                 "使用这些选择",project,symbol:"Terminal");
+            dialog.Width = 600;
             var panel = (StackPanel)((ScrollViewer)dialog.FindName("Body")).Content;
             var editors = new Dictionary<string,ComboBox>();
             var accept = (Button)dialog.FindName("Accept");
             Func<Dictionary<string,ToolBinding>> values = () => editors.Where(item => item.Value.SelectedItem != null)
                 .ToDictionary(item => item.Key,item => ((BindingOption)item.Value.SelectedItem).Value);
-            var preview = new TextBlock { TextWrapping=TextWrapping.Wrap, Margin=new Thickness(0,12,0,0) };
+            var preview = new TextBlock { TextWrapping=TextWrapping.Wrap, FontSize=12.5, LineHeight=19.5, Foreground=Brush("#353D4B") };
+            var previewBox = new Border {
+                Background=Brush("#F6F4EF"), BorderBrush=Brush("#DDD9D0"), BorderThickness=new Thickness(1),
+                CornerRadius=new CornerRadius(9), Padding=new Thickness(12,10,12,10), Margin=new Thickness(0,14,0,0),
+                Child=preview
+            };
             Action update = () => {
                 var plan = PlanBoundBuild(profile,values(),project);
                 accept.IsEnabled = !plan.Incomplete;
                 preview.Text = plan.Preview;
+                previewBox.Background = Brush(plan.Incomplete ? "#FDECEB" : plan.WarnJbr ? "#FEF4E1" : "#F6F4EF");
+                previewBox.BorderBrush = Brush(plan.Incomplete ? "#EBB4AE" : plan.WarnJbr ? "#EBC98A" : "#DDD9D0");
+                preview.Foreground = Brush(plan.Incomplete ? "#8E2018" : plan.WarnJbr ? "#7C4207" : "#353D4B");
             };
             foreach (var dep in profile.dependencies)
             {
-                panel.Children.Add(new TextBlock {Text=dep.label,FontWeight=FontWeights.SemiBold,Margin=new Thickness(0,12,0,5)});
+                panel.Children.Add(new TextBlock {
+                    Text=dep.label + (OptionalBinding(dep) ? "（可选）" : ""),
+                    FontSize=13, FontWeight=FontWeights.SemiBold, Foreground=Brush("#171B22"),
+                    Margin=new Thickness(0,13,0,5)
+                });
                 var line = new DockPanel();
-                var browse = new Button {Content="浏览…",Margin=new Thickness(6,0,0,0)};
+                var browse = new Button { Content="浏览…", Tag="Compact", Margin=new Thickness(8,0,0,0) };
                 DockPanel.SetDock(browse,Dock.Right);
                 line.Children.Add(browse);
-                var combo = new ComboBox {MinWidth=120,MaxDropDownHeight=250};
+                var combo = new ComboBox { MinWidth=120, MaxDropDownHeight=250 };
+                KeepPickerOnScroll(combo,(ScrollViewer)dialog.FindName("Body"));
                 System.Windows.Automation.AutomationProperties.SetName(combo,dep.label);
                 line.Children.Add(combo);
                 panel.Children.Add(line);
@@ -207,7 +221,11 @@ namespace ForgeDesktop
                 if (chosen != null && !combo.Items.OfType<BindingOption>().Any(o => BindingEqual(o.Value,chosen)))
                     combo.Items.Insert(0,new BindingOption(chosen,"上次确认（版本已变化）"));
                 combo.SelectedItem = combo.Items.OfType<BindingOption>().FirstOrDefault(o => BindingEqual(o.Value,chosen));
-                combo.SelectionChanged += delegate { update(); };
+                combo.SelectionChanged += delegate {
+                    combo.ToolTip = combo.SelectedItem == null ? null : combo.SelectedItem.ToString();
+                    update();
+                };
+                combo.ToolTip = combo.SelectedItem == null ? null : combo.SelectedItem.ToString();
                 browse.Click += delegate {
                     string root = FolderPicker.Choose(dialog,"选择 " + dep.label);
                     if (root == null) return;
@@ -219,7 +237,7 @@ namespace ForgeDesktop
                     combo.SelectedItem = option;
                 };
             }
-            panel.Children.Add(preview);
+            panel.Children.Add(previewBox);
             update();
 #if PANEL_TEST
             if (exerciseProjectChoices != null) exerciseProjectChoices(editors);
@@ -248,15 +266,28 @@ namespace ForgeDesktop
             var dialog = CreateDialog(window,"应用最新全局配置",
                 "旧选择、新默认值与目录权限逐项列出。仅勾选要更新的依赖，其他选择和旧授权保持不变。",
                 "继续确认",project,symbol:"Terminal");
+            dialog.Width = 600;
             var panel = (StackPanel)((ScrollViewer)dialog.FindName("Body")).Content;
             var updates = new List<Tuple<string,string,ToolBinding,CheckBox>>();
+            bool firstProfile = true;
             foreach (var profile in active)
             {
+                if (!firstProfile)
+                    panel.Children.Add(new Border { Height=1, Background=Brush("#DDD9D0"), Margin=new Thickness(0,12,0,2) });
+                firstProfile = false;
                 Dictionary<string,ToolBinding> previous;
                 bool legacy = !saved.TryGetValue(profile.id,out previous);
-                panel.Children.Add(new TextBlock {Text=profile.title + (legacy ?
-                    "（沿用旧版解析，尚未绑定）\n首次绑定需勾选本组全部依赖。要保留原工具或补齐缺项，请返回逐项配置。" : ""),
-                    TextWrapping=TextWrapping.Wrap,FontWeight=FontWeights.SemiBold,Margin=new Thickness(0,14,0,4)});
+                panel.Children.Add(new TextBlock {
+                    Text=profile.title + (legacy ? "（沿用旧版解析，尚未绑定）" : ""),
+                    TextWrapping=TextWrapping.Wrap, FontSize=14.5, FontWeight=FontWeights.SemiBold,
+                    Foreground=Brush("#171B22"), Margin=new Thickness(0,12,0,legacy ? 2 : 4)
+                });
+                if (legacy)
+                    panel.Children.Add(new TextBlock {
+                        Text="首次绑定需勾选本组全部依赖。要保留原工具或补齐缺项，请返回逐项配置。",
+                        TextWrapping=TextWrapping.Wrap, FontSize=12.5, LineHeight=19,
+                        Foreground=Brush("#8F4A06"), Margin=new Thickness(0,0,0,6)
+                    });
                 foreach (var dep in profile.dependencies)
                 {
                     ToolBinding old = null;
@@ -267,13 +298,24 @@ namespace ForgeDesktop
                         dep.grants.Select(child => BindingGrantState(dep,old.path,child,project) + " " + Path.Combine(old.path,child)));
                     string permissions = latest == null || latest.path == null ? "不新增授权" : String.Join("；",
                         dep.grants.Select(child => BindingGrantState(dep,latest.path,child,project) + " " + Path.Combine(latest.path,child)));
-                    var check = new CheckBox { IsChecked=false,
-                        IsEnabled=latest != null && (!BindingEqual(old,latest) || (latest.path != null &&
-                            dep.grants.Any(child => BindingGrantState(dep,latest.path,child,project) == "待授权"))),
-                        Content=dep.label,Margin=new Thickness(0,5,0,2) };
+                    bool actionable = latest != null && (!BindingEqual(old,latest) || (latest.path != null &&
+                        dep.grants.Any(child => BindingGrantState(dep,latest.path,child,project) == "待授权")));
+                    var check = new CheckBox {
+                        IsChecked=false, IsEnabled=actionable, Content=dep.label,
+                        FontWeight=FontWeights.SemiBold, Margin=new Thickness(0,6,0,3)
+                    };
                     panel.Children.Add(check);
-                    panel.Children.Add(new TextBlock { Text="当前：" + BindingText(old) + "\n" + currentPermissions + "\n默认：" + BindingText(latest) + "\n" + permissions,
-                        TextWrapping=TextWrapping.Wrap,Margin=new Thickness(18,0,0,5) });
+                    panel.Children.Add(new Border {
+                        Background=Brush(actionable ? "#F6F4EF" : "#FAF9F5"),
+                        BorderBrush=Brush("#DDD9D0"), BorderThickness=new Thickness(1),
+                        CornerRadius=new CornerRadius(7), Padding=new Thickness(11,7,11,7),
+                        Margin=new Thickness(24,0,0,6),
+                        Child=new TextBlock {
+                            Text="当前：" + BindingText(old) + "\n" + currentPermissions + "\n默认：" + BindingText(latest) + "\n" + permissions,
+                            TextWrapping=TextWrapping.Wrap, FontSize=12.5, LineHeight=19,
+                            Foreground=Brush(actionable ? "#353D4B" : "#646D7C")
+                        }
+                    });
                     updates.Add(Tuple.Create(profile.id,dep.key,latest,check));
                 }
             }
@@ -307,12 +349,8 @@ namespace ForgeDesktop
             }
             var confirm = CreateDialog(window,"保存项目工具选择与权限？",
                 "仅保存勾选的更新及必要的新增只读权限。旧权限不会被自动撤销。",
-                "确认保存",project,"配置预览",String.Join("\n\n",lines),symbol:"Terminal");
-#if PANEL_TEST
-            if (!ExerciseAccessDialog(confirm)) return;
-#else
-            if (confirm.ShowDialog() != true) return;
-#endif
+                "确认保存",project,"配置预览",String.Join("\n\n",lines),symbol:"Terminal",preview:true);
+            if (!ApproveDialog(confirm)) return;
             if (selected != project || busy || scanning || !Visible("EnvironmentPage")) return;
             await SaveProjectBindings(project,project.toolEnvironment,edited);
         }
