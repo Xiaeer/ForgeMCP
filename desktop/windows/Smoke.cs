@@ -477,11 +477,13 @@ namespace ForgeDesktop
             File.WriteAllText(Path.Combine(project,@"server\go.mod"),"module example.invalid/app");
             File.WriteAllText(Path.Combine(project,"Cargo.toml"),"[workspace]");
             File.WriteAllText(Path.Combine(project,"package.json"),"{}");
+            File.WriteAllText(Path.Combine(project,"pyproject.toml"),"python = 'untrusted.exe'");
             string legacyJdk = Path.Combine(root,"jdk");
             string studio = Path.Combine(root,@"Programs\Android\Android Studio\jbr");
             string extraJdk = Path.Combine(root,"portable jdk");
             var jdkDep = Dependencies().Single(d => d.key == "jdk");
             Action<BuildDependency,string> create = (dep,path) => {
+                Directory.CreateDirectory(path);
                 foreach (string marker in dep.markers)
                 {
                     string entry = Path.Combine(path,marker);
@@ -490,6 +492,12 @@ namespace ForgeDesktop
                         Directory.CreateDirectory(Path.GetDirectoryName(entry));
                         File.WriteAllText(entry,"fixture");
                     }
+                }
+                if (dep.key == "python") {
+                    byte[] pe = new byte[70];
+                    pe[0]=77; pe[1]=90; pe[60]=64; pe[64]=80; pe[65]=69;
+                    pe[68]=0x64; pe[69]=0x86;
+                    File.WriteAllBytes(Path.Combine(path,"python.exe"),pe);
                 }
             };
             foreach (var dep in Dependencies()) create(dep,Path.Combine(root,dep.key));
@@ -539,9 +547,9 @@ namespace ForgeDesktop
             Check(buildInventory.Preferred("android-gradle","jdk") == legacyJdk &&
                 PanelPreferences.BuildInventory(install.Home) == null,"legacy read retains choice without rewriting preferences");
 
-            Check(groups().Select(g => (string)g.Tag).SequenceEqual(new[]{"android-gradle","node-npm","go","rust-cargo"}) &&
+            Check(groups().Select(g => (string)g.Tag).SequenceEqual(new[]{"android-gradle","node-npm","go","rust-cargo","python-pip"}) &&
                 groups().All(g => !g.IsExpanded) && header("android-gradle").Contains("缺失：Android SDK"),
-                "four collapsed groups expose missing dependencies");
+                "five collapsed groups expose missing dependencies");
             // Save a genuine P1-shaped inventory (unscoped preference keys).
             string p1 = json.Serialize(new {schema=1, preferred=buildInventory.preferred, tools=buildInventory.tools});
             CloseBuildPaths();
@@ -584,6 +592,25 @@ namespace ForgeDesktop
             var detectedNode = nodeDep.Discover(h => h.Replace("%ProgramFiles%",root),node).ToArray();
             Check(detectedNode.Length == 1 && detectedNode[0].path == node && detectedNode[0].version == null,
                 "Node invalid executable is never run; unknown metadata remains unknown");
+            var pythonDep = Dependencies().Single(d => d.key == "python");
+            var wheelDep = Dependencies().Single(d => d.key == "wheels");
+            var pythonProfile = environments.Single(e => e.id == "python-pip");
+            string python = Path.Combine(root,"python");
+            string another = Path.Combine(root,"other python");
+            string alias = Path.Combine(root,"WindowsApps");
+            string venv = Path.Combine(root,"venv");
+            string incomplete = Path.Combine(root,"missing ensurepip");
+            foreach (string path in new[]{another,alias,venv,incomplete}) create(pythonDep,path);
+            File.WriteAllText(Path.Combine(venv,"pyvenv.cfg"),"home = test");
+            File.Delete(Path.Combine(incomplete,@"Lib\ensurepip\__init__.py"));
+            var detectedPython = pythonDep.Discover(h => h=="%PYTHONHOME%" ? python : "",
+                String.Join(";",python.ToUpperInvariant(),another,alias,venv,incomplete)).ToArray();
+            Check(detectedPython.Length==2 && detectedPython[0].sources.Length==2 &&
+                detectedPython[1].path==another && detectedPython.All(p=>p.version==null),
+                "merge Python hints, exclude aliases, virtual environments and incomplete roots without executing candidates");
+            buildInventory.Merge(pythonDep,detectedPython);
+            Check(buildInventory.Resolve("python-pip",pythonDep)==null && !LegacyBindingPaths(wheelDep,legacyProject).Any(),
+                "ambiguous interpreters require a choice and unrelated grants never become wheel sources");
             buildInventory.Merge(jdkDep,detectedJdks);
             buildInventory.Merge(goDep,detectedGo);
             buildInventory.Merge(nodeDep,detectedNode);
@@ -648,9 +675,14 @@ namespace ForgeDesktop
             Box("Alias").Text = "build-test";
             Find<CheckBox>("AllowShell").IsChecked = false;
             var choices = Find<StackPanel>("BuildChoices").Children.OfType<CheckBox>().ToArray();
-            Check(choices.Length >= 4 && choices.All(c => c.IsChecked == false && c.Content.ToString().Contains("检测到")),
+            Check(choices.Length == 5 && choices.All(c => c.IsChecked == false && c.Content.ToString().Contains("检测到")),
                 "recommendations do not grant");
             foreach (var c in choices) c.IsChecked = true;
+            Check(addBindings["python-pip"]["python"].path==python &&
+                addBindings["python-pip"]["wheels"].path==Path.Combine(root,"wheels") &&
+                addPlan.Grants.Count==13 && !addPlan.Incomplete,"Python recommendation uses only the confirmed defaults");
+            var pyChoice = choices.Single(c => ((EnvironmentDefinition)c.Tag).id == "python-pip");
+            pyChoice.IsChecked=false;
             var androidChoice = choices.Single(c => ((EnvironmentDefinition)c.Tag).id == "android-gradle");
             Check(addBindings["android-gradle"]["jdk"].path == legacyJdk &&
                 addBindings["android-gradle"]["jdk"].version == "21.0.5","new project copied concrete default version");
@@ -706,6 +738,8 @@ namespace ForgeDesktop
                 json.Deserialize<Dictionary<string,Dictionary<string,ToolBinding>>>(
                     Commands.Execute(install,"tools",p.alias,"bindings","--project-id",p.projectId));
             var originalBindings = readBindings(fixture);
+            Check(!originalBindings.ContainsKey("python-pip") && !fixture.toolRoots.Contains(python),
+                "unchecking Python before confirmation grants neither directory");
             Check(originalBindings["android-gradle"]["jdk"].path == legacyJdk &&
                 originalBindings["android-gradle"]["jdk"].version == "21.0.5" &&
                 originalBindings["node-npm"]["node"].path == node &&
@@ -734,6 +768,13 @@ namespace ForgeDesktop
                 "stale UUID cannot write project bindings or grants");
             EditBuildPaths("list");
             var cacheDep = Dependencies().Single(d => d.key == "gomodcache");
+            var wheelEditor = buildEditors["python-pip/wheels"];
+            wheelEditor.SelectedItem = wheelEditor.Items.OfType<BuildChoice>().Single(c => c.Omitted);
+            var pySelection = InitialBindings(pythonProfile,buildInventory,fixture,false);
+            var pyPlan = PlanBoundBuild(pythonProfile,pySelection,fixture);
+            Check(!pyPlan.Incomplete && pyPlan.Grants.SequenceEqual(new[]{python}) &&
+                pySelection["wheels"].path == null && !pyPlan.Confirmation.Contains("Go"),
+                "Python wheel omission previews the interpreter only");
             var goEnv = environments.Single(e => e.id == "go");
             string goCache = Path.Combine(root,"gomodcache");
             var cacheCandidate = cacheDep.Discover(h => h == "%GOMODCACHE%" ? goCache : "","").ToArray();
@@ -766,8 +807,20 @@ namespace ForgeDesktop
             Find<CheckBox>("AllowShell").IsChecked = false;
             Find<StackPanel>("BuildChoices").Children.OfType<CheckBox>()
                 .Single(c => ((EnvironmentDefinition)c.Tag).id == "android-gradle").IsChecked = true;
+            Find<StackPanel>("BuildChoices").Children.OfType<CheckBox>()
+                .Single(c => ((EnvironmentDefinition)c.Tag).id == "python-pip").IsChecked = true;
             await ConfirmRegistration();
             var secondFixture = projects.Single(p => p.alias == "build-second");
+            Check(readBindings(secondFixture)["python-pip"]["python"].path == python &&
+                readBindings(secondFixture)["python-pip"]["wheels"].path == null &&
+                !secondFixture.toolRoots.Contains(Path.Combine(root,"wheels")),"explicit Python binding omits wheel grant");
+            EditBuildPaths("list");
+            AddBuildLocation("python-pip",pythonDep,another);
+            SaveBuildLocations();
+            Check(InitialProjectBindings(pythonProfile,LoadBuildInventory(),secondFixture)["python"].path == python &&
+                InitialProjectBindings(pythonProfile,LoadBuildInventory(),null)["python"].path == another,
+                "changing Python default cannot silently rebind a project");
+            Console.WriteLine("PASS Python discovery, ambiguity, defaults, optional wheel source, grant preview and project binding");
             Check(readBindings(secondFixture)["android-gradle"]["jdk"].path == studio &&
                 readBindings(fixture)["android-gradle"]["jdk"].path == legacyJdk,"each project binds a distinct JBR");
             var previous = readBindings(secondFixture);
@@ -1040,7 +1093,7 @@ namespace ForgeDesktop
             click("EnvironmentDirectories");
             await ApplyToolChange(selected,"restore",pendingNode,"restored");
             click("EnvironmentTab");
-            Check(environments.All(p=>EnvironmentChoice(p.id).IsChecked==true) && Button("SaveBuildChoices").IsEnabled &&
+            Check(environments.All(p=>EnvironmentChoice(p.id).IsChecked==(p.id!="python-pip")) && Button("SaveBuildChoices").IsEnabled &&
                 selected.toolRoots.Length==4 && Button("ImportEnvironment").IsEnabled,
                 "restoring permission revalidates the unchanged draft; P5 allows staging a script with the same draft");
             await ChangeAccessInView(save,"Accept");

@@ -3,7 +3,13 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_SETUP_BYTES: usize = 16 * 1024;
 pub const MAX_BINDINGS_BYTES: usize = 16 * 1024;
-pub const BUILT_INS: &[&str] = &["android-gradle", "node-npm", "go", "rust-cargo"];
+pub const BUILT_INS: &[&str] = &[
+    "android-gradle",
+    "node-npm",
+    "go",
+    "rust-cargo",
+    "python-pip",
+];
 
 // Only the helper (and synthetic tests) materialize sources. Keep script bytes
 // separate from the identifier list so the controller need not link them.
@@ -18,6 +24,7 @@ fn source(id: &str) -> Option<&'static str> {
         "node-npm" => include_str!("../../../scripts/windows/environments/node-npm.ps1"),
         "go" => include_str!("../../../scripts/windows/environments/go.ps1"),
         "rust-cargo" => include_str!("../../../scripts/windows/environments/rust-cargo.ps1"),
+        "python-pip" => include_str!("../../../scripts/windows/environments/python-pip.ps1"),
         _ => return None,
     })
 }

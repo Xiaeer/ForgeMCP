@@ -207,13 +207,15 @@ Core 可直接读取未配置环境、单一环境、逗号分隔的环境列表
 
 本节描述当前实现。按环境分类、项目独立选择和默认值继承规则见[构建环境设计方案](build-environment-design.md)。
 
-**项目管理 → 构建环境** 将本机多位置工具清单和首选路径用当前用户 DPAPI 加密保存在 `preferences/build.inventory`。首选项按环境和依赖分别读取，候选清单仍按工具共享；未改动的项沿用 P1 的首选路径。Go 模块缓存区分自动检测、指定路径和显式不使用缓存。后者不建议缓存授权；项目确认此选择后使用 `GOPROXY=off`，不撤销原有授权。四组的就绪状态仅表示目录标志预检通过。首次读取兼容旧 `preferences/build.paths`，确认保存时才写入新文件，保留旧文件。探测只使用内置定义声明的环境变量、常见路径、PATH 和标志文件，按规范化路径合并来源。JDK 的 release、Go 的 VERSION、node.exe 和 rustc.exe 的 PE 版本信息用于静态识别版本，探测不执行程序。清单记录已知版本，显示当前版本及目录预检状态；移除只影响后续选择，重新浏览添加可恢复。项目中的 `gradlew.bat`、`android`、`package.json` 等只影响推荐，不提供授权路径。确认前面板逐项展示目录。保存本机偏好不会更新任何项目。已有绑定按项目 UUID 保留，改默认值不改旧项目；旧项目首次迁移遇到多个候选时须由本机用户选择。
+**项目管理 → 构建环境** 将本机多位置工具清单和首选路径用当前用户 DPAPI 加密保存在 `preferences/build.inventory`。首选项按环境和依赖分别读取，候选清单仍按工具共享；未改动的项沿用 P1 的首选路径。Go 模块缓存区分自动检测、指定路径和显式不使用缓存。后者不建议缓存授权；项目确认此选择后使用 `GOPROXY=off`，不撤销原有授权。各组的目录预检状态仅表示目录标志预检通过。首次读取兼容旧 `preferences/build.paths`，确认保存时才写入新文件，保留旧文件。探测只使用内置定义声明的环境变量、常见路径、PATH 和标志文件，按规范化路径合并来源。JDK 的 release、Go 的 VERSION、node.exe、python.exe 和 rustc.exe 的 PE 版本信息用于静态识别版本，探测不执行程序。清单记录已知版本，显示当前版本及目录预检状态；移除只影响后续选择，重新浏览添加可恢复。项目中的 `gradlew.bat`、`android`、`package.json` 等只影响推荐，不提供授权路径。确认前面板逐项展示目录。保存本机偏好不会更新任何项目。已有绑定按项目 UUID 保留，改默认值不改旧项目；旧项目首次迁移遇到多个候选时须由本机用户选择。
 
-添加项目可携带 `--environment android-gradle,node-npm,go,rust-cargo` 和多个 `--tool-root <绝对目录>`。已有项目用 `project tools <alias> prepare <内置标识列表> [目录...] --project-id <UUID>` 在一次登记写入中同时保存环境、补充只读目录。每个新增目录都经过手动授权检查，遇到禁止、重叠或无效路径会拒绝整批变更。Shell 仍需单独选择并通过 MXC 验证。`Program Files` 下只允许为符合文件检查的具体 JDK、JBR、nodejs 或 Go 工具目录添加显式授权。项目根目录限制不变，显式授权不会连带新增其上级的产品授权。
+`python-pip` 仅提供绑定。解释器 `python` 必选，`wheels` 只接受明确选择的只读目录或显式空值。项目文件只作起始目录标志。自动发现多个解释器且没有指定首选项时，面板要求手动选择。静态预检核对 x64 PE 标志、标准库、venv 和 ensurepip 文件，并排除 WindowsApps、虚拟环境和重解析点。它不能证明实际可执行。首次启用必须绑定，匹配的写入型 Shell 在 MXC 内复核授权和版本后停止，防止误用 PATH 上的解释器。未匹配目录、只读 Shell、受控 Git 和健康检查不执行此步骤。
+
+添加项目可携带 `--environment android-gradle,node-npm,go,rust-cargo` 和多个 `--tool-root <绝对目录>`。已有项目用 `project tools <alias> prepare <内置标识列表> [目录...] --project-id <UUID>` 在一次登记写入中同时保存环境、补充只读目录。每个新增目录都经过手动授权检查，遇到禁止、重叠或无效路径会拒绝整批变更。Shell 仍需单独选择并通过 MXC 验证。`Program Files` 下只允许为符合文件检查的具体 JDK、JBR、nodejs、Go 或 Python 工具目录添加显式授权。项目根目录限制不变，显式授权不会连带新增其上级的产品授权。
 
 本机面板新建项目时使用 `--bindings <JSON>` 与 `--environment`，需覆盖本次启用的每个环境。已有项目用 `project tools <alias> bind <启用标识列表> <JSON> --project-id <UUID>`。每个环境首次绑定需完整确认全部依赖，后续可只提交要更新的依赖。未参与更新的旧环境继续沿用旧版解析。
 
-JSON 按环境标识、依赖键组织。每项都要提供 `path`，用 `path: null` 明确省略可选缓存。面板用 `version: null` 表示没有可记录的版本。只有 JDK / JBR、Node.js、Go 和 Rust 工具链读不到版本时才显示“版本未知”。Android SDK、用户目录和缓存没有统一版本。保存前若检测到版本变化，需重新确认。命令行省略 `version` 字段时由 Core 检测。Core 复核登记身份、目录和标志、版本、禁止项、重叠及最小只读范围，任何一项失败均不发布本次更改。详情只可经本机 `project tools <alias> bindings --project-id <UUID>` 读取，不新增 MCP 工具或普通列表字段。
+JSON 按环境标识、依赖键组织。每项都要提供 `path`，用 `path: null` 明确省略可选缓存或 wheel 目录。面板用 `version: null` 表示没有可记录的版本。只有 JDK / JBR、Node.js、Go、Rust 工具链和 CPython读不到版本时才显示“版本未知”。Android SDK、用户目录和缓存没有统一版本。保存前若检测到版本变化，需重新确认。命令行省略 `version` 字段时由 Core 检测。Core 复核登记身份、目录和标志、版本、禁止项、重叠及最小只读范围，任何一项失败均不发布本次更改。详情只可经本机 `project tools <alias> bindings --project-id <UUID>` 读取，不新增 MCP 工具或普通列表字段。
 
 逐项配置显示所选目录的完整路径和授权状态，按子目录授权时列出相对范围。待保存预览按环境分组，首次选择直接列出工具和授权目录，改选时保留新旧对比。预览和最终确认窗口均列出实际授权目录的完整路径。
 

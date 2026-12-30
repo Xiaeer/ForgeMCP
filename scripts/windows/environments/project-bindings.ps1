@@ -68,13 +68,36 @@ function Get-ForgeBinding([string]$id) {
                 }
                 if (!$authorized -or ![IO.Directory]::Exists($target)) { throw 'Missing grant' }
             }
+            if ($key -in @('python','wheels')) {
+                if ($path.Split('\') -contains 'WindowsApps' -or
+                    ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid root' }
+            }
             # Paths above a minimally authorized cache may not be listable.
             # Check only the required markers, not the parent cache directory.
             foreach ($marker in $def.markers) {
                 $target = [IO.Path]::Combine($path,$marker)
+                if ($key -eq 'python') {
+                    $part = $path
+                    foreach ($component in $marker.Split('\')) {
+                        $part = [IO.Path]::Combine($part,$component)
+                        if ([IO.File]::GetAttributes($part) -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked marker' }
+                    }
+                }
                 if ($marker.EndsWith('\')) {
                     if (![IO.Directory]::Exists($target)) { throw 'Missing directory' }
                 } elseif (![IO.File]::Exists($target)) { throw 'Missing file' }
+            }
+            if ($key -eq 'python') {
+                if ([IO.File]::Exists("$path\pyvenv.cfg") -or [IO.Directory]::Exists("$path\pyvenv.cfg")) { throw 'Virtual environment' }
+                $reader = [IO.BinaryReader]::new([IO.File]::OpenRead("$path\python.exe"))
+                try {
+                    if ($reader.ReadUInt16() -ne 0x5a4d) { throw 'Invalid executable' }
+                    $reader.BaseStream.Position = 60
+                    $offset = $reader.ReadInt32()
+                    if ($offset -lt 64 -or $offset -gt 1048576) { throw 'Invalid executable' }
+                    $reader.BaseStream.Position = $offset
+                    if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) { throw 'Expected x64' }
+                } finally { $reader.Dispose() }
             }
         } catch {
             throw "Build environment $id ($key): selected directory unavailable or not authorized. Restore permission or confirm another selection."
@@ -96,6 +119,7 @@ function Get-ForgeToolVersion([string]$key,[string]$path) {
         'jdk' { 'release' }
         'goroot' { 'VERSION' }
         'node' { 'node.exe' }
+        'python' { 'python.exe' }
         'rust' { 'bin\rustc.exe' }
         default { return $null }
     }
@@ -103,7 +127,7 @@ function Get-ForgeToolVersion([string]$key,[string]$path) {
     if (([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
     $parent = [IO.Path]::GetDirectoryName($file)
     if (([IO.File]::GetAttributes($parent) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
-    if ($key -in @('node','rust')) {
+    if ($key -in @('node','rust','python')) {
         $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($file)
         $candidates = @($info.ProductVersion,$info.FileVersion)
     } else {

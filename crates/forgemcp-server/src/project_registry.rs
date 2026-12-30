@@ -943,6 +943,7 @@ fn static_tool_version(root: &Path, key: &str) -> Result<Option<String>> {
         "jdk" => "release",
         "goroot" => "VERSION",
         "node" => "node.exe",
+        "python" => "python.exe",
         "rust" => "bin\\rustc.exe",
         _ => return Ok(None),
     };
@@ -960,7 +961,7 @@ fn static_tool_version(root: &Path, key: &str) -> Result<Option<String>> {
     if !info.is_file || info.identity.reparse_point {
         return Ok(None);
     }
-    if matches!(key, "node" | "rust") {
+    if matches!(key, "node" | "rust" | "python") {
         return Ok(
             forgemcp_platform::pe_file_versions(&crate::mxc::runtime_compatible_path(&path))
                 .iter()
@@ -1073,11 +1074,13 @@ fn validate_bindings(
                 bail!("Expected a single absolute selected tool directory.");
             }
         } else if !optional || binding.version.is_some() {
-            bail!("Only an optional cache may be omitted.");
+            bail!("Only an optional dependency may be omitted.");
         }
         if let Some(version) = &binding.version
-            && (!matches!(dependency.key, "jdk" | "goroot" | "node" | "rust")
-                || clean_version(dependency.key, version) != Some(version))
+            && (!matches!(
+                dependency.key,
+                "jdk" | "goroot" | "node" | "rust" | "python"
+            ) || clean_version(dependency.key, version) != Some(version))
         {
             bail!("Invalid selected tool version.");
         }
@@ -1136,6 +1139,13 @@ impl PreparedEnvironment {
                 };
                 let Some(path) = &binding.path else { continue };
                 let root = authorize_real_directory(path, "Selected tool directory")?;
+                if dependency.key == "python"
+                    && !crate::tool_discovery::is_python_installation(&root)
+                {
+                    bail!(
+                        "Select a complete Windows x64 CPython installation with venv and ensurepip."
+                    );
+                }
                 for marker in dependency.markers {
                     let marker_path = join_tool_relative(&root, marker);
                     let exists = if marker.ends_with('\\') {
@@ -1179,14 +1189,11 @@ impl PreparedEnvironment {
                         grant_directory(project, &grant, environment)?;
                     }
                 }
-                if matches!(dependency.key, "jdk" | "goroot" | "node" | "rust") {
-                    let detected = static_tool_version(&root, dependency.key)?;
-                    if binding.version != detected {
-                        bail!(
-                            "Selected dependency '{}' changed version. Refresh and confirm again.",
-                            dependency.key
-                        );
-                    }
+                if binding.version != static_tool_version(&root, dependency.key)? {
+                    bail!(
+                        "Selected dependency '{}' changed version. Refresh and confirm again.",
+                        dependency.key
+                    );
                 }
                 binding.path = Some(root);
             }
@@ -1743,13 +1750,13 @@ fn parse_bindings(json: &str) -> Result<EnvironmentBindings> {
         for (key, binding) in dependencies {
             let entry = &input[id][key];
             if entry.get("path").is_none() {
-                bail!("Supply a path or explicitly omit an optional cache with null.");
+                bail!("Supply a path or explicitly omit an optional dependency with null.");
             }
             // CLI callers may omit version to request detection. A desktop
             // preview sends explicit null for unknown, which must match at save.
             if entry.get("version").is_none()
                 && let Some(path) = &binding.path
-                && matches!(key.as_str(), "jdk" | "goroot" | "node" | "rust")
+                && matches!(key.as_str(), "jdk" | "goroot" | "node" | "rust" | "python")
             {
                 let root = authorize_real_directory(path, "Selected tool directory")?;
                 binding.version = static_tool_version(&root, key)?;
@@ -1886,6 +1893,13 @@ fn validate_document(document: &RegistryDocument, data_root: &Path) -> Result<()
         }
         if let Some(setup) = &project.tool_environment {
             setup.setup()?;
+            if setup
+                .active_ids()
+                .is_some_and(|ids| ids.split(',').any(|id| id == "python-pip"))
+                && !project.environment_bindings.contains_key("python-pip")
+            {
+                bail!("Python requires an explicitly selected interpreter.");
+            }
         }
         if normalize_project_alias(&project.alias)? != project.alias {
             bail!("Project registry contains a non-canonical alias.");
@@ -2157,6 +2171,159 @@ mod tests {
         fs::create_dir_all(root.join("pkg/tool")).unwrap();
         fs::write(root.join("bin/go.exe"), b"synthetic").unwrap();
         fs::write(root.join("VERSION"), version).unwrap();
+    }
+
+    fn synthetic_python(root: &Path) {
+        for marker in environments::PYTHON_MARKERS {
+            let path = join_tool_relative(root, marker);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"marker").unwrap();
+        }
+        // Deliberately non-runnable, with no version resource.
+        let mut header = [0u8; 70];
+        header[..2].copy_from_slice(b"MZ");
+        header[60] = 64;
+        header[64..].copy_from_slice(b"PE\0\0\x64\x86");
+        fs::write(root.join("python.exe"), header).unwrap();
+    }
+
+    fn python_selection(root: &Path, wheels: Option<&Path>) -> PreparedEnvironment {
+        let json = serde_json::json!({"python-pip": {
+            "python": {"path": root}, "wheels": {"path": wheels}
+        }});
+        PreparedEnvironment {
+            ids: "python-pip".into(),
+            roots: vec![],
+            bindings: parse_bindings(&json.to_string()).unwrap(),
+        }
+    }
+
+    #[test]
+    fn python_binding_rejects_alias_venv_incomplete_and_wrong_architecture() {
+        let tree = TestTree::new();
+        let root = tree.project("Python313");
+        let alias = tree.project("WindowsApps");
+        synthetic_python(&alias);
+        synthetic_python(&root);
+        let valid = crate::tool_discovery::is_python_installation;
+        assert!(valid(&root));
+        assert!(!valid(&alias));
+        fs::write(root.join("pyvenv.cfg"), "").unwrap();
+        assert!(!valid(&root));
+        fs::remove_file(root.join("pyvenv.cfg")).unwrap();
+        for marker in environments::PYTHON_MARKERS {
+            fs::remove_file(join_tool_relative(&root, marker)).unwrap();
+            assert!(!valid(&root));
+            synthetic_python(&root);
+        }
+        let exe = root.join("python.exe");
+        let mut bytes = fs::read(&exe).unwrap();
+        bytes[68..].copy_from_slice(&0x14cu16.to_le_bytes());
+        fs::write(&exe, bytes).unwrap();
+        assert!(!valid(&root));
+        fs::write(&exe, b"MZ").unwrap();
+        assert!(!valid(&root));
+        let defs = environments::binding_definition("python-pip").unwrap();
+        assert_eq!(defs["python"]["optional"], false);
+        assert_eq!(defs["wheels"]["optional"], true);
+        assert!(parse_bindings(r#"{"python-pip":{"python":{"path":null}}}"#).is_err());
+    }
+
+    #[test]
+    fn python_bindings_require_consent_and_keep_independent_grants_after_restart() {
+        let tree = TestTree::new();
+        let env = empty_environment();
+        let first = tree.project("Python A");
+        let second = tree.project("Python B");
+        let wheels = tree.project("专用 wheels");
+        synthetic_python(&first);
+        synthetic_python(&second);
+        let mut registry = ProjectRegistry::open(&tree.data_root()).unwrap();
+        let enable = ToolChange::Environment("python-pip");
+        for (alias, selected, other) in [("one", &first, &second), ("two", &second, &first)] {
+            registry
+                .add(&tree.project(alias), Some(alias), false, &env)
+                .unwrap();
+            assert!(
+                registry
+                    .change_tool_root(alias, selected, enable.clone(), &env)
+                    .is_err()
+            );
+            let mut partial = python_selection(selected, None);
+            partial
+                .bindings
+                .get_mut("python-pip")
+                .unwrap()
+                .remove("wheels");
+            assert!(
+                registry
+                    .change_tool_root(alias, selected, ToolChange::Prepare(partial), &env)
+                    .is_err()
+            );
+            assert!(registry.find(alias).unwrap().tool_roots.is_empty());
+            registry
+                .change_tool_root(
+                    alias,
+                    selected,
+                    ToolChange::Prepare(python_selection(selected, None)),
+                    &env,
+                )
+                .unwrap();
+            assert_eq!(registry.find(alias).unwrap().tool_roots.len(), 1);
+            registry
+                .change_tool_root(alias, other, ToolChange::Add, &env)
+                .unwrap();
+        }
+        registry
+            .change_tool_root("one", &first, ToolChange::ClearEnvironment, &env)
+            .unwrap();
+        assert!(registry.find("one").unwrap().tool_environment.is_none());
+        registry
+            .change_tool_root("one", &first, enable, &env)
+            .unwrap();
+        drop(registry);
+        let mut registry = ProjectRegistry::open(&tree.data_root()).unwrap();
+        for (alias, expected) in [("one", &first), ("two", &second)] {
+            let project = registry.find(alias).unwrap();
+            assert_eq!(project.tool_roots.len(), 2);
+            let saved = &project.environment_bindings["python-pip"];
+            assert_eq!(
+                saved["python"].path.as_ref().unwrap(),
+                &fs::canonicalize(expected).unwrap()
+            );
+            assert!(saved["wheels"].path.is_none());
+        }
+        let before = registry.find("one").unwrap().clone();
+        let mut stale = python_selection(&second, Some(&wheels));
+        stale
+            .bindings
+            .get_mut("python-pip")
+            .unwrap()
+            .get_mut("python")
+            .unwrap()
+            .version = Some("3.13.9".into());
+        assert!(
+            registry
+                .change_tool_root("one", &second, ToolChange::Prepare(stale), &env)
+                .is_err()
+        );
+        assert_eq!(registry.find("one").unwrap(), &before);
+        registry
+            .change_tool_root(
+                "one",
+                &first,
+                ToolChange::Prepare(python_selection(&first, Some(&wheels))),
+                &env,
+            )
+            .unwrap();
+        assert!(
+            registry
+                .find("one")
+                .unwrap()
+                .tool_roots
+                .contains(&fs::canonicalize(&wheels).unwrap())
+        );
+        assert_eq!(registry.find("two").unwrap().tool_roots.len(), 2);
     }
 
     #[test]
@@ -2503,6 +2670,12 @@ mod tests {
             .unwrap();
 
         let go = programs.join("Go");
+        let python = programs.join("Python313");
+        synthetic_python(&python);
+        assert!(registry.add(&python, Some("py"), false, &env).is_err());
+        registry
+            .change_tool_root("app", &python, ToolChange::Add, &env)
+            .unwrap();
         for dir in ["bin", "src/runtime", "pkg/tool"] {
             fs::create_dir_all(go.join(dir)).unwrap();
         }
@@ -2751,6 +2924,16 @@ mod tests {
         draft.mode = ScriptMode::Append;
         let restored = apply(&mut registry, draft.clone()).unwrap();
         assert_eq!(restored, original);
+        let python = tree.project("Python313");
+        synthetic_python(&python);
+        registry
+            .change_tool_root(
+                "app",
+                &python,
+                ToolChange::Prepare(python_selection(&python, None)),
+                &env,
+            )
+            .unwrap();
         draft.ids = forgemcp_protocol::tool_setup::BUILT_INS.join(",");
         for mode in [ScriptMode::Append, ScriptMode::Exclusive, ScriptMode::Off] {
             draft.mode = mode;

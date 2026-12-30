@@ -45,7 +45,7 @@ namespace ForgeDesktop
         private static string BindingText(BuildDependency dep,ToolBinding binding)
         {
             if (binding == null) return "尚未确认";
-            if (binding.path == null) return "不使用缓存";
+            if (binding.path == null) return dep.OmittedText;
             string version = dep.VersionText(binding.version);
             return (version == null ? "" : version + " · ") + binding.path;
         }
@@ -57,6 +57,9 @@ namespace ForgeDesktop
 
         private IEnumerable<string> LegacyBindingPaths(BuildDependency dep,Project project)
         {
+            // Python has no legacy bindings. In particular, any directory
+            // could hold wheels, so never infer a source from unrelated grants.
+            if (dep.key == "python" || dep.key == "wheels") return new string[0];
             var granted = project == null ? new string[0] : project.toolRoots ?? new string[0];
             var paths = new List<string>();
             foreach (string root in granted)
@@ -114,12 +117,12 @@ namespace ForgeDesktop
 
         private static string BindingHeading(BuildDependency dep,ToolBinding current,ToolBinding prior)
         {
-            string version = current.path == null ? "不使用缓存" : dep.VersionText(current.version);
+            string version = current.path == null ? dep.OmittedText : dep.VersionText(current.version);
             if (prior == null || BindingEqual(prior,current))
                 return dep.label + (version == null ? "" : " " + version);
             if (String.Equals(prior.path,current.path,StringComparison.OrdinalIgnoreCase))
                 return dep.label + " " + dep.VersionText(prior.version) + " → " + version;
-            string old = prior.path == null ? "不使用缓存" : dep.VersionText(prior.version);
+            string old = prior.path == null ? dep.OmittedText : dep.VersionText(prior.version);
             return dep.label + " · 原选择" + (old == null ? "" : " " + old) +
                 (prior.path == null ? "" : "\n" + prior.path) + "\n→ " + (version ?? "新目录");
         }
@@ -130,6 +133,7 @@ namespace ForgeDesktop
             IEnumerable<string> onlyKeys = null,Dictionary<string,ToolBinding> previous = null)
         {
             var plan = new BuildPlan { Directories=profile.directories, Confirmation=profile.confirmation };
+            if (profile.id == "python-pip") plan.Lines.Add(profile.note);
             if (profile.id == "android-gradle" && (onlyKeys == null || onlyKeys.Contains("jdk")))
                 plan.Lines.Add(JdkPurpose);
             foreach (var dep in profile.dependencies.Where(d => onlyKeys == null || onlyKeys.Contains(d.key)))
@@ -151,16 +155,7 @@ namespace ForgeDesktop
                 string heading = BindingHeading(dep,binding,prior);
                 if (binding.path == null)
                 {
-                    if (dep.key == "gomodcache")
-                    {
-                        plan.Directories = "仅 Go 安装目录（GOROOT）。";
-                        plan.Confirmation = "Go 安装目录（GOROOT）只读。此项目的编译缓存单独保存。";
-                    }
-                    else if (dep.key == "cargo")
-                    {
-                        plan.Directories = "仅 Rust 工具链目录。";
-                        plan.Confirmation = "Rust 工具链目录只读。此项目继续使用独立的 CARGO_HOME，不导入本机 Cargo 缓存。";
-                    }
+                    plan.Omit(dep);
                     review.Status = "不新增授权";
                     plan.Lines.Add(heading + " · " + review.Status);
                     continue;

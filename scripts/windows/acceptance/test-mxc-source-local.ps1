@@ -832,6 +832,68 @@ class ResolverFixture {
     Write-Host 'PASS synthetic JDK-8352728 failure under MXC, original diagnostics, upgrade hint and recovery'
   } finally { Stop-AcceptanceCore }
   Write-Host 'PASS two project-pinned JDKs, restart, revocation, recovery and in-place replacement'
+  Test-PythonBindings
+}
+
+function Test-PythonBindings {
+  # Static version resources only. Never start either synthetic executable.
+  $first = Join-Path $lab 'Python A'
+  $second = Join-Path $lab "Python B [local] 'copy'"
+  $wheels = Join-Path $lab 'dedicated wheels'
+  [void][IO.Directory]::CreateDirectory($wheels)
+  foreach ($path in $first,$second) {
+    foreach ($marker in 'os.py','encodings\__init__.py','venv\__init__.py','ensurepip\__init__.py') {
+      $file = "$path\Lib\$marker"
+      [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
+      [IO.File]::WriteAllText($file,'marker')
+    }
+    $version = if ($path -eq $first) { '3.12.1' } else { '3.13.2' }
+    $stub = Join-Path $lab 'PythonMarker.cs'
+    [IO.File]::WriteAllText($stub,('[assembly:System.Reflection.AssemblyInformationalVersion("' + $version + '")] class Marker { static int Main(){return 91;} }'))
+    & "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:exe /platform:x64 "/out:$path\python.exe" $stub
+    Assert-Acceptance ($LASTEXITCODE -eq 0) 'compile synthetic Python PE metadata'
+  }
+  foreach ($alias in 'alpha','beta') {
+    $root = if ($alias -eq 'alpha') { $repo } else { $other }
+    [IO.File]::WriteAllText("$root\pyproject.toml","python = 'untrusted.exe'")
+    if ($alias -eq 'beta') { $null = Invoke-ProjectCommand @('shell',$alias,'enable') }
+    foreach ($path in $first,$second,$wheels) { $null = Invoke-ProjectCommand @('tools',$alias,'add',$path) }
+    $selected = if ($alias -eq 'alpha') { $first } else { $second }
+    $source = if ($alias -eq 'alpha') { $wheels } else { $null }
+    Set-FixtureBinding $alias 'python-pip' @{'python-pip'=@{python=@{path=$selected};wheels=@{path=$source}}}
+    $info = Invoke-ProjectCommand @('list','--json') | ConvertFrom-Json | Where-Object alias -eq $alias
+    $saved = Invoke-ProjectCommand @('tools',$alias,'bindings','--project-id',$info.projectId) | ConvertFrom-Json
+    $expected = if ($alias -eq 'alpha') { '3.12.1' } else { '3.13.2' }
+    Assert-Acceptance ($info.toolRoots.Count -eq 3 -and $saved.'python-pip'.python.path -eq $selected -and
+      $saved.'python-pip'.python.version -ceq $expected -and $saved.'python-pip'.wheels.path -eq $source) 'static Python version and per-project binding'
+  }
+  function Assert-PythonBinding($alias,$message) {
+    $result = Invoke-AcceptanceTool 'execute_project_shell_write' @{command='Set-Content ran-python.txt bad'} $alias
+    Assert-Acceptance ($result.exitCode -ne 0 -and $result.stderr.Contains($message) -and
+      ![IO.File]::Exists("$repo\ran-python.txt") -and ![IO.File]::Exists("$other\ran-python.txt")) "Python binding $alias, expected $message, got $($result.stderr)"
+  }
+  try {
+    Start-AcceptanceCore
+    Assert-ExitSuccess (Invoke-AcceptanceShell 'Write-Output read') 'read-only shell ignores Python'
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Cwd '子目录' -Command 'Write-Output unmatched') 'Python only checks starting directory'
+    Assert-PythonBinding alpha 'Python binding verified'
+    Assert-PythonBinding beta 'Python binding verified'
+    foreach ($path in $wheels,$first) {
+      $null = Invoke-ProjectCommand @('tools','alpha','remove',$path)
+      Assert-PythonBinding alpha 'not authorized'
+      $null = Invoke-ProjectCommand @('tools','alpha','restore',$path)
+      $null = Invoke-ProjectCommand @('tools','alpha','add',$path)
+      Assert-PythonBinding alpha 'Python binding verified'
+    }
+    Copy-Item -LiteralPath "$second\python.exe" -Destination "$first\python.exe" -Force
+    Assert-PythonBinding alpha 'version changed'
+    Assert-PythonBinding beta 'Python binding verified'
+    Set-FixtureBinding 'alpha' 'python-pip' @{'python-pip'=@{python=@{path=$first;version='3.13.2'}}}
+    Stop-AcceptanceCore
+    Start-AcceptanceCore
+    Assert-PythonBinding alpha 'Python binding verified'
+    Write-Host 'PASS MXC Python binding guard, two projects, version drift, revocation and recovery. No Python execution.'
+  } finally { Stop-AcceptanceCore }
 }
 
 function Test-MultiEnvironment {

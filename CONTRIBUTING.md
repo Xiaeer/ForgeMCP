@@ -63,6 +63,8 @@ pwsh -NoProfile -File adapters/remote/test-remote-local.ps1 -WithMxc
 
 `-ProjectBindings` 使用临时项目和两份合成 JDK，检查旧项目首次读取不写回、候选不唯一时停止执行、明确选择后保留已有授权，以及同一组授权下不同项目的 Wrapper 启动路径、Core 重启、撤权与版本重确认。用例还会编译临时测试程序模拟 JVM 通知与 JDK-8352728 错误，检查原始诊断、升级建议、阻止命令和重选后恢复。合成 Wrapper 不证明真实 Gradle 编译。`-ViteFixture`、`-GoSdk`、`-RustFixture` 另覆盖实际可执行文件、缓存与显式选择。可单独运行：
 
+同一专项还用两个合成的 x64 PE 文件验证 Python 绑定。在相同授权下选择不同版本，复核 wheel 目录省略、撤权、恢复、版本变更和重新确认。匹配目录应在执行用户命令前停止，未匹配目录和只读 Shell 仍可运行。此专项不启动 Python，也不验证 venv 或 pip。
+
 ```powershell
 pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -ProjectBindings
 pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -MultiEnvironment

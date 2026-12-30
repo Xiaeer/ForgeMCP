@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 const EXTENSIONS: [&str; 4] = ["com", "exe", "bat", "cmd"];
@@ -106,6 +107,9 @@ pub(crate) fn is_build_installation(path: &Path) -> bool {
     if name == "nodejs" {
         return executable(&path.join("node.exe")) && executable(&path.join("npm.cmd"));
     }
+    if name.starts_with("python") {
+        return is_python_installation(path);
+    }
     if name == "go" {
         return ["bin", "src/runtime", "pkg/tool"]
             .iter()
@@ -119,6 +123,39 @@ pub(crate) fn is_build_installation(path: &Path) -> bool {
         && ["java.exe", "javac.exe", "jar.exe"]
             .iter()
             .all(|file| executable(&path.join("bin").join(file)))
+}
+
+/// Static preflight only. Neither a launcher alias nor a virtual environment
+/// may be selected as the base interpreter. Never load a candidate DLL.
+pub(crate) fn is_python_installation(root: &Path) -> bool {
+    let root = runtime_compatible_path(root);
+    if sensitive(&root)
+        || !matches!(fs::symlink_metadata(root.join("pyvenv.cfg")), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return false;
+    }
+    for marker in crate::project_registry::environments::PYTHON_MARKERS {
+        let path = marker
+            .split('\\')
+            .fold(root.clone(), |p, part| p.join(part));
+        if !path.parent().is_some_and(real_dir) || !executable(&path) {
+            return false;
+        }
+    }
+    forgemcp_platform::open_read_no_follow(&root.join("python.exe"))
+        .and_then(|mut file| {
+            let mut dos = [0u8; 64];
+            file.read_exact(&mut dos)?;
+            let offset = u32::from_le_bytes(dos[60..].try_into().unwrap());
+            if &dos[..2] != b"MZ" || !(64..=1024 * 1024).contains(&offset) {
+                return Ok(false);
+            }
+            file.seek(SeekFrom::Start(offset.into()))?;
+            let mut pe = [0u8; 6];
+            file.read_exact(&mut pe)?;
+            Ok(&pe == b"PE\0\0\x64\x86")
+        })
+        .unwrap_or(false)
 }
 
 fn executable(p: &Path) -> bool {

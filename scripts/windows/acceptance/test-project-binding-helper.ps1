@@ -29,7 +29,20 @@ try {
     [IO.File]::WriteAllText("$jdk\release",'JAVA_VERSION="21.0.1"')
     [IO.File]::WriteAllText("$go\VERSION",'go1.27.5')
     [IO.File]::WriteAllText("$go\bin\go.exe",'fixture')
+    $python = Join-Path $lab "Python 'selected' [A]"
+    $wheels = Join-Path $lab 'wheel source'
+    [void][IO.Directory]::CreateDirectory($wheels)
+    $markers = @('python.exe','Lib\os.py','Lib\encodings\__init__.py','Lib\venv\__init__.py','Lib\ensurepip\__init__.py')
+    foreach ($marker in $markers) {
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName("$python\$marker"))
+        [IO.File]::WriteAllText("$python\$marker",'fixture')
+    }
+    $header = [byte[]]::new(70)
+    $header[0]=77; $header[1]=90; $header[60]=64; $header[64]=80; $header[65]=69
+    $header[68]=0x64; $header[69]=0x86
+    [IO.File]::WriteAllBytes("$python\python.exe",$header)
     $bindings = @{
+        'python-pip' = @{python=@{path=$python;version=$null};wheels=@{path=$null;version=$null}}
         'android-gradle' = @{
             jdk=@{path=$jdk;version='21.0.1'}
             sdk=@{path=$sdk;version=$null}
@@ -43,6 +56,10 @@ try {
         'node-npm' = @{node=@{path='Z:\invalid'};npm=@{path='Z:\invalid'}}
     }
     $definitions = @{
+        'python-pip'=@{
+            python=@{markers=$markers;grants=@('');optional=$false}
+            wheels=@{markers=@();grants=@('');optional=$true}
+        }
         'android-gradle'=@{
             jdk=@{markers=@('bin\java.exe','bin\javac.exe','bin\jar.exe','release');grants=@('');optional=$false}
             sdk=@{markers=@('build-tools\','platforms\');grants=@('');optional=$false}
@@ -68,6 +85,29 @@ try {
     if ($null -ne $goSelection.gomodcache.path) { throw 'Go omitted cache not retained' }
     if ($null -ne (Get-ForgeBinding 'rust-cargo')) { throw 'Legacy profile should remain unbound' }
     Assert-Throws { Get-ForgeBinding 'node-npm' } 'not authorized'
+    Assert-Throws { Get-ForgeBinding 'python-pip' } 'not authorized'
+    $previousRoots = $env:FORGEMCP_TOOL_ROOTS
+    $env:FORGEMCP_TOOL_ROOTS = ConvertTo-Json -InputObject @($python,$wheels) -Compress
+    $selected = Get-ForgeBinding 'python-pip'
+    if ($selected.python.path -cne $python -or $null -ne $selected.wheels.path) { throw 'Python choice changed' }
+    $selected.wheels.path = $wheels
+    $env:FORGEMCP_TOOL_ROOTS = ConvertTo-Json -InputObject @($python) -Compress
+    Assert-Throws { Get-ForgeBinding 'python-pip' } 'not authorized'
+    $selected.wheels.path = $null
+    $selected.python.version = '3.13.9'
+    Assert-Throws { Get-ForgeBinding 'python-pip' } 'version changed'
+    $selected.python.version = $null
+    [IO.File]::WriteAllText("$python\pyvenv.cfg",'home=fixture')
+    Assert-Throws { Get-ForgeBinding 'python-pip' } 'unavailable'
+    [IO.File]::Delete("$python\pyvenv.cfg")
+    $header[69] = 0
+    [IO.File]::WriteAllBytes("$python\python.exe",$header)
+    Assert-Throws { Get-ForgeBinding 'python-pip' } 'unavailable'
+    $header[69] = 0x86
+    [IO.File]::WriteAllBytes("$python\python.exe",$header)
+    $null = Get-ForgeBinding 'python-pip'
+    $env:FORGEMCP_TOOL_ROOTS = $previousRoots
+    'PASS explicit Python binding, omitted wheels, revocation, version and interpreter rechecks'
     [IO.File]::WriteAllText("$jdk\release",'JAVA_VERSION="25.0.1"')
     Assert-Throws { Get-ForgeBinding 'android-gradle' } 'version changed'
     [IO.File]::WriteAllText("$jdk\release",'JAVA_VERSION="21.0.1"')

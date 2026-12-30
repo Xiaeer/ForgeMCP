@@ -80,6 +80,7 @@ namespace ForgeDesktop
                     case "node-npm": return "Node.js";
                     case "go": return "Go";
                     case "rust-cargo": return "Rust";
+                    case "python-pip": return "Python";
                     default: return id;
                 }
             }).ToArray();

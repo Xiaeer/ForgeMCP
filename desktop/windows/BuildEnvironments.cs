@@ -36,9 +36,38 @@ namespace ForgeDesktop
             return marker.Length == 0 || marker.EndsWith("\\",StringComparison.Ordinal) ? Directory.Exists(path) : File.Exists(path);
         }
 
-        internal bool Optional { get { return key == "gomodcache"; } }
+        internal bool Optional { get { return key == "gomodcache" || key == "wheels"; } }
+        internal string OmittedText { get { return key == "wheels" ? "不使用离线 wheel 目录" : "不使用缓存"; } }
 
-        internal bool Matches(string root) { return markers.All(m => Present(root,m)); }
+        internal bool Matches(string root)
+        {
+            if (key != "python" && key != "wheels") return markers.All(m => Present(root,m));
+            if (!Local(root) || !Directory.Exists(root) ||
+                root.Split('\\').Contains("WindowsApps",StringComparer.OrdinalIgnoreCase)) return false;
+            try {
+                Installation.CheckDirectory(root);
+                if (key == "wheels") return true; // Manual choice only. An empty directory is valid.
+                string config = Path.Combine(root,"pyvenv.cfg");
+                if (File.Exists(config) || Directory.Exists(config)) return false;
+                foreach (string marker in markers) {
+                    string path = Path.Combine(root,marker);
+                    Installation.CheckDirectory(Path.GetDirectoryName(path));
+                    if (!File.Exists(path) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return false;
+                }
+                using (var reader = new BinaryReader(File.OpenRead(Path.Combine(root,"python.exe")))) {
+                    if (reader.ReadUInt16() != 0x5a4d) return false;
+                    reader.BaseStream.Position = 60;
+                    int offset = reader.ReadInt32();
+                    if (offset < 64 || offset > 1024*1024) return false;
+                    reader.BaseStream.Position = offset;
+                    return reader.ReadUInt32() == 0x4550 && reader.ReadUInt16() == 0x8664;
+                }
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+            catch (SecurityException) { return false; }
+            catch (ArgumentException) { return false; }
+        }
 
         // Normalize directory spelling (including slash and case variants) for
         // comparison. Do not resolve links or grant any additional directories.
@@ -126,6 +155,7 @@ namespace ForgeDesktop
                 switch (key)
                 {
                     case "node": return "node.exe";
+                    case "python": return "python.exe";
                     case "rust": return @"bin\rustc.exe";
                     case "jdk": return "release";
                     case "goroot": return "VERSION";
@@ -159,7 +189,7 @@ namespace ForgeDesktop
                 string path = Path.Combine(root,metadata);
                 Installation.CheckDirectory(Path.GetDirectoryName(path));
                 if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return null;
-                if (key == "node" || key == "rust")
+                if (key == "node" || key == "rust" || key == "python")
                 {
                     var info = FileVersionInfo.GetVersionInfo(path);
                     return CleanVersion(info.ProductVersion) ?? CleanVersion(info.FileVersion);
@@ -320,7 +350,7 @@ namespace ForgeDesktop
         }
 
         // P1 keyed preferred paths by dependency. Unedited groups inherit that
-        // choice. A scoped override is a path, null (auto) or "" (no Go cache).
+        // choice. A scoped override is a path, null (auto) or "" (omitted).
         internal const string NoCache = "";
         internal static string Slot(string profile,string key) { return profile + "/" + key; }
 
@@ -358,8 +388,9 @@ namespace ForgeDesktop
             if (dep.Optional && path == NoCache) return null;
             if (path != null) return path; // missing explicit selections never silently change
             string[] paths;
-            return automatic.TryGetValue(dep.key,out paths) ? paths.FirstOrDefault(p =>
-                !Entry(dep.key,p).removed && dep.Matches(p)) : null;
+            if (!automatic.TryGetValue(dep.key,out paths)) return null;
+            var found = paths.Where(p => !Entry(dep.key,p).removed && dep.Matches(p)).Take(2).ToArray();
+            return dep.key == "python" && found.Length > 1 ? null : found.FirstOrDefault();
         }
     }
 
@@ -369,6 +400,7 @@ namespace ForgeDesktop
         internal readonly bool Available;
         internal readonly string Version;
         private readonly string versionText;
+        private readonly string defaultText;
         internal readonly bool Omitted;
         internal readonly bool WarnJbr;
         internal string Path { get { return Omitted ? BuildInventory.NoCache : Entry == null ? null : Entry.path; } }
@@ -376,6 +408,7 @@ namespace ForgeDesktop
         internal BuildChoice(BuildDependency dep,BuildToolEntry entry,bool omitted = false)
         {
             Omitted = omitted;
+            defaultText = dep.key == "wheels" ? dep.OmittedText : omitted ? "不使用模块缓存" : "使用自动检测";
             Entry = entry;
             Available = entry != null && dep.Matches(entry.path);
             Version = Available ? dep.ReadVersion(entry.path,out WarnJbr) : null;
@@ -385,7 +418,7 @@ namespace ForgeDesktop
 
         public override string ToString()
         {
-            if (Entry == null) return Omitted ? "不使用模块缓存" : "使用自动检测";
+            if (Entry == null) return defaultText;
             return (Available && versionText != null ? versionText + " · " : "") +
                 (Available ? (WarnJbr ? "兼容性提醒" : "已找到") : "不可用") + " · " + Entry.path;
         }
@@ -419,6 +452,19 @@ namespace ForgeDesktop
         public readonly Dictionary<string,BindingReview> Reviews = new Dictionary<string,BindingReview>();
         public bool Incomplete;
         public bool WarnJbr;
+        public void Omit(BuildDependency dep)
+        {
+            if (dep.key == "gomodcache") {
+                Directories = "仅 Go 安装目录（GOROOT）。";
+                Confirmation = "Go 安装目录（GOROOT）只读。此项目的编译缓存单独保存。";
+            } else if (dep.key == "cargo") {
+                Directories = "仅 Rust 工具链目录。";
+                Confirmation = "Rust 工具链目录只读。此项目继续使用独立的 CARGO_HOME，不导入本机 Cargo 缓存。";
+            } else if (dep.key == "wheels") {
+                Directories = "仅 CPython 安装目录。";
+                Confirmation = "只读授权所选解释器，不新增离线 wheel 目录权限。仅支持绑定，匹配 Python 项目的写入型 Shell 将暂停执行。";
+            }
+        }
         public void CheckJbr(bool warning)
         {
             if (!warning || WarnJbr) return;
@@ -496,15 +542,14 @@ namespace ForgeDesktop
                     }
                     if (path == null && dep.Optional)
                     {
-                        plan.Directories = "仅 Go 安装目录（GOROOT）。";
-                        plan.Confirmation = "Go 安装目录（GOROOT）只读。此项目的编译缓存单独保存。";
-                        plan.Lines.Add(dep.label + " · 未选缓存，不新增授权（标准库或完整 vendor）");
+                        plan.Omit(dep);
+                        plan.Lines.Add(dep.label + " · " + dep.OmittedText + "，不新增授权");
                         continue;
                     }
                     string state;
                     if (path != null && blocked.Any(p => UnderBuildPath(p,path) || UnderBuildPath(path,p)))
                         state = "已禁止，请先解除禁止";
-                    else if (path == null || !Directory.Exists(path) || !markers.All(m => BuildDependency.Present(path,
+                    else if (path == null || !Directory.Exists(path) || (dep.key == "python" && !dep.Matches(path)) || !markers.All(m => BuildDependency.Present(path,
                         child.Length == 0 ? m : m.Substring(child.Length).TrimStart('\\'))))
                         state = "未找到，请配置工具位置";
                     else if (granted.Any(p => UnderBuildPath(path,p)))
@@ -641,9 +686,9 @@ namespace ForgeDesktop
             var status = new TextBlock { Style=(Style)window.FindResource("Caption"), TextWrapping=TextWrapping.Wrap, Margin=new Thickness(0,5,0,0) };
             foreach (var entry in buildInventory.VisibleEntries(dep.key))
                 choices.Items.Add(new BuildChoice(dep,entry));
-            var auto = new BuildChoice(dep,null);
+            var auto = new BuildChoice(dep,null,dep.key == "wheels");
             choices.Items.Add(auto);
-            if (dep.Optional) choices.Items.Add(new BuildChoice(dep,null,true));
+            if (dep.Optional && !auto.Omitted) choices.Items.Add(new BuildChoice(dep,null,true));
             choices.SelectedItem = choices.Items.OfType<BuildChoice>().FirstOrDefault(c =>
                 String.Equals(c.Path,buildInventory.Preferred(profile,dep.key),StringComparison.OrdinalIgnoreCase)) ?? auto;
             Action show = () => {
@@ -652,9 +697,11 @@ namespace ForgeDesktop
                 BuildChoice active = choice.Entry != null ? choice : path == null ? null :
                     new BuildChoice(dep,buildInventory.VisibleEntries(dep.key).First(e =>
                         String.Equals(e.path,path,StringComparison.OrdinalIgnoreCase)));
-                status.Text = choice.Omitted ? "仅用标准库或已备齐 vendor 时无需模块缓存。不会申请缓存权限。" :
+                status.Text = choice.Omitted ? (dep.key == "wheels" ? "如需离线安装依赖，请浏览并选择专用的 wheel 目录。" :
+                    "仅用标准库或已备齐 vendor 时无需模块缓存。不会申请缓存权限。") :
                     choice.Entry != null ? choice.Detail : path == null ?
-                    (dep.Optional ? "未检测到可选缓存；标准库或完整 vendor 项目可以继续。" : "自动检测未找到，请浏览添加目录") :
+                    (dep.key == "python" ? "请选择一个完整的 CPython x64 安装目录。" :
+                    dep.Optional ? "未检测到可选缓存，标准库或完整 vendor 项目可以继续。" : "自动检测未找到，请浏览添加目录") :
                     "自动检测 · " + active.Detail;
                 bool missing = !choice.Omitted && (active == null ? !dep.Optional : !active.Available);
                 bool warn = active != null && (active.WarnJbr ||
@@ -835,7 +882,7 @@ namespace ForgeDesktop
                 {
                     var review = plan.Reviews[dep.key];
                     if (review.Problem) facts.Add(dep.label + "：" + review.Status);
-                    else if (picks[dep.key].path == null) facts.Add(dep.label + "：不使用缓存");
+                    else if (picks[dep.key].path == null) facts.Add(dep.label + "：" + dep.OmittedText);
                     else {
                         string version = dep.VersionText(picks[dep.key].version);
                         if (version != null) facts.Add(dep.label + " " + version);

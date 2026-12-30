@@ -27,6 +27,14 @@ pub(super) struct Dependency {
     pub(super) grants: &'static [&'static str],
 }
 
+pub(crate) const PYTHON_MARKERS: &[&str] = &[
+    "python.exe",
+    r"Lib\os.py",
+    r"Lib\encodings\__init__.py",
+    r"Lib\venv\__init__.py",
+    r"Lib\ensurepip\__init__.py",
+];
+
 pub(super) const CATALOG: &[Definition] = &[
     Definition {
         id: "android-gradle",
@@ -175,10 +183,53 @@ pub(super) const CATALOG: &[Definition] = &[
             },
         ],
     },
+    Definition {
+        id: "python-pip",
+        title: "Python / pip（仅绑定）",
+        signals: &[
+            "pyproject.toml",
+            "requirements.txt",
+            "setup.py",
+            "setup.cfg",
+            "Pipfile",
+            "poetry.lock",
+            "uv.lock",
+        ],
+        description: "选择完整的 Windows x64 CPython 安装目录及可选的离线 wheel 目录。目录预检不会运行解释器。",
+        directories: "CPython 安装目录和指定的离线 wheel 目录。",
+        note: "当前仅支持绑定。匹配 Python 项目标志时会在启动用户命令前停止。需继续运行普通写入型 Shell 时请停用此项。",
+        confirmation: "只读授权所选解释器和离线 wheel 目录。仅支持绑定，匹配 Python 项目的写入型 Shell 将暂停执行。",
+        dependencies: &[
+            Dependency {
+                key: "python",
+                label: "CPython x64",
+                hints: &[
+                    "%PYTHONHOME%",
+                    r"%LOCALAPPDATA%\Programs\Python\Python*",
+                    r"%LOCALAPPDATA%\Python\pythoncore-*",
+                    r"%ProgramFiles%\Python*",
+                ],
+                markers: PYTHON_MARKERS,
+                path_parent: Some(""),
+                grants: &[""],
+            },
+            Dependency {
+                key: "wheels",
+                label: "离线 wheel 目录",
+                hints: &[],
+                markers: &[],
+                path_parent: None,
+                grants: &[""],
+            },
+        ],
+    },
 ];
 
 pub(super) fn optional_binding(id: &str, key: &str) -> bool {
-    matches!((id, key), ("go", "gomodcache") | ("rust-cargo", "cargo"))
+    matches!(
+        (id, key),
+        ("go", "gomodcache") | ("rust-cargo", "cargo") | ("python-pip", "wheels")
+    )
 }
 
 /// The helper receives the exact same shipped dependency data as local
