@@ -110,7 +110,9 @@ Windows x64 本地多项目 MCP 服务器与桌面管理面板。按项目和连
 | **Node.js / npm** | `package.json` | Node.js 目录、含 `_cacache` 的专用 npm 缓存目录 | 有锁文件时执行 `npm ci --offline --include=dev`（会先删除已有的 `node_modules`），再执行 `npm run build`。Vite 6.1–7.x 的常规 `vite build` 自动用 `runner` 加载默认的 TypeScript 或 ESM 配置 |
 | **Go** | `go.mod` / `go.work` | GOROOT、可选 `GOMODCACHE\cache\download` | 标准库或完整 `vendor` 可选 **不使用模块缓存**（`GOPROXY=off`）；执行 `go test ./...` / `go build ./...` |
 | **Rust / Cargo** | `Cargo.toml` | Rust x64 MSVC 工具链目录、可选 `registry\index` 与 `registry\cache` | 直接使用选定工具链（不经 rustup 切换）。沙箱 PATH 含 `rc.exe` 时自动提供 `RC_PATH`。执行 `cargo check --locked`、`cargo test --locked` 或 `cargo build --locked` |
-| **Python / pip（仅绑定）** | `pyproject.toml`、`requirements.txt`、`setup.py`、`setup.cfg`、`Pipfile`、`poetry.lock`、`uv.lock` | Windows x64 CPython 安装目录，可选专用 wheel 目录 | 当前可保存并复核选择，尚未提供虚拟环境和离线安装。启用后，匹配目录中的写入型 Shell 会在运行用户命令前停止。要继续使用普通 Shell，请先停用此项 |
+| **Python / pip** | `pyproject.toml`、`requirements.txt`、`setup.py`、`setup.cfg`、`Pipfile`、`poetry.lock`、`uv.lock` | 完整的 Windows x64 CPython 安装目录，可选专用 wheel 目录 | 每个匹配的起始目录使用独立虚拟环境。可直接运行 `python -m unittest`。绑定 wheel 目录后按需运行 `python -m pip install -r requirements.txt`，默认不访问包索引 |
+
+Python 首次初始化会在隔离环境内运行所选解释器的 `venv` 和 `ensurepip`。不会自动安装项目依赖或激活项目中的 `.venv`。切换解释器后使用对应的虚拟环境。撤销 wheel 目录授权会阻止依赖该绑定的命令启动，已安装的包仍保留。若只需要已安装的包，可在逐项配置中明确省略 wheel 目录。详见 [Python 离线构建环境](docs/python-environment.md)。
 
 - **自定义脚本**：已有项目可在同一页导入已审核的 UTF-8 PowerShell 脚本快照，支持 **追加模式**（默认，在匹配的内置环境后执行）和 **独占模式**（暂停已勾选的内置环境并保留原配置），快照最多 16 KiB，内置脚本单独计算。
 

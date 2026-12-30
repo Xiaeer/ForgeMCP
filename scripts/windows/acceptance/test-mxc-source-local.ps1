@@ -3,7 +3,7 @@
 # elevation, product state, ACL updates, external network or Tunnel connection.
 [CmdletBinding()]
 param([switch]$DoctorOnly, [switch]$WithRust, [switch]$RepositoryCheck, [switch]$Benchmark, [switch]$PanelScratch, [switch]$ProjectBindings, [switch]$MultiEnvironment, [switch]$CustomScriptModes,
-      [string]$ViteFixture, [string]$GoSdk, [string]$RustFixture,
+      [string]$ViteFixture, [string]$GoSdk, [string]$RustFixture, [string]$PythonFixture,
       [string]$GradleDistribution, [string]$JbrSdk, [string]$AndroidSdk, [string]$AndroidMaven)
 
 Set-StrictMode -Version Latest
@@ -112,14 +112,14 @@ function Invoke-AcceptanceTool([string]$Tool, [hashtable]$Parameters = @{}, [str
   return $reply.result.structuredContent
 }
 
-function Invoke-AcceptanceShell([string]$Command, [switch]$Write, [string]$Cwd = '.', [int]$Timeout = 20) {
+function Invoke-AcceptanceShell([string]$Command, [switch]$Write, [string]$Cwd = '.', [int]$Timeout = 20, [string]$Alias = 'alpha') {
   $tool = if ($Write) { 'execute_project_shell_write' } else { 'execute_project_shell' }
-  $value = Invoke-AcceptanceTool $tool @{ command=$Command; cwd=$Cwd; timeoutSeconds=$Timeout }
+  $value = Invoke-AcceptanceTool $tool @{ command=$Command; cwd=$Cwd; timeoutSeconds=$Timeout } $Alias
   if ($value.Contains('taskId')) {
     $deadline = [DateTime]::UtcNow.AddSeconds($Timeout + 10)
     while ($value.status -in 'queued','running' -and [DateTime]::UtcNow -lt $deadline) {
       Start-Sleep -Seconds 1
-      $value = Invoke-AcceptanceTool 'get_project_task_status' @{taskId=$value.taskId}
+      $value = Invoke-AcceptanceTool 'get_project_task_status' @{taskId=$value.taskId} $Alias
     }
     if (!$value.Contains('output')) { throw "Shell task ended without output ($($value.status))" }
     $value = $value.output
@@ -836,7 +836,7 @@ class ResolverFixture {
 }
 
 function Test-PythonBindings {
-  # Static version resources only. Never start either synthetic executable.
+  # The PE stubs return 91 inside MXC. Neither can initialize a venv.
   $first = Join-Path $lab 'Python A'
   $second = Join-Path $lab "Python B [local] 'copy'"
   $wheels = Join-Path $lab 'dedicated wheels'
@@ -876,29 +876,213 @@ function Test-PythonBindings {
     Start-AcceptanceCore
     Assert-ExitSuccess (Invoke-AcceptanceShell 'Write-Output read') 'read-only shell ignores Python'
     Assert-ExitSuccess (Invoke-AcceptanceShell -Write -Cwd '子目录' -Command 'Write-Output unmatched') 'Python only checks starting directory'
-    Assert-PythonBinding alpha 'Python binding verified'
-    Assert-PythonBinding beta 'Python binding verified'
+    Assert-PythonBinding alpha 'exit 91'
+    Assert-PythonBinding beta 'exit 91'
     foreach ($path in $wheels,$first) {
       $null = Invoke-ProjectCommand @('tools','alpha','remove',$path)
       Assert-PythonBinding alpha 'not authorized'
       $null = Invoke-ProjectCommand @('tools','alpha','restore',$path)
       $null = Invoke-ProjectCommand @('tools','alpha','add',$path)
-      Assert-PythonBinding alpha 'Python binding verified'
+      Assert-PythonBinding alpha 'exit 91'
     }
     Copy-Item -LiteralPath "$second\python.exe" -Destination "$first\python.exe" -Force
     Assert-PythonBinding alpha 'version changed'
-    Assert-PythonBinding beta 'Python binding verified'
+    Assert-PythonBinding beta 'exit 91'
     Set-FixtureBinding 'alpha' 'python-pip' @{'python-pip'=@{python=@{path=$first;version='3.13.2'}}}
     Stop-AcceptanceCore
     Start-AcceptanceCore
-    Assert-PythonBinding alpha 'Python binding verified'
+    Assert-PythonBinding alpha 'exit 91'
     Write-Host 'PASS MXC Python binding guard, two projects, version drift, revocation and recovery. No Python execution.'
   } finally { Stop-AcceptanceCore }
 }
 
+function Copy-PythonFixture([string]$Label) {
+  $sourceDir = (Resolve-Path -LiteralPath (Join-Path $PythonFixture tools)).Path
+  foreach ($file in 'python.exe','Lib\venv\__init__.py','Lib\ensurepip\__init__.py') {
+    Assert-Acceptance ([IO.File]::Exists("$sourceDir\$file")) "complete temporary CPython fixture: $file"
+  }
+  if ((Get-Item -LiteralPath $sourceDir).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint) -or
+      (Get-ChildItem -LiteralPath $sourceDir -Force -Recurse -Attributes ReparsePoint)) {
+    throw 'Use a self-contained CPython fixture without links.'
+  }
+  $copy = Join-Path $lab "Python $Label"
+  Copy-Item -LiteralPath $sourceDir -Destination $copy -Recurse
+  return $copy
+}
+
+function New-FixtureWheel($Directory,$Version) {
+  $info = "forge_demo-$Version.dist-info"
+  $entries = [ordered]@{
+    'forge_demo.py' = "VERSION = '$Version'`n"
+    "$info/METADATA" = "Metadata-Version: 2.1`nName: forge-demo`nVersion: $Version`n`n"
+    "$info/WHEEL" = "Wheel-Version: 1.0`nGenerator: ForgeMCP-test`nRoot-Is-Purelib: true`nTag: py3-none-any`n"
+  }
+  $records = foreach ($entry in $entries.GetEnumerator()) {
+    $bytes = $utf8.GetBytes($entry.Value)
+    $hash = [Convert]::ToBase64String([Security.Cryptography.SHA256]::HashData($bytes)).TrimEnd('=').Replace('+','-').Replace('/','_')
+    "$($entry.Key),sha256=$hash,$($bytes.Length)"
+  }
+  $entries["$info/RECORD"] = ($records + "$info/RECORD,,") -join "`n"
+  $zip = [IO.Compression.ZipFile]::Open("$Directory\forge_demo-$Version-py3-none-any.whl",'Create')
+  try {
+    foreach ($entry in $entries.GetEnumerator()) {
+      $stream = $zip.CreateEntry($entry.Key).Open()
+      try { $stream.Write($utf8.GetBytes($entry.Value)) } finally { $stream.Dispose() }
+    }
+  } finally { $zip.Dispose() }
+}
+
+function Test-OfflinePython {
+  $base = Copy-PythonFixture A
+  $alternate = Copy-PythonFixture B
+  $wheels = Join-Path $lab '离线 wheels'
+  [void][IO.Directory]::CreateDirectory($wheels)
+  foreach ($version in '1.0','2.0') { New-FixtureWheel $wheels $version }
+  function Bind-Python($project,$interpreter,$wheelRoot) {
+    Set-FixtureBinding $project 'python-pip' @{'python-pip'=@{python=@{path=$interpreter};wheels=@{path=$wheelRoot}}}
+  }
+  function Run-Python($command,$cwd='.',$project='alpha') {
+    $result = Invoke-AcceptanceShell -Write -Cwd $cwd -Command $command -Timeout 90 -Alias $project
+    Assert-ExitSuccess $result "Python $project/$cwd $command"
+    return $result.stdout.Trim()
+  }
+  function Assert-PythonStopped($message) {
+    $result = Invoke-AcceptanceShell -Write -Command 'Set-Content ran-python.txt bad' -Timeout 90
+    Assert-Acceptance ($result.exitCode -ne 0 -and $result.stderr.Contains($message) -and
+      ![IO.File]::Exists("$repo\ran-python.txt")) "blocked before user command: expected $message, got $($result.stderr)"
+  }
+  $deep = '子目录\' + ('deep folder\' * 6) + '嵌套'
+  [void][IO.Directory]::CreateDirectory("$repo\$deep")
+  [void][IO.Directory]::CreateDirectory("$repo\second")
+  foreach ($dir in $repo,$other,"$repo\$deep","$repo\second") {
+    [IO.File]::WriteAllText("$dir\requirements.txt",'forge-demo==99.0')
+  }
+  [IO.File]::WriteAllText("$repo\venv.py","raise RuntimeError('local module ran at setup')")
+  [void][IO.Directory]::CreateDirectory("$repo\.venv\Scripts")
+  [IO.File]::WriteAllText("$repo\.venv\Scripts\Activate.ps1","throw 'do not activate project scripts'")
+  # Race two fresh invocations of the embedded initializer under MXC, since
+  # separate write tasks for this project normally serialize at the gateway.
+  [IO.File]::WriteAllText("$repo\race.py",@'
+import os, subprocess, sys
+from pathlib import Path
+
+base = Path(sys.base_prefix)
+args = [base / 'python.exe', '-I', '-B', '-S', Path(os.environ['HOME']) / 'forge_venv.py', base, r'.\race']
+children = [subprocess.Popen(args, stdout=subprocess.PIPE) for _ in range(2)]
+names = [child.communicate()[0].strip().decode('ascii') for child in children]
+assert all(child.returncode == 0 for child in children) and names[0] == names[1]
+root = Path(os.environ['FORGEMCP_TOOL_HOME']) / 'python'
+assert len(list(root.glob(names[0][:24] + '-*'))) == 1
+'@)
+  [IO.File]::WriteAllText("$repo\test_private.py",@'
+import os, site, sys, unittest
+from pathlib import Path
+
+class TestPrivate(unittest.TestCase):
+    def test_python(self):
+        env = Path(os.environ['VIRTUAL_ENV'])
+        self.assertEqual(Path(sys.executable), env / 'Scripts' / 'python.exe')
+        self.assertEqual(Path(sys.prefix), env)
+        self.assertEqual(Path(sys.base_prefix).name, 'Python A')
+        self.assertFalse(site.ENABLE_USER_SITE)
+        self.assertEqual(env.parent, Path(os.environ['FORGEMCP_TOOL_HOME']) / 'python')
+        self.assertEqual(Path(sys.pycache_prefix).parent, env)
+        self.assertEqual(Path(os.environ['PIP_CACHE_DIR']).parent, env)
+        self.assertEqual(os.environ['PIP_CONFIG_FILE'], os.devnull)
+        self.assertEqual(os.environ['PIP_NO_INDEX'], '1')
+        self.assertEqual({os.environ[k] for k in ('TEMP','TMP','TMPDIR')}, {os.environ['HOME']})
+        self.assertNotIn('FORGEMCP_PYTHON_CWD', os.environ)
+'@)
+  $null = Invoke-ProjectCommand @('shell','beta','enable')
+  foreach ($project in 'alpha','beta') { Bind-Python $project $base $wheels }
+  $alpha = Invoke-ProjectCommand @('list','--json') | ConvertFrom-Json | Where-Object alias -eq 'alpha'
+  $storage = "$data\$($alpha.projectId)\tools\python"
+  $null = Invoke-ProjectCommand @('shell','alpha','enable')
+  try {
+    Start-AcceptanceCore
+    Assert-ExitSuccess (Invoke-AcceptanceShell -Command 'if ($env:VIRTUAL_ENV -or $env:FORGEMCP_TOOL_HOME) { exit 8 }') 'read-only has no venv'
+    $null = Invoke-AcceptanceTool git_status
+    $null = Run-Python 'if ($env:VIRTUAL_ENV) { exit 9 }' '子目录'
+    Assert-Acceptance (![IO.Directory]::Exists($storage)) 'health, read, Git and unmatched cwd create no venv'
+    $null = Run-Python 'python -m unittest test_private'
+    Assert-Acceptance ([IO.Directory]::Exists($storage)) 'venv created under project UUID'
+    $null = Run-Python 'python race.py'
+    Write-Host 'PASS MXC Python unittest, selected interpreter, private caches and scratch'
+    $nameProbe = '[IO.Path]::GetFileName($env:VIRTUAL_ENV)'
+    $original = Run-Python $nameProbe
+    $missing = Invoke-AcceptanceShell -Write -Command 'python -m pip install forge-demo==99.0'
+    Assert-Acceptance ($missing.exitCode -ne 0 -and $missing.stderr.Contains('forge-demo==99.0')) 'missing package and version'
+    $absent = "python -c 'import importlib.util, sys; assert importlib.util.find_spec(sys.argv[1]) is None' forge_demo"
+    $null = Run-Python $absent
+    $null = Run-Python 'python -m pip install forge-demo==1.0'
+    $versionProbe = "python -c 'import forge_demo; print(forge_demo.VERSION)'"
+    Assert-Acceptance ((Run-Python $versionProbe) -eq '1.0') 'offline wheel import'
+    $null = Run-Python $absent $deep
+    $null = Run-Python 'python -m pip install forge-demo==2.0' $deep
+    $null = Run-Python $absent second
+    $null = Run-Python 'python -m pip install forge-demo==1.0' second
+    $null = Run-Python $absent '.' beta
+    $null = Run-Python 'python -m pip install forge-demo==2.0' '.' beta
+    Stop-AcceptanceCore; Start-AcceptanceCore
+    Assert-Acceptance ((Run-Python $versionProbe $deep) -eq '2.0' -and (Run-Python $versionProbe '.' beta) -eq '2.0' -and
+      (Run-Python $versionProbe SECOND) -eq '1.0' -and (Run-Python $versionProbe) -eq '1.0') 'independent packages in two projects and two subdirectories after restart'
+    Write-Host 'PASS MXC Python concurrent initialization, offline wheels, missing dependency and independent versions'
+    foreach ($path in $wheels,$base) {
+      $null = Invoke-ProjectCommand @('tools','alpha','remove',$path)
+      Assert-PythonStopped 'not authorized'
+      $null = Invoke-ProjectCommand @('tools','alpha','restore',$path)
+      $null = Invoke-ProjectCommand @('tools','alpha','add',$path)
+      Assert-Acceptance ((Run-Python $versionProbe) -eq '1.0') 'restoring permission reuses installed package'
+    }
+    Bind-Python alpha $base $null
+    $null = Run-Python 'if ($env:PIP_FIND_LINKS) { exit 7 }'
+    $omitted = Invoke-AcceptanceShell -Write -Command 'python -m pip install forge-demo==2.0'
+    Assert-Acceptance ($omitted.exitCode -ne 0 -and $omitted.stderr.Contains('forge-demo==2.0') -and
+      (Run-Python $versionProbe) -eq '1.0') 'omitting authorized wheel source stops new installs and retains installed package'
+    # A real, broken ensurepip leaves an uncommitted directory. Restoring it
+    # must build a fresh venv, preserving the first interpreter's environment.
+    $entry = "$alternate\Lib\ensurepip\__main__.py"
+    $contents = [IO.File]::ReadAllBytes($entry)
+    [IO.File]::WriteAllText($entry,'raise SystemExit(72)')
+    Bind-Python alpha $alternate $wheels
+    Assert-PythonStopped 'ensurepip failed'
+    [IO.File]::WriteAllBytes($entry,$contents)
+    $fresh = Run-Python $nameProbe
+    Assert-Acceptance ($fresh -ne $original) 'same-version alternate interpreter gets new environment'
+    $null = Run-Python $absent
+    Bind-Python alpha $base $wheels
+    Assert-Acceptance ((Run-Python $nameProbe) -eq $original -and (Run-Python $versionProbe) -eq '1.0') 'prior environment preserved'
+    $null = Run-Python '[IO.File]::Delete("$env:VIRTUAL_ENV\pyvenv.cfg")'
+    $rebuilt = Run-Python $nameProbe
+    Assert-Acceptance ($rebuilt -ne $original) 'reject partially deleted environment despite current token'
+    $null = Run-Python $absent
+    $null = Run-Python @'
+$path = (Resolve-Path -LiteralPath $env:VIRTUAL_ENV).Path
+if ([IO.Path]::GetDirectoryName($path) -ine "$env:FORGEMCP_TOOL_HOME\python" -or
+    [IO.Path]::GetFileName($path) -cnotmatch '^[a-f0-9]{24}-[a-f0-9]{8}$' -or
+    (Get-Item -LiteralPath $path).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { exit 9 }
+Remove-Item -LiteralPath $path -Recurse -Force
+'@
+    Assert-Acceptance ((Run-Python $nameProbe) -ne $rebuilt -and (Run-Python $versionProbe $deep) -eq '2.0') 'deleted venv rebuilt independently'
+    Write-Host 'PASS MXC Python revocation, optional source, interpreter change, failed creation, retry and rebuild'
+    Stop-AcceptanceCore
+    $null = Invoke-ProjectCommand @('shell','alpha','disable')
+    $null = Invoke-ProjectCommand @('remove','alpha','--confirm')
+    Assert-Acceptance (![IO.Directory]::Exists($storage) -and [IO.File]::Exists("$base\python.exe") -and
+      [IO.File]::Exists("$wheels\forge_demo-1.0-py3-none-any.whl")) 'removal clears private data only'
+    $null = Invoke-ProjectCommand @('add',$repo,'--alias','alpha','--enable-shell')
+    $new = Invoke-ProjectCommand @('list','--json') | ConvertFrom-Json | Where-Object alias -eq 'alpha'
+    Assert-Acceptance ($new.projectId -ne $alpha.projectId -and !$new.toolRoots.Count) 'new identity and empty grants'
+    Bind-Python alpha $base $wheels
+    Start-AcceptanceCore
+    $null = Run-Python $absent $deep
+    Write-Host 'PASS MXC Python alias reuse does not recover packages'
+  } finally { Stop-AcceptanceCore }
+}
+
 function Test-MultiEnvironment {
-  # Synthetic, marker-only selections. Exercise the real registered Core,
-  # MXC initialization, and persistent per-project tool data, not compilers.
+  # Marker-only selections for the original four profiles. With a fixture
+  # also run the fifth profile using real CPython in the same MXC.
   $toolsRoot = Join-Path $lab 'p4 tools'
   $jdk = "$toolsRoot\Android Studio\jbr"; $sdk = "$toolsRoot\sdk"; $gradle = "$toolsRoot\gradle"
   $node = "$toolsRoot\node"; $npm = "$toolsRoot\npm"; $go = "$toolsRoot\go"; $rust = "$toolsRoot\rust"
@@ -928,16 +1112,28 @@ function Test-MultiEnvironment {
     'rust-cargo'=@{rust=@{path=$rust};cargo=@{path=$null}}
   }
   $all='android-gradle,node-npm,go,rust-cargo'
+  $grantCount=8
+  $mixed='android,node,go'
+  if ($PythonFixture) {
+    $bindings['python-pip']=@{python=@{path=(Copy-PythonFixture Multi)};wheels=@{path=$null}}
+    $all+=',python-pip'
+    $grantCount++
+    $mixed+=',python'
+    [void][IO.Directory]::CreateDirectory("$repo\python")
+    [IO.File]::WriteAllText("$repo\python\setup.cfg",'marker')
+    [IO.File]::WriteAllText("$repo\mixed\pyproject.toml",'marker')
+  }
+  $others=$all.Substring('android-gradle,'.Length)
   Set-FixtureBinding 'alpha' $all $bindings
   function P4-Project { Invoke-ProjectCommand @('list','--json') | ConvertFrom-Json | Where-Object alias -eq 'alpha' }
   $initial=P4-Project
   $grants=@($initial.toolRoots | Sort-Object) -join '|'
-  Assert-Acceptance ($initial.toolEnvironment -eq $all -and @($initial.toolRoots).Count -eq 8) 'four profiles and exactly eight read-only grants'
+  Assert-Acceptance ($initial.toolEnvironment -eq $all -and @($initial.toolRoots).Count -eq $grantCount) "enabled $all with $grantCount read-only grants"
   $probe=@'
-[ordered]@{jdk=$env:JAVA_HOME; android=$env:ANDROID_USER_HOME; npm=$env:npm_config_cache; go=$env:GOROOT; cargo=$env:CARGO_HOME; firstPath=$env:PATH.Split(';')[0]} | ConvertTo-Json -Compress
+[ordered]@{jdk=$env:JAVA_HOME; android=$env:ANDROID_USER_HOME; npm=$env:npm_config_cache; go=$env:GOROOT; cargo=$env:CARGO_HOME; python=$env:VIRTUAL_ENV; paths=$env:PATH.Split(';')} | ConvertTo-Json -Compress
 '@
   function P4-Probe($cwd,$active) {
-    $result=Invoke-AcceptanceShell -Cwd $cwd -Write -Command $probe
+    $result=Invoke-AcceptanceShell -Cwd $cwd -Write -Command $probe -Timeout 90
     Assert-ExitSuccess $result "P4 initialization in $cwd"
     $v=$result.stdout.Trim() | ConvertFrom-Json
     $actual=@()
@@ -947,30 +1143,33 @@ function Test-MultiEnvironment {
     }
     if ($v.npm) { Assert-Acceptance ($v.npm -eq $npm) "selected npm cache in $cwd"; $actual+='node' }
     if ($v.go) { Assert-Acceptance ($v.go -eq $go) "selected GOROOT in $cwd"; $actual+='go' }
-    if ($v.cargo) { Assert-Acceptance ($v.firstPath -eq "$rust\bin") "selected Rust in $cwd"; $actual+='rust' }
+    if ($v.cargo) { Assert-Acceptance ($v.paths[0] -eq "$rust\bin") "selected Rust in $cwd"; $actual+='rust' }
+    if ($v.python) { Assert-Acceptance ($v.paths[0] -eq "$($v.python)\Scripts") "private Python first in $cwd"; $actual+='python' }
     Assert-Acceptance (($actual -join ',') -eq $active) "in $cwd expected '$active', saw '$($actual -join ',')'"
   }
   try {
     Start-AcceptanceCore
     P4-Probe android android; P4-Probe web node; P4-Probe server go; P4-Probe rust rust
-    P4-Probe mixed 'android,node,go'; P4-Probe docs ''
+    if ($PythonFixture) { P4-Probe python python }
+    P4-Probe mixed $mixed; P4-Probe docs ''
     # Write known bytes into this disposable project's debug.keystore slot.
     # Verify its identity across disable/restart; this is not an APK signing test.
     $mark=Invoke-AcceptanceShell -Cwd android -Write -Command '[IO.File]::WriteAllBytes((Join-Path $env:ANDROID_USER_HOME debug.keystore),[byte[]](7,34,91,16))'
     Assert-ExitSuccess $mark 'write fixture key only inside private Android home'
-    $null=Invoke-ProjectCommand @('tools','alpha','prepare','node-npm,go,rust-cargo','--project-id',$initial.projectId)
+    $null=Invoke-ProjectCommand @('tools','alpha','prepare',$others,'--project-id',$initial.projectId)
     Stop-AcceptanceCore; Start-AcceptanceCore
-    P4-Probe android ''; P4-Probe web node; P4-Probe server go; P4-Probe rust rust; P4-Probe mixed 'node,go'
+    P4-Probe android ''; P4-Probe web node; P4-Probe server go; P4-Probe rust rust; P4-Probe mixed ($mixed.Substring('android,'.Length))
+    if ($PythonFixture) { P4-Probe python python }
     $after=P4-Project
     Assert-Acceptance ((@($after.toolRoots | Sort-Object) -join '|') -eq $grants) 'disable and restart preserve exact grants'
     $saved=Invoke-ProjectCommand @('tools','alpha','bindings','--project-id',$initial.projectId) | ConvertFrom-Json
     $android=$saved.'android-gradle'
-    Assert-Acceptance ($after.toolEnvironment -eq 'node-npm,go,rust-cargo' -and $android.jdk.path -eq $jdk -and
+    Assert-Acceptance ($after.toolEnvironment -eq $others -and $android.jdk.path -eq $jdk -and
       $android.jdk.version -eq '21.0.1' -and $android.sdk.path -eq $sdk -and $android.gradle.path -eq $gradle) 'disabled Android selections survive restart'
     # The panel appends the restored group and resubmits its saved choices.
-    Set-FixtureBinding 'alpha' 'node-npm,go,rust-cargo,android-gradle' @{'android-gradle'=$android}
+    Set-FixtureBinding 'alpha' "$others,android-gradle" @{'android-gradle'=$android}
     P4-Probe android android
-    P4-Probe mixed 'android,node,go'
+    P4-Probe mixed $mixed
     $key=Invoke-AcceptanceShell -Cwd android -Write -Command '[Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $env:ANDROID_USER_HOME debug.keystore)))'
     Assert-ExitSuccess $key 'read private key marker after re-enable'
     Assert-Acceptance ($key.stdout.Trim() -eq 'ByJbEA==') 'same private key marker after restart and re-enable'
@@ -981,13 +1180,21 @@ function Test-MultiEnvironment {
 if (!$env:JAVA_HOME -or !$env:npm_config_cache -or !$env:GOROOT -or !$env:CARGO_HOME) { throw 'missing profile' }
 $env:P5_ALL += '追加'
 '@
+    if ($PythonFixture) {
+      $snapshot += "`n" + @'
+if (!$env:VIRTUAL_ENV -or $env:PIP_FIND_LINKS -or $env:PIP_NO_INDEX -ne '1') { throw 'missing offline Python' }
+python -c 'import os, sys; assert sys.prefix == os.environ[sys.argv[1]]' VIRTUAL_ENV
+if ($LASTEXITCODE) { throw 'wrong Python interpreter' }
+'@
+      $snapshot += "`n#" + ('x' * (16384 - $utf8.GetByteCount($snapshot) - 2))
+    }
     Set-FixtureScript $after $after.toolEnvironment append $snapshot
     $result=Invoke-AcceptanceShell -Cwd mixed -Write -Command 'Write-Output $env:P5_ALL'
-    Assert-ExitSuccess $result 'all four profiles with custom step'
-    Assert-Acceptance ($result.stdout.Trim() -ceq '追加') 'one UTF-8 snapshot after all four profiles'
-    Write-Host 'PASS P5 custom step after all four matching built-ins'
+    Assert-ExitSuccess $result 'all profiles with custom step'
+    Assert-Acceptance ($result.stdout.Trim() -ceq '追加') 'one UTF-8 snapshot after all profiles'
+    Write-Host "PASS custom step after $all ($($utf8.GetByteCount($snapshot)) bytes)"
   } finally { Stop-AcceptanceCore }
-  Write-Host 'PASS four cwd profiles, mixed and unmatched markers, independent disable/restart/restore, exact JBR, grants and private key bytes'
+  Write-Host "PASS cwd profiles $all, mixed and unmatched markers, independent disable/restart/restore, exact JBR, grants and private key bytes"
 }
 
 function Test-OfflineRust {
@@ -1730,6 +1937,10 @@ try {
   }
   if ($PanelScratch) {
     Test-PanelScratch
+    return
+  }
+  if ($PythonFixture) {
+    Test-OfflinePython
     return
   }
   if ($RustFixture) {

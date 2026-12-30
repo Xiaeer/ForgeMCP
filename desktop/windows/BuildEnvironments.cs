@@ -462,7 +462,7 @@ namespace ForgeDesktop
                 Confirmation = "Rust 工具链目录只读。此项目继续使用独立的 CARGO_HOME，不导入本机 Cargo 缓存。";
             } else if (dep.key == "wheels") {
                 Directories = "仅 CPython 安装目录。";
-                Confirmation = "只读授权所选解释器，不新增离线 wheel 目录权限。仅支持绑定，匹配 Python 项目的写入型 Shell 将暂停执行。";
+                Confirmation = "只读授权所选解释器，不新增离线 wheel 目录权限。匹配的写入型 Shell 会创建或复用私有虚拟环境，pip 默认离线。";
             }
         }
         public void CheckJbr(bool warning)

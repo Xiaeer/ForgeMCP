@@ -468,6 +468,26 @@ namespace ForgeDesktop
                 .Single(b=>(string)b.Content=="逐项配置 "+environments.Single(p=>p.id==id).title);
         }
 
+        private static void CreateBuildFixture(BuildDependency dep,string path)
+        {
+            Directory.CreateDirectory(path);
+            foreach (string marker in dep.markers)
+            {
+                string entry = Path.Combine(path,marker);
+                if (marker.EndsWith("\\")) Directory.CreateDirectory(entry);
+                else {
+                    Directory.CreateDirectory(Path.GetDirectoryName(entry));
+                    File.WriteAllText(entry,"fixture");
+                }
+            }
+            if (dep.key == "python") {
+                byte[] pe = new byte[70];
+                pe[0]=77; pe[1]=90; pe[60]=64; pe[64]=80; pe[65]=69;
+                pe[68]=0x64; pe[69]=0x86;
+                File.WriteAllBytes(Path.Combine(path,"python.exe"),pe);
+            }
+        }
+
         private async Task TestBuildLocations(string lab)
         {
             string root = Path.Combine(lab,"build locations");
@@ -482,28 +502,10 @@ namespace ForgeDesktop
             string studio = Path.Combine(root,@"Programs\Android\Android Studio\jbr");
             string extraJdk = Path.Combine(root,"portable jdk");
             var jdkDep = Dependencies().Single(d => d.key == "jdk");
-            Action<BuildDependency,string> create = (dep,path) => {
-                Directory.CreateDirectory(path);
-                foreach (string marker in dep.markers)
-                {
-                    string entry = Path.Combine(path,marker);
-                    if (marker.EndsWith("\\")) Directory.CreateDirectory(entry);
-                    else {
-                        Directory.CreateDirectory(Path.GetDirectoryName(entry));
-                        File.WriteAllText(entry,"fixture");
-                    }
-                }
-                if (dep.key == "python") {
-                    byte[] pe = new byte[70];
-                    pe[0]=77; pe[1]=90; pe[60]=64; pe[64]=80; pe[65]=69;
-                    pe[68]=0x64; pe[69]=0x86;
-                    File.WriteAllBytes(Path.Combine(path,"python.exe"),pe);
-                }
-            };
-            foreach (var dep in Dependencies()) create(dep,Path.Combine(root,dep.key));
+            foreach (var dep in Dependencies()) CreateBuildFixture(dep,Path.Combine(root,dep.key));
             foreach (string path in new[]{legacyJdk,studio,extraJdk})
             {
-                create(jdkDep,path);
+                CreateBuildFixture(jdkDep,path);
                 File.WriteAllText(Path.Combine(path,"release"),"JAVA_VERSION=\"21.0.5\"\r\n");
             }
             string go = Path.Combine(root,"goroot");
@@ -572,7 +574,7 @@ namespace ForgeDesktop
             var rustDep = Dependencies().Single(d => d.key == "rust");
             string rustup = Path.Combine(root,".rustup");
             string rust = Path.Combine(rustup,@"toolchains\stable-x86_64-pc-windows-msvc");
-            create(rustDep,rust);
+            CreateBuildFixture(rustDep,rust);
             string cargoBin = Path.Combine(root,@"cargo\bin");
             Directory.CreateDirectory(cargoBin);
             foreach (string exe in new[]{"rustc.exe","cargo.exe"}) File.WriteAllText(Path.Combine(cargoBin,exe),"proxy");
@@ -600,7 +602,7 @@ namespace ForgeDesktop
             string alias = Path.Combine(root,"WindowsApps");
             string venv = Path.Combine(root,"venv");
             string incomplete = Path.Combine(root,"missing ensurepip");
-            foreach (string path in new[]{another,alias,venv,incomplete}) create(pythonDep,path);
+            foreach (string path in new[]{another,alias,venv,incomplete}) CreateBuildFixture(pythonDep,path);
             File.WriteAllText(Path.Combine(venv,"pyvenv.cfg"),"home = test");
             File.Delete(Path.Combine(incomplete,@"Lib\ensurepip\__init__.py"));
             var detectedPython = pythonDep.Discover(h => h=="%PYTHONHOME%" ? python : "",
@@ -668,7 +670,7 @@ namespace ForgeDesktop
             Check(header("node-npm").Contains("缺失：Node.js") && header("android-gradle").Contains("就绪"),
                 "missing selected tool changes only its group status");
             CloseBuildPaths();
-            create(nodeDep,node);
+            CreateBuildFixture(nodeDep,node);
 
             Sheet(true,"添加项目");
             Box("ProjectPath").Text = project;
@@ -991,15 +993,7 @@ namespace ForgeDesktop
                 foreach (var dep in environment.dependencies)
                 {
                     string path = dep.key=="jdk" ? Path.Combine(root,@"Android Studio\jbr") : Path.Combine(root,dep.key);
-                    foreach (string marker in dep.markers)
-                    {
-                        string entry = Path.Combine(path,marker);
-                        if (marker.EndsWith("\\")) Directory.CreateDirectory(entry);
-                        else {
-                            Directory.CreateDirectory(Path.GetDirectoryName(entry));
-                            File.WriteAllText(entry,"fixture");
-                        }
-                    }
+                    CreateBuildFixture(dep,path);
                     if (dep.key=="jdk") File.WriteAllLines(Path.Combine(path,"release"),new[]{"JAVA_VERSION=\"21.0.1\"","IMPLEMENTOR=\"JetBrains\""});
                     inventory.AddManual(dep,path);
                     inventory.Select(environment.id,dep.key,path);
@@ -1056,7 +1050,7 @@ namespace ForgeDesktop
             await ReadProjects();
             PrepareTools(projects.Single(p=>p.alias=="binding-project"),true);
             click("EnvironmentTab");
-            foreach(string id in new[]{"node-npm","go","rust-cargo"}) EnvironmentChoice(id).IsChecked=true;
+            foreach(string id in new[]{"node-npm","go","rust-cargo","python-pip"}) EnvironmentChoice(id).IsChecked=true;
             Check(selected.toolEnvironment=="android-gradle" && Button("SaveBuildChoices").IsEnabled,"multiple checkboxes are a draft");
             string pendingNode = Path.Combine(root,"node");
             string pending = Find<TextBlock>("ManageBuildPreview").Text;
@@ -1093,11 +1087,13 @@ namespace ForgeDesktop
             click("EnvironmentDirectories");
             await ApplyToolChange(selected,"restore",pendingNode,"restored");
             click("EnvironmentTab");
-            Check(environments.All(p=>EnvironmentChoice(p.id).IsChecked==(p.id!="python-pip")) && Button("SaveBuildChoices").IsEnabled &&
+            Check(environments.All(p=>EnvironmentChoice(p.id).IsChecked==true) && Button("SaveBuildChoices").IsEnabled &&
                 selected.toolRoots.Length==4 && Button("ImportEnvironment").IsEnabled,
                 "restoring permission revalidates the unchanged draft; P5 allows staging a script with the same draft");
             await ChangeAccessInView(save,"Accept");
-            Check(selected.toolEnvironment=="android-gradle,node-npm,go,rust-cargo","all four saved together");
+            Check(selected.toolEnvironment=="android-gradle,node-npm,go,rust-cargo,python-pip" &&
+                ReadProjectBindings(selected)["python-pip"]["python"].path==Path.Combine(root,"python") &&
+                selected.toolRoots.Contains(Path.Combine(root,"wheels")),"all five saved together");
             var allRoots=selected.toolRoots.OrderBy(v=>v).ToArray();
             var beforeJdk=ReadProjectBindings(selected)["android-gradle"]["jdk"];
             Check(beforeJdk.path==Path.Combine(root,@"Android Studio\jbr") && beforeJdk.version=="21.0.1","project stores exact JBR path and known version");
@@ -1112,12 +1108,12 @@ namespace ForgeDesktop
                 "independent panel opened persisted Android-off selection");
             await ReadProjects();
             PrepareTools(projects.Single(p=>p.alias=="binding-project"),true);click("EnvironmentTab");
-            Check(selected.toolEnvironment=="node-npm,go,rust-cargo" && EnvironmentChoice("android-gradle").IsChecked==false &&
-                new[]{"node-npm","go","rust-cargo"}.All(id=>EnvironmentChoice(id).IsChecked==true) &&
+            Check(selected.toolEnvironment=="node-npm,go,rust-cargo,python-pip" && EnvironmentChoice("android-gradle").IsChecked==false &&
+                new[]{"node-npm","go","rust-cargo","python-pip"}.All(id=>EnvironmentChoice(id).IsChecked==true) &&
                 selected.toolRoots.OrderBy(v=>v).SequenceEqual(allRoots),"disable Android only; reload retains others and grants. Saved: "+selected.toolEnvironment+"; checked: "+String.Join(",",environments.Where(p=>EnvironmentChoice(p.id).IsChecked==true).Select(p=>p.id))+"; grants "+allRoots.Length+" -> "+selected.toolRoots.Length+"; status: "+removeStatus);
             EnvironmentChoice("android-gradle").IsChecked=true;
             await ChangeAccessInView(save,"Accept");
-            Check(selected.toolEnvironment=="node-npm,go,rust-cargo,android-gradle" &&
+            Check(selected.toolEnvironment=="node-npm,go,rust-cargo,python-pip,android-gradle" &&
                 BindingEqual(ReadProjectBindings(selected)["android-gradle"]["jdk"],beforeJdk) &&
                 selected.toolRoots.OrderBy(v=>v).SequenceEqual(allRoots),"restore prior Android binding without new grants");
             // Exercise the real editor and a disable in one transaction.
@@ -1144,7 +1140,7 @@ namespace ForgeDesktop
                 selected.toolEnvironment.Contains("rust-cargo"),"cancel leaves both edits uncommitted");
             await ChangeAccessInView(save,"Accept");
             var stored = ReadProjectBindings(selected);
-            Check(selected.toolEnvironment=="node-npm,go,android-gradle" && stored["go"]["gomodcache"].path==null &&
+            Check(selected.toolEnvironment=="node-npm,go,python-pip,android-gradle" && stored["go"]["gomodcache"].path==null &&
                 previous.All(group=>group.Value.All(dep=>dep.Key=="gomodcache" ||
                     BindingEqual(dep.Value,stored[group.Key][dep.Key]))) &&
                 selected.toolRoots.OrderBy(v=>v).SequenceEqual(allRoots),
@@ -1293,7 +1289,7 @@ namespace ForgeDesktop
             Check(PanelPreferences.SaveBuildInventory(install.Home,json.Serialize(new BuildInventory())),"clear synthetic project binding defaults");
             await ReadProjects();
             Manage(projects.Single(p => p.projectId == originalProject.projectId));
-            Console.WriteLine("PASS WPF build environment navigation, cancellation, Android Gradle, npm, Go, Rust, custom import and disable");
+            Console.WriteLine("PASS WPF build environment navigation, cancellation, Android Gradle, npm, Go, Rust, Python, custom import and disable");
         }
 
         private async Task TestReplacedProject(string lab)
@@ -1454,10 +1450,10 @@ namespace ForgeDesktop
             window.Width = window.MinWidth;
             window.Height = window.MinHeight;
             CloseSheet();
-            project.toolEnvironment = "android-gradle,node-npm,go,rust-cargo";
+            project.toolEnvironment = "android-gradle,node-npm,go,rust-cargo,python-pip";
             Find<ItemsControl>("Projects").Items.Refresh();
             Render("projects-small");
-            Check(project.EnvironmentBadge == "Android +3" && project.EnvironmentTooltip.Contains("Rust"),
+            Check(project.EnvironmentBadge == "Android +4" && project.EnvironmentTooltip.Contains("Python"),
                 "compact badge keeps the full environment list available");
             project.toolEnvironment = null;
             Find<ItemsControl>("Projects").Items.Refresh();
@@ -1760,7 +1756,7 @@ namespace ForgeDesktop
                 panel.PrepareTools(listing.projects.Single(p=>p.alias=="binding-project"),true);
                 panel.SelectToolPage(false,true);
                 Check(panel.EnvironmentChoice("android-gradle").IsChecked==false &&
-                    new[]{"node-npm","go","rust-cargo"}.All(id=>panel.EnvironmentChoice(id).IsChecked==true) &&
+                    new[]{"node-npm","go","rust-cargo","python-pip"}.All(id=>panel.EnvironmentChoice(id).IsChecked==true) &&
                     !panel.Button("SaveBuildChoices").IsEnabled,"fresh panel restores all saved choices, no new draft");
                 Console.WriteLine("PASS saved P4 checkboxes in a fresh panel");
                 return 0;

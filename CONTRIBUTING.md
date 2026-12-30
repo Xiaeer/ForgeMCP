@@ -63,7 +63,7 @@ pwsh -NoProfile -File adapters/remote/test-remote-local.ps1 -WithMxc
 
 `-ProjectBindings` 使用临时项目和两份合成 JDK，检查旧项目首次读取不写回、候选不唯一时停止执行、明确选择后保留已有授权，以及同一组授权下不同项目的 Wrapper 启动路径、Core 重启、撤权与版本重确认。用例还会编译临时测试程序模拟 JVM 通知与 JDK-8352728 错误，检查原始诊断、升级建议、阻止命令和重选后恢复。合成 Wrapper 不证明真实 Gradle 编译。`-ViteFixture`、`-GoSdk`、`-RustFixture` 另覆盖实际可执行文件、缓存与显式选择。可单独运行：
 
-同一专项还用两个合成的 x64 PE 文件验证 Python 绑定。在相同授权下选择不同版本，复核 wheel 目录省略、撤权、恢复、版本变更和重新确认。匹配目录应在执行用户命令前停止，未匹配目录和只读 Shell 仍可运行。此专项不启动 Python，也不验证 venv 或 pip。
+同一专项还用两个合成的 x64 PE 文件验证 Python 绑定。在相同授权下选择不同版本，复核 wheel 目录省略、撤权、恢复、版本变更和重新确认。绑定有效时合成程序在 MXC 中返回 91，初始化失败应阻止用户命令。未匹配目录和只读 Shell 仍可运行。此专项不验证真实 venv 或 pip。
 
 ```powershell
 pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -ProjectBindings
@@ -80,7 +80,16 @@ pwsh -NoProfile -File scripts/windows/acceptance/test-project-bindings-profiles.
 
 `-CustomScriptModes` 用临时项目检查四项全开时的 16 KiB 快照、追加（含零匹配）、独占、停用与恢复、源文件编辑、恰好一次执行、失败停止后续命令及只读 Shell、健康检查和受控 Git 无脚本副作用。`cargo test -p forgemcp-server --lib p5_` 另验证快照字节边界、旧快照读取以及合成 PowerShell 进程的执行，不代替真实 MXC 验收。
 
-`-MultiEnvironment` 在同一临时项目验证四个子目录、标志共存、零匹配、停用 Android 后重启 Core 以及恢复原 JBR、目录授权和私有调试密钥槽内的测试字节。它不代替真实签名。`test-project-bindings-profiles.ps1` 另在独立 PowerShell 进程运行同一组脚本；它不验证 MXC 隔离。
+`-MultiEnvironment` 在同一临时项目验证原四个子目录、标志共存、零匹配、停用 Android 后重启 Core 以及恢复原 JBR、目录授权和私有调试密钥槽内的测试字节。它不代替真实签名。`test-project-bindings-profiles.ps1` 另在独立 PowerShell 进程运行原四个环境的脚本，它不验证 MXC 隔离。
+
+验收 Python 时，准备可信的 Windows x64 CPython 完整临时副本（已测签名验证后的 NuGet `python` 3.13.9）。参数指向含 `tools\python.exe`、对应 DLL、`tools\Lib\venv`、`tools\Lib\ensurepip\_bundled` 等完整内容的解包目录。不要用已安装的解释器、嵌入式精简包、已有虚拟环境、用户缓存或含链接的目录。脚本会再复制到临时目录，自行生成两个无凭据的纯 Python wheel 和合成项目。以下两条命令分开运行。
+
+```powershell
+pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -PythonFixture 'D:\Temp\fixtures\python'
+pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -MultiEnvironment -PythonFixture 'D:\Temp\fixtures\python'
+```
+
+第一条在禁网 MXC 内验证标准库脚本、unittest、并发初始化、离线安装与缺包、独立缓存、跨项目和深层中文子目录的版本隔离、撤权恢复、解释器切换、失败重试、删除重建和复用代号。同时检查只读 Shell、健康检查、受控 Git 和未匹配目录均不创建 venv。第二条在原四项基础上加入真实 Python，验证五项同选、独立停用与恢复、混合标志和 16 KiB 追加脚本顺序。
 
 `-PanelScratch` 使用 `-TestOnly -TestPanel` 生成的桌面测试程序。在深层登记目录下，先通过真实 MXC 的只读和写入型 Shell 验证深层工作目录中的子进程启动，再运行新建项目、管理项目绑定和托盘测试。全程沿用 Core 分配的临时目录，无需手动设置 `TEMP` 或新增目录授权。
 
@@ -149,7 +158,7 @@ pwsh -NoProfile -File scripts/windows/acceptance/test-v4-upgrade-local.ps1 -Prev
 
 将初始化脚本放在 `scripts/windows/environments/`，在[环境清单](crates/forgemcp-server/src/project_registry/environments.rs)中增加一条定义，在[初始化协议](crates/forgemcp-protocol/src/tool_setup.rs)中登记同名标识并用 `include_str!` 嵌入脚本。标识使用小写字母开头的短名称，可含数字和连字符。标识会写入项目登记，发布后请保持稳定。用 `signals` 声明推荐环境的项目特征，用 `dependencies` 声明本机候选目录、文件标志和最小授权范围。目录标志以反斜杠结尾。不要从项目文件提取授权路径。桌面按定义生成表单和确认提示。
 
-新增环境应使用已授权的只读工具与项目专属目录，在临时项目中验证构建、拒绝路径和授权恢复。通过工作目录标志判断脚本是否适用，内置步骤和自定义快照各自限为 16 KiB，在独立作用域执行。运行桌面测试检查四项并选、撤销草稿、独立停用和恢复。安装包需重新构建才能包含新定义。
+新增环境应使用已授权的只读工具与项目专属目录，在临时项目中验证构建、拒绝路径和授权恢复。通过工作目录标志判断脚本是否适用，内置步骤和自定义快照各自限为 16 KiB，在独立作用域执行。运行桌面测试检查五项并选、撤销草稿、独立停用和恢复。安装包需重新构建才能包含新定义。
 
 ## 提交前
 

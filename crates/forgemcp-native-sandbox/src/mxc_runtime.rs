@@ -715,6 +715,13 @@ fn execute(config: &RuntimeConfig, request: Request) -> Result<Value, String> {
             }
             if let Some(setup) = tool_setup {
                 environment.extend(setup.step_environment()?);
+                if setup.ids().iter().any(|id| id == "python-pip") {
+                    // Use the same validated, normalized project-relative cwd as MXC.
+                    environment.insert(
+                        "FORGEMCP_PYTHON_CWD".into(),
+                        format!(r".\{}", relative.display()),
+                    );
+                }
                 environment.insert(
                     "FORGEMCP_BINDING_HELPER".into(),
                     PROJECT_BINDING_HELPER.into(),

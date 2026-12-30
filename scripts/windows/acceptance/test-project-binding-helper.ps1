@@ -108,6 +108,18 @@ try {
     $null = Get-ForgeBinding 'python-pip'
     $env:FORGEMCP_TOOL_ROOTS = $previousRoots
     'PASS explicit Python binding, omitted wheels, revocation, version and interpreter rechecks'
+    # Exercise each marker under a revoked grant. No host interpreter is run.
+    $profilePath = Join-Path $PSScriptRoot '..\environments\python-pip.ps1'
+    Push-Location -LiteralPath $lab
+    try {
+        foreach ($marker in 'pyproject.toml','requirements.txt','setup.py','setup.cfg','Pipfile','poetry.lock','uv.lock') {
+            [IO.File]::WriteAllText("$lab\$marker",'untrusted')
+            Assert-Throws { & $profilePath } 'not authorized'
+            [IO.File]::Delete("$lab\$marker")
+        }
+        & $profilePath
+        'PASS Python setup checks only the starting directory and rejects a missing grant for all markers'
+    } finally { Pop-Location }
     [IO.File]::WriteAllText("$jdk\release",'JAVA_VERSION="25.0.1"')
     Assert-Throws { Get-ForgeBinding 'android-gradle' } 'version changed'
     [IO.File]::WriteAllText("$jdk\release",'JAVA_VERSION="21.0.1"')

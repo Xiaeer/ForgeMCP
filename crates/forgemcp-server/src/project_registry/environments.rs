@@ -185,7 +185,7 @@ pub(super) const CATALOG: &[Definition] = &[
     },
     Definition {
         id: "python-pip",
-        title: "Python / pip（仅绑定）",
+        title: "Python / pip",
         signals: &[
             "pyproject.toml",
             "requirements.txt",
@@ -197,8 +197,8 @@ pub(super) const CATALOG: &[Definition] = &[
         ],
         description: "选择完整的 Windows x64 CPython 安装目录及可选的离线 wheel 目录。目录预检不会运行解释器。",
         directories: "CPython 安装目录和指定的离线 wheel 目录。",
-        note: "当前仅支持绑定。匹配 Python 项目标志时会在启动用户命令前停止。需继续运行普通写入型 Shell 时请停用此项。",
-        confirmation: "只读授权所选解释器和离线 wheel 目录。仅支持绑定，匹配 Python 项目的写入型 Shell 将暂停执行。",
+        note: "按起始目录创建私有虚拟环境，pip 默认离线。停用保留环境和授权，撤销 wheel 目录权限不会移除已安装的包。更换解释器或环境损坏时另建环境。",
+        confirmation: "只读授权所选解释器和离线 wheel 目录。匹配的写入型 Shell 会创建或复用私有虚拟环境，不自动安装项目依赖。",
         dependencies: &[
             Dependency {
                 key: "python",

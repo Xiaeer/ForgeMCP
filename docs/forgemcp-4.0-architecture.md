@@ -209,7 +209,7 @@ Core 可直接读取未配置环境、单一环境、逗号分隔的环境列表
 
 **项目管理 → 构建环境** 将本机多位置工具清单和首选路径用当前用户 DPAPI 加密保存在 `preferences/build.inventory`。首选项按环境和依赖分别读取，候选清单仍按工具共享；未改动的项沿用 P1 的首选路径。Go 模块缓存区分自动检测、指定路径和显式不使用缓存。后者不建议缓存授权；项目确认此选择后使用 `GOPROXY=off`，不撤销原有授权。各组的目录预检状态仅表示目录标志预检通过。首次读取兼容旧 `preferences/build.paths`，确认保存时才写入新文件，保留旧文件。探测只使用内置定义声明的环境变量、常见路径、PATH 和标志文件，按规范化路径合并来源。JDK 的 release、Go 的 VERSION、node.exe、python.exe 和 rustc.exe 的 PE 版本信息用于静态识别版本，探测不执行程序。清单记录已知版本，显示当前版本及目录预检状态；移除只影响后续选择，重新浏览添加可恢复。项目中的 `gradlew.bat`、`android`、`package.json` 等只影响推荐，不提供授权路径。确认前面板逐项展示目录。保存本机偏好不会更新任何项目。已有绑定按项目 UUID 保留，改默认值不改旧项目；旧项目首次迁移遇到多个候选时须由本机用户选择。
 
-`python-pip` 仅提供绑定。解释器 `python` 必选，`wheels` 只接受明确选择的只读目录或显式空值。项目文件只作起始目录标志。自动发现多个解释器且没有指定首选项时，面板要求手动选择。静态预检核对 x64 PE 标志、标准库、venv 和 ensurepip 文件，并排除 WindowsApps、虚拟环境和重解析点。它不能证明实际可执行。首次启用必须绑定，匹配的写入型 Shell 在 MXC 内复核授权和版本后停止，防止误用 PATH 上的解释器。未匹配目录、只读 Shell、受控 Git 和健康检查不执行此步骤。
+首次启用 `python-pip` 必须绑定解释器 `python`，`wheels` 只接受明确选择的只读目录或显式空值。项目文件只作起始目录标志。自动发现多个解释器且没有指定首选项时，面板要求手动选择。静态预检核对 x64 PE 标志、标准库、venv 和 ensurepip 文件，并排除 WindowsApps、虚拟环境和重解析点。它不能证明实际可执行。只有匹配的写入型 Shell 在 MXC 内复核授权和版本并初始化 Python。未匹配目录、只读 Shell、受控 Git 和健康检查不会创建虚拟环境。
 
 添加项目可携带 `--environment android-gradle,node-npm,go,rust-cargo` 和多个 `--tool-root <绝对目录>`。已有项目用 `project tools <alias> prepare <内置标识列表> [目录...] --project-id <UUID>` 在一次登记写入中同时保存环境、补充只读目录。每个新增目录都经过手动授权检查，遇到禁止、重叠或无效路径会拒绝整批变更。Shell 仍需单独选择并通过 MXC 验证。`Program Files` 下只允许为符合文件检查的具体 JDK、JBR、nodejs、Go 或 Python 工具目录添加显式授权。项目根目录限制不变，显式授权不会连带新增其上级的产品授权。
 
@@ -262,6 +262,12 @@ Vite 默认使用 esbuild 打包配置时，可能因枚举项目上级目录被
 在 agent 加载前，`javac` 或 `jar` 自身可能因 Windows 父目录权限在加载 `java.security` 时失败。参见 [OpenJDK 修复 JDK-8352728](https://github.com/openjdk/jdk/commit/7e1051bfcc01aad538376c86354e16e25d2eaf7a) 和 [JBR 25 的修复提交](https://github.com/JetBrains/JetBrainsRuntime/commit/5600cdefdfdf59e535bc295071628225cc23f407)。面板从受限读取的 `release` 文件识别 JetBrains 25.0.4.1，仅作提示。初始化按进程退出码判断结果，保留原始错误流。只有同一失败进程报告安全配置加载失败、`java.security` 访问被拒且错误栈包含 `WindowsPath.toRealPath` 时，才追加版本建议。不会自动切换工具、继续用户命令或调整权限。
 
 该兼容逻辑依赖 JDK 内部实现，已验证 JBRSDK 25.0.5.1（b635.117）。旧版 Java 或不支持该转换的运行时保留自身的路径解析行为。升级 JDK 时需重跑离线 Android 验收，检查构建结果、错误流和 APK 签名。
+
+[Python / pip 配置](../scripts/windows/environments/python-pip.ps1) 只匹配起始目录中的 `pyproject.toml`、`requirements.txt`、`setup.py`、`setup.cfg`、`Pipfile`、`poetry.lock` 或 `uv.lock`。辅助程序校验工作目录后传入规范化的项目相对路径。所选 CPython 以 `-I -B -S` 运行临时目录中的[内置初始化程序](../scripts/windows/environments/private_venv.py)。它在项目 UUID 专属的 `FORGEMCP_TOOL_HOME\python` 下，用相对目录、基础解释器路径和运行时版本的摘要区分环境。不会读取项目里的激活脚本或自动安装依赖。
+
+同一环境的初始化持有文件锁。在带随机后缀的新目录内直接创建 venv 和 pip，检查 `pyvenv.cfg`、实际解释器、虚拟环境与基础安装前缀、运行时版本及 pip 来源后，原子替换当前目录的标记。每次复用前都重新检查。目录损坏、丢失或上次未完成时另建，失败时阻止用户命令。旧目录和未发布的半成品保留到移除项目登记。私有目录由该项目的写入型 Shell 共享，按子目录分开依赖不提供同项目内的访问隔离。标记不能授予目录权限，宿主不运行其中的程序。
+
+匹配后设置 `VIRTUAL_ENV`，在内置步骤结束时保持其 `Scripts` 位于 PATH 首位。pip 缓存和 Python 字节码缓存在该环境内分开保存，保留本次 Shell 的临时目录。默认禁用用户级包和 pip 配置文件，设置 `PIP_NO_INDEX=1`，仅将已选 wheel 目录的文件 URI 写入 `PIP_FIND_LINKS`。显式省略来源不会撤销现有目录权限，也不会自动改用其他来源。撤权后仍绑定该源时初始化失败，恢复授权或重新确认选择后可继续使用已安装的包。网络仍由 MXC 禁止。
 
 ## Shell 性能
 

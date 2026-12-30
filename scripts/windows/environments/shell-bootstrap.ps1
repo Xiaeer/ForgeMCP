@@ -19,6 +19,7 @@ if ($env:FORGEMCP_TOOL_SETUP) {
     & {
         $names = $env:FORGEMCP_TOOL_SETUP.Split(',')
         Remove-Item -LiteralPath Env:FORGEMCP_TOOL_SETUP
+        $pythonScripts = $null
         $sources = [string[]]::new($names.Length)
         for ($i = 0; $i -lt $names.Length; $i++) {
             $key = 'FORGEMCP_STEP_' + $i
@@ -38,6 +39,14 @@ if ($env:FORGEMCP_TOOL_SETUP) {
                 throw "ForgeMCP setup $($name): invalid PowerShell syntax"
             }
             try { & $step } catch { throw "ForgeMCP setup $($name): $($_.Exception.Message)" }
+            # Other profiles can prepend a directory containing python.exe.
+            # Keep the selected interpreter first, preserving custom overrides.
+            if ($name -eq 'python-pip' -and $env:VIRTUAL_ENV) {
+                $pythonScripts = "$env:VIRTUAL_ENV\Scripts"
+            }
+            if ($pythonScripts -and $name -ne 'custom' -and $env:PATH.Split(';')[0] -ne $pythonScripts) {
+                $env:PATH = "$pythonScripts;" + (($env:PATH.Split(';') -ne $pythonScripts) -join ';')
+            }
         }
     }
     if ($null -ne $env:FORGEMCP_TOOL_ROOTS) { Remove-Item -LiteralPath Env:FORGEMCP_TOOL_ROOTS }

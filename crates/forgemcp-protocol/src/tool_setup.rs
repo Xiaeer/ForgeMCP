@@ -24,7 +24,12 @@ fn source(id: &str) -> Option<&'static str> {
         "node-npm" => include_str!("../../../scripts/windows/environments/node-npm.ps1"),
         "go" => include_str!("../../../scripts/windows/environments/go.ps1"),
         "rust-cargo" => include_str!("../../../scripts/windows/environments/rust-cargo.ps1"),
-        "python-pip" => include_str!("../../../scripts/windows/environments/python-pip.ps1"),
+        "python-pip" => concat!(
+            "$venvSource = @'\n",
+            include_str!("../../../scripts/windows/environments/private_venv.py"),
+            "\n'@\n",
+            include_str!("../../../scripts/windows/environments/python-pip.ps1")
+        ),
         _ => return None,
     })
 }
