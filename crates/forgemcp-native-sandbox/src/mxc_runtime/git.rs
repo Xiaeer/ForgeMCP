@@ -1,5 +1,7 @@
 use super::*;
 
+mod identity;
+
 fn git_tool(config: &RuntimeConfig) -> Result<&Tool, String> {
     config
         .git
@@ -130,12 +132,18 @@ fn validate_git_repository(config: &RuntimeConfig) -> Result<&Path, String> {
 }
 
 fn git_oid(result: &CommandResult, failure: &str) -> Result<String, String> {
+    if result.timed_out {
+        return Err(format!("{} timed out", result.command));
+    }
+    if result.truncated {
+        return Err(format!("{} output was truncated", result.command));
+    }
+    if result.exit_code != Some(0) {
+        // stderr can contain a host path or personal data.
+        return Err(format!("{} failed", result.command));
+    }
     let oid = result.stdout.trim();
-    if result.exit_code != Some(0)
-        || result.truncated
-        || !(oid.len() == 40 || oid.len() == 64)
-        || !oid.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
+    if !(oid.len() == 40 || oid.len() == 64) || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(failure.into());
     }
     Ok(oid.to_ascii_lowercase())
@@ -700,6 +708,7 @@ pub(super) fn git_commit(
     }
     let baseline = git_revisions(config)?;
     require_git_revisions(&baseline, expected_head, expected_index)?;
+    let identity = identity::commit_environment(config)?;
     let tree = run_git(
         config,
         &["write-tree".into()],
@@ -726,7 +735,7 @@ pub(super) fn git_commit(
     if baseline.0 != "unborn" {
         args.extend(["-p".into(), baseline.0.clone()]);
     }
-    let commit = run_git(config, &args, "git commit-tree", &HashMap::new())?;
+    let commit = run_git(config, &args, "git commit-tree", &identity)?;
     let oid = git_oid(&commit, "Git commit-tree returned an invalid object ID")?;
     let current = git_revisions(config)?;
     require_git_revisions(&current, expected_head, expected_index)?;
@@ -742,7 +751,7 @@ pub(super) fn git_commit(
         config,
         &["update-ref".into(), baseline.2.clone(), oid, old],
         "git update-ref",
-        &HashMap::new(),
+        &identity,
     )?;
     if update.exit_code != Some(0) || update.truncated {
         return Err("Git reference update failed".into());
@@ -762,6 +771,31 @@ pub(super) fn git_commit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_commit_is_distinct_from_invalid_success_output() {
+        let mut result = CommandResult {
+            command: "git commit-tree".into(),
+            exit_code: Some(128),
+            signal: None,
+            timed_out: false,
+            truncated: false,
+            output_limit_exceeded: false,
+            termination_requested_by_server: false,
+            termination_reason: None,
+            duration_ms: 1,
+            stdout: String::new(),
+            stderr: "private diagnostics".into(),
+        };
+        assert_eq!(
+            git_oid(&result, "invalid OID").unwrap_err(),
+            "git commit-tree failed"
+        );
+        result.exit_code = Some(0);
+        assert_eq!(git_oid(&result, "invalid OID").unwrap_err(), "invalid OID");
+        result.stdout = "a".repeat(40);
+        assert_eq!(git_oid(&result, "invalid OID").unwrap(), result.stdout);
+    }
 
     #[test]
     fn failed_candidate_verification_preserves_index_and_releases_lock() {

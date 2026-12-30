@@ -1536,7 +1536,7 @@
     },
     "git_commit": {
       "title": "Commit the reviewed staged tree",
-      "description": "Commit the current staged tree after matching HEAD and logical staged-tree revisions. Call git_diff with staged=true immediately before this tool. An unchanged staged tree is rejected.",
+      "description": "Commit the current staged tree after matching HEAD and logical staged-tree revisions. Call git_diff with staged=true immediately before this tool. An unchanged staged tree is rejected. Repository identity takes precedence. Missing fields use the local user's global Git user.name and user.email. If identity is unavailable, ask the local user to configure it before retrying.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

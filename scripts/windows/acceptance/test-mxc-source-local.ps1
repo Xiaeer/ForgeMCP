@@ -25,6 +25,7 @@ $data = (Join-Path $lab 'registry').PadRight(130, 'x')
 # AGP rejects non-ASCII project roots on Windows.
 $repo = Join-Path $lab $(if ($AndroidSdk) { 'sample app' } else { '项目 A' })
 $other = Join-Path $lab 'project B'
+$fixtureGitConfig = Join-Path $lab 'host.gitconfig'
 $controller = Join-Path $bin 'forgemcp.exe'
 $script:Core = $null
 $script:RequestId = 0
@@ -445,6 +446,7 @@ function Start-AcceptanceCore([string]$FixturePrograms) {
   $psi.StandardOutputEncoding = $utf8
   $psi.StandardErrorEncoding = $utf8
   $psi.Environment["FORGEMCP_PRIVATE_SENTINEL"] = 'do-not-inherit'
+  $psi.Environment["GIT_CONFIG_GLOBAL"] = $fixtureGitConfig
   if ($FixturePrograms) {
     foreach ($key in @('ProgramFiles','ProgramW6432','ProgramFiles(x86)')) { $psi.Environment[$key] = $FixturePrograms }
   }
@@ -1341,7 +1343,55 @@ tasks.register('assembleOnline') {
   Write-Host 'PASS offline Gradle Wrapper, generated dependency JAR, private lock and failed compile'
 }
 
+function Test-CommitIdentity {
+  $format = 'format:%an|%ae|%cn|%ce'
+  $local = Invoke-FixtureGit @('log','-1',"--pretty=$format")
+  Assert-Acceptance ($local -ceq 'Acceptance|fixture@example.invalid|Acceptance|fixture@example.invalid') 'repository identity wins'
+
+  $null = Invoke-FixtureGit @('config','--unset','user.name')
+  $null = Invoke-FixtureGit @('config','--unset','user.email')
+  $config = Join-Path $repo '.git\config'
+  $before = (Get-FileHash -LiteralPath $config).Hash
+  $created = Invoke-AcceptanceTool 'write_project_text_file' @{path='identity.txt';content='retry'}
+  $status = Invoke-AcceptanceTool 'git_status'
+  $staged = Invoke-AcceptanceTool 'git_stage' @{
+    paths=@(@{path='identity.txt';expectedRevision=$created.revision})
+    expectedHeadRevision=$status.headRevision
+    expectedIndexRevision=$status.indexRevision
+  }
+  $request = @{project='alpha';message='Identity retry';expectedHeadRevision=$staged.headRevision;expectedIndexRevision=$staged.indexRevision}
+  [IO.File]::WriteAllText($fixtureGitConfig,"[user]`nname = Partial Fixture`n")
+  $index = Join-Path $repo '.git\index'
+  $snapshot = (Get-FileHash -LiteralPath $index).Hash
+  $denied = Call-ToolRaw 'git_commit' $request
+  $errorText = $denied | ConvertTo-Json -Depth 10 -Compress
+  Assert-Acceptance (($denied.Contains('error') -or $denied.result['isError']) -and
+    $errorText.Contains('user.name') -and $errorText.Contains('user.email') -and
+    !$errorText.Contains('Partial Fixture') -and !$errorText.Contains('invalid object ID')) 'missing Git identity diagnostic'
+  $unchanged = Invoke-AcceptanceTool 'git_status'
+  Assert-Acceptance ($unchanged.headRevision -ceq $staged.headRevision -and $unchanged.indexRevision -ceq $staged.indexRevision -and
+    (Get-FileHash -LiteralPath $index).Hash -ceq $snapshot) 'missing identity preserves HEAD and index'
+
+  [IO.File]::WriteAllText($fixtureGitConfig,"[user]`nname = Global Fixture`nemail = global@example.invalid`n[core]`nhooksPath = ignored`n")
+  $shell = Invoke-AcceptanceShell @'
+if ($env:GIT_CONFIG_GLOBAL -ne 'NUL' -or $env:GIT_AUTHOR_NAME -or $env:GIT_COMMITTER_EMAIL) { exit 1 }
+git config --get user.email
+if ($LASTEXITCODE -ne 1) { exit 2 }
+exit 0
+'@
+  Assert-ExitSuccess $shell 'Shell does not inherit the host identity'
+  $commit = Invoke-AcceptanceTool 'git_commit' $request
+  $actual = Invoke-FixtureGit @('log','-1',"--pretty=$format")
+  $reflog = Invoke-FixtureGit @('reflog','-1','--format=%gn|%ge')
+  Assert-Acceptance ($commit.headRevision -cne $staged.headRevision -and
+    $actual -ceq 'Global Fixture|global@example.invalid|Global Fixture|global@example.invalid' -and
+    $reflog -ceq 'Global Fixture|global@example.invalid' -and
+    (Get-FileHash -LiteralPath $config).Hash -ceq $before) 'global identity for commit and reflog without writing repository config'
+  Write-Host 'PASS repository identity, missing identity rejection, global identity retry and Shell isolation'
+}
+
 function Test-Gateway {
+  [IO.File]::WriteAllText($fixtureGitConfig,"[user]`nname = Other Fixture`nemail = other@example.invalid`n")
   Start-AcceptanceCore
 
   if ($Benchmark) { Measure-IsolatedCommands; return }
@@ -1480,6 +1530,7 @@ try { [IO.File]::WriteAllText($target,'blocked') } catch { 'denied' }
   Assert-Acceptance ($commit.headRevision -eq $after.headRevision -and $commit.headRevision -ne $status.headRevision) 'committed revision'
   Assert-Acceptance ((Invoke-FixtureGit @('show','HEAD:change.txt')) -ceq 'checked') 'actual commit'
   Write-Host 'PASS MCP file edit and controlled Git status, stage, unstage, commit'
+  Test-CommitIdentity
 
   if ($WithRust) {
     $build = Invoke-AcceptanceShell -Write -Command @'

@@ -228,7 +228,7 @@ fn description(name: &str) -> Option<&'static str> {
             "Return the effective read, edit, Shell, and Git capabilities for one registered project alias without exposing its host path."
         }
         "git_commit" => {
-            "Commit the current staged tree after matching HEAD and logical staged-tree revisions. Call git_diff with staged=true immediately before this tool. An unchanged staged tree is rejected."
+            "Commit the current staged tree after matching HEAD and logical staged-tree revisions. Call git_diff with staged=true immediately before this tool. An unchanged staged tree is rejected. Repository identity takes precedence. Missing fields use the local user's global Git user.name and user.email. If identity is unavailable, ask the local user to configure it before retrying."
         }
         "git_stage" => {
             "Stage at most 100 revision-pinned project files after matching HEAD and logical index revisions. Built-in Git text, line-ending, and working-tree-encoding normalization is applied; repository-controlled clean and process filters are rejected before any object is written."

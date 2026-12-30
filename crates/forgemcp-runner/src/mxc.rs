@@ -702,6 +702,7 @@ impl MxcRunner {
         let result = invoke_one_shot_helper(
             &self.configuration.helper_path,
             payload,
+            matches!(request, HelperRequest::GitCommit { .. }),
             cancellation,
             &self.project_root_patterns,
         )
@@ -1031,6 +1032,7 @@ impl Drop for ActiveHelper {
 async fn invoke_one_shot_helper(
     helper: &Path,
     payload: Vec<u8>,
+    git_commit: bool,
     cancellation: CancellationToken,
     redaction_patterns: &[Regex],
 ) -> RunnerResult<Vec<u8>> {
@@ -1049,6 +1051,15 @@ async fn invoke_one_shot_helper(
     for name in HELPER_MACHINE_DISCOVERY_ENVIRONMENT {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
+        }
+    }
+    // Only the trusted commit helper may need the global config location.
+    // Its MXC child still gets a private HOME and GIT_CONFIG_GLOBAL=NUL.
+    if git_commit {
+        for name in ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
         }
     }
     invoke_helper_process(command, payload, cancellation, redaction_patterns).await
