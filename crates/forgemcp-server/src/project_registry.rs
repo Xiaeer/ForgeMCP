@@ -5,6 +5,7 @@ use forgemcp_platform::{
     FileIdentity, atomic_replace_file, file_identity, file_inspection, open_directory_no_follow,
     open_exclusive_lock_file, open_read_no_follow,
 };
+use forgemcp_protocol::tool_setup::{MAX_SETUP_BYTES, ToolSetup};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -24,7 +25,6 @@ const PROJECT_LEASE_FILE: &str = "active.lock";
 #[cfg(windows)]
 const RELEASE_REQUEST: &str = "release-idle.request";
 const MAX_REGISTRY_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_SETUP_BYTES: usize = 16 * 1024;
 const MAX_BINDING_BYTES: usize = 8 * 1024;
 
 /// Selected only by local management. Snapshot custom setup so a later edit
@@ -71,25 +71,40 @@ struct EnvironmentDraft {
 }
 
 impl ToolEnvironment {
-    pub(crate) fn script(&self) -> Result<String> {
-        match self {
-            Self::BuiltIn(ids) => environments::compose(ids),
-            Self::PowerShell(script) => Ok(script.clone()),
-            Self::Custom(custom) => {
-                validate_snapshot(&custom.script)?;
-                match custom.mode {
-                    ScriptMode::Off if custom.ids.is_empty() => Ok(String::new()),
-                    ScriptMode::Off => environments::compose(&custom.ids),
-                    ScriptMode::Append => environments::compose_custom(&custom.ids, &custom.script),
-                    ScriptMode::Exclusive => {
-                        if !custom.ids.is_empty() {
-                            environments::validate_ids(&custom.ids)?;
-                        }
-                        environments::compose_custom("", &custom.script)
+    pub(crate) fn setup(&self) -> Result<Option<ToolSetup>> {
+        let ids = self
+            .active_ids()
+            .map(|ids| ids.split(',').map(str::to_owned).collect())
+            .unwrap_or_default();
+        let setup = match self {
+            Self::BuiltIn(_) => ToolSetup::BuiltIn { ids },
+            Self::PowerShell(script) => ToolSetup::Legacy {
+                snapshot: script.clone(),
+            },
+            Self::Custom(custom) => match custom.mode {
+                ScriptMode::Off => {
+                    validate_snapshot(&custom.script)?;
+                    if custom.ids.is_empty() {
+                        return Ok(None);
+                    }
+                    ToolSetup::BuiltIn { ids }
+                }
+                ScriptMode::Append => ToolSetup::Append {
+                    ids,
+                    snapshot: custom.script.clone(),
+                },
+                ScriptMode::Exclusive => {
+                    if !custom.ids.is_empty() {
+                        environments::validate_ids(&custom.ids)?;
+                    }
+                    ToolSetup::Exclusive {
+                        snapshot: custom.script.clone(),
                     }
                 }
-            }
-        }
+            },
+        };
+        setup.validate().map_err(anyhow::Error::msg)?;
+        Ok(Some(setup))
     }
 
     pub(crate) fn active_ids(&self) -> Option<&str> {
@@ -158,10 +173,7 @@ impl ToolEnvironment {
 }
 
 fn validate_snapshot(script: &str) -> Result<()> {
-    if script.trim().is_empty() || script.contains('\0') || script.len() > MAX_SETUP_BYTES {
-        bail!("Expected a nonempty UTF-8 setup snapshot up to 16 KiB.");
-    }
-    Ok(())
+    forgemcp_protocol::tool_setup::validate_snapshot(script).map_err(anyhow::Error::msg)
 }
 
 impl EnvironmentDraft {
@@ -219,12 +231,8 @@ impl EnvironmentDraft {
             None if self.ids.is_empty() => None,
             None => Some(ToolEnvironment::BuiltIn(self.ids.clone())),
         };
-        if let Some(setup) = &selected
-            && setup.script()?.len() > MAX_SETUP_BYTES
-        {
-            bail!(
-                "Combined tool environment exceeds the 16 KiB UTF-8 limit (including step wrappers)."
-            );
+        if let Some(setup) = &selected {
+            setup.setup()?;
         }
         Ok(selected)
     }
@@ -1877,15 +1885,7 @@ fn validate_document(document: &RegistryDocument, data_root: &Path) -> Result<()
             validate_bindings(id, bindings, true)?;
         }
         if let Some(setup) = &project.tool_environment {
-            let script = setup.script()?;
-            if script.contains('\0')
-                || script.len() > MAX_SETUP_BYTES
-                || script.trim().is_empty()
-                    && !matches!(setup, ToolEnvironment::Custom(custom)
-                    if custom.mode == ScriptMode::Off && custom.ids.is_empty())
-            {
-                bail!("Invalid combined project tool environment (16 KiB UTF-8 limit).");
-            }
+            setup.setup()?;
         }
         if normalize_project_alias(&project.alias)? != project.alias {
             bail!("Project registry contains a non-canonical alias.");
@@ -2529,9 +2529,7 @@ mod tests {
             let saved = serde_json::json!(env.id);
             let selected: ToolEnvironment = serde_json::from_value(saved.clone()).unwrap();
             assert_eq!(serde_json::to_value(&selected).unwrap(), saved);
-            let script = selected.script().unwrap();
-            assert!(script.contains(env.script));
-            assert!(script.contains(&format!("ForgeMCP setup {}", env.id)));
+            assert_eq!(selected.setup().unwrap().unwrap().ids(), [env.id]);
             assert!(matches!(parse(env.id).unwrap(), ProjectCliCommand::Tools {
                 action: ToolChange::Environment(id), ..
             } if id == env.id));
@@ -2539,6 +2537,10 @@ mod tests {
         let snapshot = serde_json::json!({"power-shell": "$env:TEST='snapshot'"});
         let selected: ToolEnvironment = serde_json::from_value(snapshot.clone()).unwrap();
         assert_eq!(selected.name(), "custom");
+        assert!(matches!(
+            selected.setup().unwrap(),
+            Some(ToolSetup::Legacy { .. })
+        ));
         assert_eq!(serde_json::to_value(selected).unwrap(), snapshot);
         assert!(matches!(
             parse("off").unwrap(),
@@ -2556,7 +2558,7 @@ mod tests {
         ));
         for unknown in ["custom", "not-registered", "../unknown"] {
             assert!(parse(unknown).is_err());
-            assert!(ToolEnvironment::BuiltIn(unknown.into()).script().is_err());
+            assert!(ToolEnvironment::BuiltIn(unknown.into()).setup().is_err());
         }
     }
 
@@ -2644,9 +2646,9 @@ mod tests {
                 .tool_environment
                 .as_ref()
                 .unwrap()
-                .script()
+                .setup()
                 .unwrap()
-                .is_empty()
+                .is_none()
         );
         assert_eq!(
             EnvironmentDraft::stored(&restored).script.as_deref(),
@@ -2699,16 +2701,13 @@ mod tests {
         let original = apply(&mut registry, draft.clone()).unwrap();
         let setup = original.tool_environment.as_ref().unwrap();
         assert_eq!(setup.active_ids(), Some("node-npm,go"));
-        let script = setup.script().unwrap();
-        assert!(
-            script.find("ForgeMCP setup node-npm").unwrap()
-                < script.find("ForgeMCP setup go").unwrap()
+        assert_eq!(
+            setup.setup().unwrap(),
+            Some(ToolSetup::Append {
+                ids: vec!["node-npm".into(), "go".into()],
+                snapshot: draft.script.clone().unwrap(),
+            })
         );
-        assert!(
-            script.find("ForgeMCP setup go").unwrap()
-                < script.find("ForgeMCP setup custom").unwrap()
-        );
-        assert_eq!(script.matches("$env:FIXTURE=").count(), 1);
 
         let mut stale = draft.clone();
         stale.revision = Some(EnvironmentDraft::revision(&original).unwrap());
@@ -2720,14 +2719,16 @@ mod tests {
             exclusive.tool_environment.as_ref().unwrap().active_ids(),
             None
         );
-        assert!(
-            !exclusive
+        assert_eq!(
+            exclusive
                 .tool_environment
                 .as_ref()
                 .unwrap()
-                .script()
-                .unwrap()
-                .contains("ForgeMCP setup go")
+                .setup()
+                .unwrap(),
+            Some(ToolSetup::Exclusive {
+                snapshot: draft.script.clone().unwrap()
+            })
         );
         assert_eq!(EnvironmentDraft::stored(&exclusive), draft);
 
@@ -2740,48 +2741,32 @@ mod tests {
             Some("node-npm,go")
         );
         assert_eq!(EnvironmentDraft::stored(&disabled), draft);
-        assert!(
-            !disabled
-                .tool_environment
-                .as_ref()
-                .unwrap()
-                .script()
-                .unwrap()
-                .contains("$env:FIXTURE=")
+        assert_eq!(
+            disabled.tool_environment.as_ref().unwrap().setup().unwrap(),
+            Some(ToolSetup::BuiltIn {
+                ids: vec!["node-npm".into(), "go".into()]
+            })
         );
 
         draft.mode = ScriptMode::Append;
         let restored = apply(&mut registry, draft.clone()).unwrap();
         assert_eq!(restored, original);
-        draft.script = Some("中".repeat(MAX_SETUP_BYTES / 3)); // body fits, combination does not
-        assert!(apply(&mut registry, draft.clone()).is_err());
-        assert_eq!(registry.find("app").unwrap(), &original);
-
-        draft.ids.clear();
-        draft.mode = ScriptMode::Exclusive;
-        let overhead = environments::compose_custom("", "#").unwrap().len() - 1;
-        let budget = MAX_SETUP_BYTES - overhead;
-        let exact = format!(
-            "#{}{}",
-            "中".repeat((budget - 1) / 3),
-            "x".repeat((budget - 1) % 3)
-        );
-        assert_eq!(exact.len(), budget);
-        draft.script = Some(exact.clone());
-        let boundary = apply(&mut registry, draft.clone()).unwrap();
-        assert_eq!(
-            boundary
-                .tool_environment
-                .as_ref()
-                .unwrap()
-                .script()
-                .unwrap()
-                .len(),
-            MAX_SETUP_BYTES
-        );
-        draft.script = Some(exact + "x");
-        assert!(apply(&mut registry, draft).is_err());
-        assert_eq!(registry.find("app").unwrap(), &boundary);
+        draft.ids = forgemcp_protocol::tool_setup::BUILT_INS.join(",");
+        for mode in [ScriptMode::Append, ScriptMode::Exclusive, ScriptMode::Off] {
+            draft.mode = mode;
+            let mut exact = "#".to_owned() + &"中".repeat((MAX_SETUP_BYTES - 1) / 3);
+            assert_eq!(exact.len(), MAX_SETUP_BYTES);
+            draft.script = Some(exact[1..].to_owned());
+            let below = apply(&mut registry, draft.clone()).unwrap();
+            assert_eq!(EnvironmentDraft::stored(&below), draft);
+            draft.script = Some(exact.clone());
+            let boundary = apply(&mut registry, draft.clone()).unwrap();
+            assert_eq!(EnvironmentDraft::stored(&boundary), draft);
+            exact.push('x');
+            draft.script = Some(exact);
+            assert!(apply(&mut registry, draft.clone()).is_err());
+            assert_eq!(registry.find("app").unwrap(), &boundary);
+        }
     }
 
     // Exercise both registry readers against a real on-disk pre-binding document.
@@ -2984,23 +2969,32 @@ mod tests {
         let limited = serde_json::to_string(std::slice::from_ref(&go)).unwrap();
         let node_only = serde_json::to_string(&[&node, &npm]).unwrap();
 
-        // Mirrors the launcher's scope and error semantics, but does not
-        // claim to test MXC. Only synthetic markers are used.
+        // Exercise the shipped step launcher on synthetic markers. This does not test MXC.
         let runner = |ids: &str, snapshot: &str, cwd: &Path, tool_roots: &str| {
-            let composed = environments::compose_custom(ids, snapshot).unwrap();
+            let setup = ToolSetup::Append {
+                ids: ids.split_terminator(',').map(str::to_owned).collect(),
+                snapshot: snapshot.to_owned(),
+            };
+            let command = include_str!("../../../scripts/windows/environments/shell-bootstrap.ps1");
             Command::new("pwsh")
-                .args(["-NoProfile","-NonInteractive","-Command",
-                    "$ErrorActionPreference='Stop'; function Get-ForgeBinding($id) { return $null }; & ([ScriptBlock]::Create($env:FIXTURE_SETUP)); Write-Output 'USER'"])
+                .args(["-NoProfile", "-NonInteractive", "-Command", command])
                 .current_dir(cwd)
-                .env("FIXTURE_SETUP",composed)
-                .env("FORGEMCP_TOOL_ROOTS",tool_roots)
-                .env("FORGEMCP_TOOL_HOME",&home)
-                .env("FIXTURE_GO",&go)
-                .env("FIXTURE_NODE",&node)
-                .env("HOME",&home)
+                .envs(setup.step_environment().unwrap())
+                .env("FORGEMCP_POWERSHELL_COMMAND", "Write-Output 'USER'")
+                .env(
+                    "FORGEMCP_BINDING_HELPER",
+                    include_str!("../../../scripts/windows/environments/project-bindings.ps1"),
+                )
+                .env_remove("FORGEMCP_TOOL_BINDINGS")
+                .env("FORGEMCP_TOOL_ROOTS", tool_roots)
+                .env("FORGEMCP_TOOL_HOME", &home)
+                .env("FIXTURE_GO", &go)
+                .env("FIXTURE_NODE", &node)
+                .env("HOME", &home)
                 .env_remove("GOROOT")
                 .env_remove("npm_config_offline")
-                .output().unwrap()
+                .output()
+                .unwrap()
         };
         let snapshot = "if ($env:npm_config_offline -ne 'true' -or $env:GOROOT -ne $env:FIXTURE_GO -or $env:PATH.Split(';')[0] -ne (Join-Path $env:FIXTURE_GO 'bin')) { throw 'order' }; Write-Output CUSTOM";
         let output = runner("node-npm,go", snapshot, &mixed, &roots);
@@ -3058,8 +3052,7 @@ mod tests {
             assert!(!String::from_utf8_lossy(&output.stderr).contains("private_marker"));
             assert!(!String::from_utf8_lossy(&output.stdout).contains("USER"));
         }
-        // A literal here-string inside the imported script must not close
-        // the outer data boundary. This exercises the encoded fallback.
+        // Here-string delimiters in the snapshot remain literal data in transit.
         let output = runner("", "Write-Output @'\nCUSTOM\n'@", &empty, &roots);
         assert!(
             output.status.success(),

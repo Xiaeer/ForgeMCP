@@ -104,16 +104,16 @@ try {
         $capture.Dispose()
     }
     'PASS JDK-8352728 startup diagnostics and ordinary native stderr'
-    # Parse and exercise the actual native bootstrap, not a copied launcher.
-    $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\..\crates\forgemcp-native-sandbox\src\mxc_runtime.rs'))
-    $match = [regex]::Match($source,'(?s)const POWERSHELL_COMMAND: &str = r#"(.*?)"#;')
-    if (!$match.Success) { throw 'Native bootstrap not found' }
-    $bootstrap = [ScriptBlock]::Create($match.Groups[1].Value)
+    # Exercise the same bootstrap file that the helper embeds.
+    $bootstrap = [ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\environments\shell-bootstrap.ps1')))
     $env:FORGEMCP_BINDING_HELPER = [IO.File]::ReadAllText($helper)
     $env:FORGEMCP_TOOL_BINDINGS = ConvertTo-Json -InputObject $envelope -Depth 8 -Compress
     $env:FORGEMCP_TOOL_ROOTS = ConvertTo-Json -InputObject @($lab) -Compress
-    $env:FORGEMCP_TOOL_SETUP = '$null = Get-ForgeBinding "go"'
+    $env:FORGEMCP_TOOL_SETUP = 'go,custom'
+    $env:FORGEMCP_STEP_0 = 'if (Test-Path Env:FORGEMCP_STEP_*) { throw "Leaked step" }; $null = Get-ForgeBinding "go"; $env:FIXTURE_ORDER = "go"'
+    $env:FORGEMCP_STEP_1 = 'if ($env:FIXTURE_ORDER -ne "go") { throw "Wrong order" }; $env:FIXTURE_ORDER = "done"'
     $env:FORGEMCP_POWERSHELL_COMMAND = @'
+if ($env:FIXTURE_ORDER -ne 'done' -or (Test-Path Env:FORGEMCP_STEP_*)) { throw 'Setup step transport failed' }
 if ($env:FORGEMCP_TOOL_BINDINGS -or $env:FORGEMCP_BINDING_HELPER -or $env:FORGEMCP_TOOL_ROOTS -or $env:FORGEMCP_TOOL_SETUP) { throw 'Private binding data leaked to user command' }
 if (Get-Command Get-ForgeBinding -ErrorAction SilentlyContinue) {
     # Test script already loaded this helper in an enclosing scope, so only

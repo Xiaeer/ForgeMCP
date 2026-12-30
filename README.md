@@ -111,7 +111,7 @@ Windows x64 本地多项目 MCP 服务器与桌面管理面板。按项目和连
 | **Go** | `go.mod` / `go.work` | GOROOT、可选 `GOMODCACHE\cache\download` | 标准库或完整 `vendor` 可选 **不使用模块缓存**（`GOPROXY=off`）；执行 `go test ./...` / `go build ./...` |
 | **Rust / Cargo** | `Cargo.toml` | Rust x64 MSVC 工具链目录、可选 `registry\index` 与 `registry\cache` | 直接使用选定工具链（不经 rustup 切换）。沙箱 PATH 含 `rc.exe` 时自动提供 `RC_PATH`。执行 `cargo check --locked`、`cargo test --locked` 或 `cargo build --locked` |
 
-- **自定义脚本**：已有项目可在同一页导入已审核的 UTF-8 PowerShell 脚本快照，支持 **追加模式**（默认，在匹配的内置环境后执行）和 **独占模式**（暂停已勾选的内置环境并保留原配置），组合上限 16 KiB。
+- **自定义脚本**：已有项目可在同一页导入已审核的 UTF-8 PowerShell 脚本快照，支持 **追加模式**（默认，在匹配的内置环境后执行）和 **独占模式**（暂停已勾选的内置环境并保留原配置），快照最多 16 KiB，内置脚本单独计算。
 
 从旧版升级的兼容规则、Java agent 路径解析与全部隔离细节见[项目构建环境说明](docs/forgemcp-4.0-architecture.md#项目构建环境)。
 

@@ -158,6 +158,51 @@ fn msvc_environment(
     result
 }
 
+impl Request {
+    // Validate before creating directories or granting the private tool home.
+    fn has_tool_setup(&self) -> Result<bool, String> {
+        let Self::Shell {
+            access,
+            tool_setup,
+            tool_bindings,
+            ..
+        } = self
+        else {
+            return Ok(false);
+        };
+        let Some(setup) = tool_setup else {
+            if tool_bindings.is_some() {
+                return Err("MXC bindings require active built-ins".into());
+            }
+            return Ok(false);
+        };
+        if access != "workspace-write" {
+            return Err("Invalid MXC tool environment access".into());
+        }
+        setup.validate()?;
+        if let Some(raw) = tool_bindings {
+            if raw.len() > forgemcp_protocol::tool_setup::MAX_BINDINGS_BYTES || raw.contains('\0') {
+                return Err("Invalid MXC tool binding data".into());
+            }
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct BindingData {
+                bindings: BTreeMap<String, serde_json::Map<String, Value>>,
+                definitions: BTreeMap<String, serde_json::Map<String, Value>>,
+            }
+            let data: BindingData =
+                serde_json::from_str(raw).map_err(|_| "Invalid MXC tool binding data")?;
+            if data.bindings.is_empty()
+                || data.bindings.keys().ne(data.definitions.keys())
+                || data.bindings.keys().any(|id| !setup.ids().contains(id))
+            {
+                return Err("MXC tool binding data does not match active environments".into());
+            }
+        }
+        Ok(true)
+    }
+}
+
 impl RuntimeConfig {
     pub(super) fn prepare(launch: Launch) -> Result<(Self, Request), String> {
         let Launch {
@@ -168,6 +213,7 @@ impl RuntimeConfig {
             excluded_tool_roots,
             request,
         } = launch;
+        let has_setup = request.has_tool_setup()?;
         if !project_root.path.is_absolute()
             || !project_storage.is_absolute()
             || project_storage.parent().is_none()
@@ -298,40 +344,7 @@ impl RuntimeConfig {
             .and_then(|p| tool(p).ok());
         // Only a locally configured write shell gets persistent storage.
         // Never grant the parent containing history, leases or other scratch.
-        if let Request::Shell {
-            access,
-            tool_setup,
-            tool_bindings: Some(bindings),
-            ..
-        } = &request
-        {
-            let valid_json =
-                serde_json::from_str::<serde_json::Value>(bindings).is_ok_and(|value| {
-                    value
-                        .get("bindings")
-                        .is_some_and(serde_json::Value::is_object)
-                        && value
-                            .get("definitions")
-                            .is_some_and(serde_json::Value::is_object)
-                });
-            if access != "workspace-write"
-                || tool_setup.is_none()
-                || bindings.len() > 16 * 1024
-                || bindings.contains('\0')
-                || !valid_json
-            {
-                return Err("Invalid MXC tool binding data".into());
-            }
-        }
-        let tool_home = if let Request::Shell {
-            access,
-            tool_setup: Some(script),
-            ..
-        } = &request
-        {
-            if access != "workspace-write" || script.len() > 16 * 1024 || script.contains('\0') {
-                return Err("Invalid MXC tool environment".into());
-            }
+        let tool_home = if has_setup {
             // Per-call scratch can be outside the project UUID directory.
             // Only the controller's project storage owns persistent tool data.
             locks.push(pin_directory(&project_storage)?);
@@ -501,4 +514,59 @@ pub(super) fn container_request(
         environment: Some(environment),
         ..ContainerRequest::new(command)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_requires_a_versioned_write_request_and_matching_bindings() {
+        let mut shell = json!({
+            "operation":"shell", "access":"workspace-write",
+            "command":"echo ok", "cwd":".", "timeoutSeconds":2
+        });
+        let validate = |input: &Value| {
+            serde_json::from_value::<Request>(input.clone())
+                .map_err(|e| e.to_string())?
+                .has_tool_setup()
+        };
+        assert_eq!(validate(&shell), Ok(false));
+        shell["toolSetup"] = json!("legacy unversioned script");
+        assert!(validate(&shell).is_err());
+        shell.as_object_mut().unwrap().remove("toolSetup");
+        let bindings = json!({"bindings":{"go":{}},"definitions":{"go":{}}}).to_string();
+        shell["toolBindings"] = json!(bindings);
+        assert!(validate(&shell).is_err());
+        shell["toolSetupV1"] = json!({"mode":"built-in","ids":["go"]});
+        assert_eq!(validate(&shell), Ok(true));
+        shell["access"] = json!("read-only");
+        assert!(validate(&shell).is_err());
+        shell["access"] = json!("workspace-write");
+        for bad in [
+            "invalid".to_owned(),
+            json!({"bindings":{"go":{}},"definitions":{}}).to_string(),
+            json!({"bindings":{"node-npm":{}},"definitions":{"node-npm":{}}}).to_string(),
+            format!("{bindings}{}", " ".repeat(16 * 1024)),
+        ] {
+            shell["toolBindings"] = json!(bad);
+            assert!(validate(&shell).is_err());
+        }
+        shell["toolBindings"] = json!(bindings);
+        shell["toolSetupV1"] = json!({"mode":"exclusive","snapshot":"#"});
+        assert!(validate(&shell).is_err());
+        shell.as_object_mut().unwrap().remove("toolBindings");
+        assert_eq!(validate(&shell), Ok(true));
+        shell["access"] = json!("read-only");
+        assert!(validate(&shell).is_err());
+        shell["access"] = json!("workspace-write");
+        shell["toolSetupV1"] = json!({"mode":"built-in","ids":["go","go"]});
+        assert!(validate(&shell).is_err());
+        shell["toolSetupV2"] = shell
+            .as_object_mut()
+            .unwrap()
+            .remove("toolSetupV1")
+            .unwrap();
+        assert!(validate(&shell).is_err());
+    }
 }

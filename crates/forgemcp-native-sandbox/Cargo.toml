@@ -16,4 +16,5 @@ windows-sys.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 find-msvc-tools = "0.1.10"
+forgemcp-protocol.workspace = true
 mxc-sdk = "=1.2.0"

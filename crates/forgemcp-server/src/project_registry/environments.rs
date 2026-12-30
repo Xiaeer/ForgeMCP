@@ -13,8 +13,6 @@ pub(super) struct Definition {
     confirmation: &'static str,
     pub(super) dependencies: &'static [Dependency],
     signals: &'static [&'static str],
-    #[serde(skip)]
-    pub script: &'static str,
 }
 
 /// Only shipped definitions can suggest locations. Project markers are
@@ -79,7 +77,6 @@ pub(super) const CATALOG: &[Definition] = &[
         directories: r"JDK 根目录、Android SDK 根目录，以及 Gradle 用户目录下的 wrapper\dists 和 caches。已授权整个 Gradle 用户目录时无需重复添加。",
         note: "项目单独保存调试密钥，签名可能与旧 APK 不同。无需授权个人 .android 目录。",
         confirmation: "写入型 Shell 使用已授权的工具离线构建。JDK 24 及以上会加载临时 Java agent 处理路径解析，不修改已安装的 JDK。项目独立的调试密钥可能与原有 APK 的签名不同。",
-        script: include_str!("../../../../scripts/windows/environments/android-gradle.ps1"),
     },
     Definition {
         id: "node-npm",
@@ -111,7 +108,6 @@ pub(super) const CATALOG: &[Definition] = &[
                 grants: &[""],
             },
         ],
-        script: include_str!("../../../../scripts/windows/environments/node-npm.ps1"),
     },
     Definition {
         id: "go",
@@ -147,7 +143,6 @@ pub(super) const CATALOG: &[Definition] = &[
                 grants: &[r"cache\download"],
             },
         ],
-        script: include_str!("../../../../scripts/windows/environments/go.ps1"),
     },
     Definition {
         id: "rust-cargo",
@@ -179,7 +174,6 @@ pub(super) const CATALOG: &[Definition] = &[
                 grants: &[r"registry\index", r"registry\cache"],
             },
         ],
-        script: include_str!("../../../../scripts/windows/environments/rust-cargo.ps1"),
     },
 ];
 
@@ -218,74 +212,6 @@ pub(super) fn validate_ids(ids: &str) -> Result<()> {
     Ok(())
 }
 
-// Check $? inside the invoked script block. A successful invocation itself
-// resets $? even when the final native process failed. A profile may return
-// early when it does not apply to this cwd.
-const CHECK_STEP: &str = "if (!$?) { throw 'Initialization failed' }";
-
-pub(super) fn compose(ids: &str) -> Result<String> {
-    validate_ids(ids)?;
-    let mut result = String::new();
-    for id in ids.split(',') {
-        result.push_str("try { & {\n");
-        if id == "android-gradle" {
-            // Leave room for a custom step even with all four profiles.
-            // Only this shipped Java file (no text blocks) is compacted.
-            // Keep line breaks and never transform PowerShell or user text.
-            const AGENT: &str =
-                include_str!("../../../../scripts/windows/environments/MxcRealPath.java");
-            result.push_str("$agentSource = @'\n");
-            for line in AGENT.lines().map(str::trim) {
-                if !line.is_empty() && !line.starts_with("//") {
-                    result.push_str(line);
-                    result.push('\n');
-                }
-            }
-            result.push_str("'@\n");
-        }
-        result.push_str(lookup(id)?.script);
-        result.push('\n');
-        result.push_str(CHECK_STEP);
-        result.push_str("\n} } catch { throw \"ForgeMCP setup ");
-        result.push_str(id);
-        result.push_str(": $($_.Exception.Message)\" }\n");
-    }
-    Ok(result)
-}
-
-pub(super) fn compose_custom(ids: &str, custom: &str) -> Result<String> {
-    let mut result = if ids.is_empty() {
-        String::new()
-    } else {
-        compose(ids)?
-    };
-    // Compile the reviewed snapshot inside the error boundary, not as part
-    // of the surrounding program. A literal here-string preserves UTF-8
-    // size for ordinary scripts. If a closing delimiter could be present,
-    // encode the snapshot instead of risking a premature termination.
-    result.push_str("try { $customSetup = [ScriptBlock]::Create(");
-    if ["'@", "‘@", "’@", "‚@", "‛@"]
-        .iter()
-        .any(|delimiter| custom.contains(*delimiter))
-    {
-        use base64::{Engine as _, engine::general_purpose::STANDARD};
-        result.push_str("[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('");
-        result.push_str(&STANDARD.encode(custom));
-        result.push_str("'))");
-    } else {
-        result.push_str("@'\n");
-        result.push_str(custom);
-        result.push_str("\n'@");
-    }
-    // Parse exceptions can include arbitrary source lines. Report the step
-    // without returning the snapshot in the command's error stream.
-    result.push_str(" + [Environment]::NewLine + '");
-    result.push_str(&CHECK_STEP.replace('\'', "''"));
-    result.push_str("') } catch { throw 'ForgeMCP setup custom: invalid PowerShell syntax' }\n");
-    result.push_str("try { & $customSetup } catch { throw \"ForgeMCP setup custom: $($_.Exception.Message)\" }\n");
-    Ok(result)
-}
-
 pub(super) fn lookup(id: &str) -> Result<&'static Definition> {
     let Some(definition) = CATALOG.iter().find(|item| item.id == id) else {
         bail!("Unknown built-in tool environment. Choose a listed ID or a .ps1 file.");
@@ -309,11 +235,6 @@ mod tests {
                     .bytes()
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
             );
-            assert!(
-                !item.script.trim().is_empty()
-                    && item.script.len() <= super::super::MAX_SETUP_BYTES
-            );
-            assert!(!item.script.contains('\0'));
             let metadata = serde_json::to_value(item).unwrap();
             assert_eq!(metadata.as_object().unwrap().len(), 8);
             assert!(!item.dependencies.is_empty() && !item.signals.is_empty());
@@ -329,17 +250,11 @@ mod tests {
             }
             assert!(metadata.get("script").is_none());
         }
-        let all = CATALOG
-            .iter()
-            .map(|item| item.id)
-            .collect::<Vec<_>>()
-            .join(",");
-        let combined = compose(&all).unwrap();
-        assert!(combined.contains("public final class MxcRealPath"));
-        assert!(combined.len() <= super::super::MAX_SETUP_BYTES);
-        let appended = compose_custom(&all, &format!("#{}", "中".repeat(170))).unwrap();
-        assert!(appended.len() <= super::super::MAX_SETUP_BYTES);
-        assert!(compose("android-gradle,android-gradle").is_err());
-        assert!(compose("node-npm,unknown").is_err());
+        assert_eq!(
+            CATALOG.iter().map(|item| item.id).collect::<Vec<_>>(),
+            forgemcp_protocol::tool_setup::BUILT_INS
+        );
+        assert!(validate_ids("android-gradle,android-gradle").is_err());
+        assert!(validate_ids("node-npm,unknown").is_err());
     }
 }

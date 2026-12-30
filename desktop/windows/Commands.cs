@@ -156,7 +156,7 @@ namespace ForgeDesktop
             else if (reason.Contains("Build environment changed"))
                 hint = "构建环境已在其他位置更改。已保留最新配置，请重新核对。";
             else if (reason.Contains("16 KiB"))
-                hint = "初始化脚本合计超过 16 KiB（含包装）。原配置未改变，请缩短脚本或减少启用的环境。";
+                hint = "自定义脚本须为非空 UTF-8 文本，最多 16 KiB。原配置未改变。";
             else if (reason.Contains("application name")) hint = "仅输入程序名，例如 python.exe，不要包含命令参数或路径。";
             else if (reason.Contains("blocked directory")) hint = "请在「目录权限」中筛选「已禁止」，核对并解除相关禁用。";
             else if (reason.Contains("specific local tool")) hint = "请选择独立的本地程序安装目录，避开用户配置、密钥和整个 AppData。";

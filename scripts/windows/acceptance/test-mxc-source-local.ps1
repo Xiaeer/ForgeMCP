@@ -563,6 +563,7 @@ function Test-CustomScriptModes {
   $project=Invoke-ProjectCommand @('list','--json') | ConvertFrom-Json | Where-Object alias -eq 'alpha'
   $grants=@($project.toolRoots | Sort-Object) -join '|'
   $snapshot=@'
+if (Test-Path Env:FORGEMCP_STEP_*) { throw 'setup sources leaked into custom step' }
 Add-Content -LiteralPath '.p5-log' -Value 'custom'
 $env:P5_FIXTURE = 'custom'
 if ($env:npm_config_offline -eq 'true' -and $env:GOROOT) {
@@ -587,7 +588,7 @@ if ($env:npm_config_offline -eq 'true' -and $env:GOROOT) {
   Assert-Acceptance (!(Test-Path "$repo\.p5-log")) 'local import and view did not run script'
   $null=Invoke-ProjectCommand @('shell','alpha','enable')
   Assert-Acceptance (!(Test-Path "$repo\.p5-log")) 'local health check does not run script'
-  $probe='if ($init -or $customSetup -or $env:FORGEMCP_TOOL_SETUP) { exit 8 }; if ($env:P5_FIXTURE) { Write-Output $env:P5_FIXTURE } else { Write-Output off }; Add-Content -LiteralPath .p5-log -Value user'
+  $probe='if ($sources -or $step -or $env:FORGEMCP_TOOL_SETUP -or (Test-Path Env:FORGEMCP_STEP_*)) { exit 8 }; if ($env:P5_FIXTURE) { Write-Output $env:P5_FIXTURE } else { Write-Output off }; Add-Content -LiteralPath .p5-log -Value user'
   function P5-Probe($cwd,$expect,$count) {
     $path="$repo\$cwd\.p5-log"
     if (Test-Path $path) { Remove-Item -LiteralPath $path }
@@ -603,6 +604,18 @@ if ($env:npm_config_offline -eq 'true' -and $env:GOROOT) {
     $null=Invoke-AcceptanceTool 'git_status'
     Assert-Acceptance (!(Test-Path "$repo\mixed\.p5-log") -and !(Test-Path "$repo\.p5-log")) 'read and controlled Git no side effects'
     P5-Probe mixed both 2; P5-Probe docs custom 2
+    Stop-AcceptanceCore
+    # Exercise the full path, including a literal here-string, at the UTF-8 limit.
+    $prefix = "$snapshot`n`$literal = @'`n中文 'quoted'`n'@`n#"
+    $suffix = "`nif (`$literal -cne `"中文 'quoted'`") { throw 'snapshot changed' }`n`$env:P5_FIXTURE = 'boundary'"
+    $exact = $prefix + ('x' * (16384 - $utf8.GetByteCount($prefix + $suffix))) + $suffix
+    $all = 'android-gradle,node-npm,go,rust-cargo'
+    Set-FixtureScript $project $all append $exact
+    $boundary = Read-P5
+    Assert-Acceptance ($boundary.ids -eq $all -and $boundary.script -ceq $exact -and $utf8.GetByteCount($boundary.script) -eq 16384) 'four profiles and full snapshot round trip'
+    Start-AcceptanceCore
+    P5-Probe mixed boundary 2
+    P5-Probe docs boundary 2
     Stop-AcceptanceCore
     Set-P5 exclusive $snapshot
     Assert-Acceptance ((Read-P5).ids -eq $ids) 'paused ids retained'

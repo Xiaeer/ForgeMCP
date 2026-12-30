@@ -2,6 +2,7 @@ use forgemcp_platform::{
     atomic_replace_file, file_identity, file_inspection, open_directory_no_follow,
     open_read_no_follow,
 };
+use forgemcp_protocol::tool_setup::ToolSetup;
 use mxc_sdk::v1::configs::ProcessContainerConfig;
 use mxc_sdk::v1::{
     self, ContainerRequest, Containment, FilesystemPolicy, NetworkAction, NetworkEgressPolicy,
@@ -72,33 +73,8 @@ use watch::ChangeWatch;
 // invocation of the block itself resets $? even when its last process failed.
 const PROJECT_BINDING_HELPER: &str =
     include_str!("../../../scripts/windows/environments/project-bindings.ps1");
-const POWERSHELL_COMMAND: &str = r#"
-$code = $env:FORGEMCP_POWERSHELL_COMMAND
-[Environment]::SetEnvironmentVariable('FORGEMCP_POWERSHELL_COMMAND', $null)
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$ErrorActionPreference = 'Stop'
-# ProcessContainer rewrites TEMP and TMP to deeply nested package paths.
-# HOME is already unique to this invocation and writable by this role.
-$env:TEMP = $env:HOME
-$env:TMP = $env:HOME
-$env:TMPDIR = $env:HOME
-# Local initialization runs in the same container as the write command.
-$check = 'if (!$?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }'
-if ($env:FORGEMCP_TOOL_SETUP) {
-    $init = $env:FORGEMCP_TOOL_SETUP
-    [Environment]::SetEnvironmentVariable('FORGEMCP_TOOL_SETUP', $null)
-    $bindingHelper = $env:FORGEMCP_BINDING_HELPER
-    [Environment]::SetEnvironmentVariable('FORGEMCP_BINDING_HELPER', $null)
-    . ([ScriptBlock]::Create($bindingHelper))
-    Remove-Variable bindingHelper
-    & ([ScriptBlock]::Create($init + [Environment]::NewLine + $check))
-    Remove-Variable init
-    [Environment]::SetEnvironmentVariable('FORGEMCP_TOOL_ROOTS', $null)
-    Remove-Variable forgeBindings
-    Remove-Item Function:Get-ForgeBinding,Function:Get-ForgeToolVersion,Function:Invoke-ForgeResolverTool
-}
-& ([ScriptBlock]::Create($code + [Environment]::NewLine + $check))
-"#;
+const POWERSHELL_COMMAND: &str =
+    include_str!("../../../scripts/windows/environments/shell-bootstrap.ps1");
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -313,8 +289,8 @@ enum Request {
     Verify,
     Shell {
         access: String,
-        #[serde(rename = "toolSetup")]
-        tool_setup: Option<String>,
+        #[serde(rename = "toolSetupV1")]
+        tool_setup: Option<ToolSetup>,
         #[serde(rename = "toolBindings")]
         tool_bindings: Option<String>,
         command: String,
@@ -737,8 +713,8 @@ fn execute(config: &RuntimeConfig, request: Request) -> Result<Value, String> {
             if let Some(bindings) = tool_bindings {
                 environment.insert("FORGEMCP_TOOL_BINDINGS".into(), bindings);
             }
-            if let Some(script) = tool_setup {
-                environment.insert("FORGEMCP_TOOL_SETUP".into(), script);
+            if let Some(setup) = tool_setup {
+                environment.extend(setup.step_environment()?);
                 environment.insert(
                     "FORGEMCP_BINDING_HELPER".into(),
                     PROJECT_BINDING_HELPER.into(),

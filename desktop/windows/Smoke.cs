@@ -1139,13 +1139,17 @@ namespace ForgeDesktop
             Check(ReadEnvironmentDraft(selected).mode=="off" && ReadEnvironmentDraft(selected).script==originalScript &&
                 selected.toolEnvironment==selectedIds && Button("ViewEnvironment").IsEnabled,
                 "disabled snapshot retained and built-ins restored");
-            // The user may explicitly import a different file, but a combined
-            // script exceeding the byte budget must not replace the saved one.
-            File.WriteAllText(file,"#"+new string('中',5460),new System.Text.UTF8Encoding(false));
+            // Built-ins must leave the entire UTF-8 budget available for the snapshot.
+            string exactScript="#"+new string('中',5461);
+            File.WriteAllText(file,exactScript,new System.Text.UTF8Encoding(false));
             await ReviewEnvironment(file);
             await ChangeAccessInView(save,"Accept");
-            Check(ReadEnvironmentDraft(selected).script==originalScript && ReadEnvironmentDraft(selected).mode=="off",
-                "over-limit UTF-8 composition rejected atomically");
+            Check(ReadEnvironmentDraft(selected).script==exactScript && ReadEnvironmentDraft(selected).mode=="append" &&
+                ReadEnvironmentDraft(selected).ids==selectedIds,"16 KiB snapshot with built-ins saved exactly");
+            File.WriteAllText(file,exactScript+"x",new System.Text.UTF8Encoding(false));
+            await ReviewEnvironment(file);
+            Check(draftScript==exactScript && ReadEnvironmentDraft(selected).script==exactScript,
+                "over-limit UTF-8 import leaves both draft and saved configuration unchanged");
             File.WriteAllText(file,"$env:FIXTURE='reimported'",new System.Text.UTF8Encoding(false));
             await ReviewEnvironment(file);
             await ChangeAccessInView(save,"Accept");

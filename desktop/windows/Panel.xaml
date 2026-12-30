@@ -2479,7 +2479,7 @@
                         </Border>
                         <TextBlock Text="自定义脚本" Style="{StaticResource H2}" VerticalAlignment="Center"/>
                       </DockPanel>
-                      <TextBlock Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,6,0,12" Text="仅写入型 Shell 运行已保存快照。追加模式在匹配的内置环境后执行；独占模式暂停内置环境。组合脚本（含包装）最多 16 KiB。"/>
+                      <TextBlock Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,6,0,12" Text="仅写入型 Shell 运行已保存快照。追加模式在匹配的内置环境后执行，独占模式暂停内置环境。自定义脚本最多 16 KiB，启用内置环境不占用此额度。"/>
                       <WrapPanel VerticalAlignment="Center">
                         <ComboBox x:Name="CustomEnvironmentMode" SelectedIndex="0" Width="216" MinHeight="34" Margin="0,0,10,0" AutomationProperties.Name="自定义脚本模式">
                           <ComboBoxItem Content="停用（保留快照）"/>

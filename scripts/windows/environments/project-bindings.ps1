@@ -4,9 +4,9 @@ $forgeBindings = $null
 if ($env:FORGEMCP_TOOL_BINDINGS) {
     $forgeBindings = ConvertFrom-Json -InputObject $env:FORGEMCP_TOOL_BINDINGS
 }
-[Environment]::SetEnvironmentVariable('FORGEMCP_TOOL_BINDINGS', $null)
+if ($null -ne $env:FORGEMCP_TOOL_BINDINGS) { Remove-Item -LiteralPath Env:FORGEMCP_TOOL_BINDINGS }
 
-# Keep this outside the 16 KiB combined profile and custom script budget.
+# This helper is loaded separately from the per-profile initialization steps.
 # Before the resolver exists, javac or jar itself may hit JDK-8352728.
 function Invoke-ForgeResolverTool([string]$stage,[string]$exe,[string[]]$arguments) {
     # Windows PowerShell treats redirected native stderr as error records,

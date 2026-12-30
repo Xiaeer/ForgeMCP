@@ -5,6 +5,7 @@ use crate::{
     RunnerResult, ShellExecutionResult, ShellRequest,
 };
 use forgemcp_platform::{fill_secure_random, open_read_no_follow};
+use forgemcp_protocol::tool_setup::ToolSetup;
 use forgemcp_workspace::{SafeFs, WorkspaceChange};
 use regex::{Regex, RegexBuilder};
 use serde::de::DeserializeOwned;
@@ -404,7 +405,7 @@ pub struct MxcRunnerConfiguration {
     pub private_root: PathBuf,
     /// Trusted parent for per-call Shell scratch. Never granted to the guest.
     pub shell_scratch_parent: PathBuf,
-    pub tool_setup: Option<String>,
+    pub tool_setup: Option<ToolSetup>,
     pub tool_bindings: Option<String>,
     pub tool_roots: Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
     pub excluded_tool_roots: Vec<PathBuf>,
@@ -476,8 +477,8 @@ enum HelperRequest<'a> {
     Verify,
     Shell {
         access: &'a str,
-        #[serde(rename = "toolSetup", skip_serializing_if = "Option::is_none")]
-        tool_setup: Option<&'a str>,
+        #[serde(rename = "toolSetupV1", skip_serializing_if = "Option::is_none")]
+        tool_setup: Option<&'a ToolSetup>,
         #[serde(rename = "toolBindings", skip_serializing_if = "Option::is_none")]
         tool_bindings: Option<&'a str>,
         command: &'a str,
@@ -812,7 +813,7 @@ impl IsolatedRunner for MxcRunner {
                         tool_setup: self
                             .configuration
                             .tool_setup
-                            .as_deref()
+                            .as_ref()
                             .filter(|_| access == "workspace-write"),
                         tool_bindings: self
                             .configuration
@@ -1188,6 +1189,46 @@ fn verify_helper(path: &Path, expected_sha256: &str) -> RunnerResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versioned_setup_cannot_be_silently_skipped_by_the_previous_helper() {
+        #[derive(Deserialize)]
+        #[serde(tag = "operation", rename_all = "kebab-case", deny_unknown_fields)]
+        enum PreviousRequest {
+            Shell {
+                #[serde(rename = "access")]
+                _access: String,
+                #[serde(rename = "toolSetup")]
+                _setup: Option<String>,
+                #[serde(rename = "toolBindings")]
+                _bindings: Option<String>,
+                #[serde(rename = "command")]
+                _command: String,
+                #[serde(rename = "cwd")]
+                _cwd: String,
+                #[serde(rename = "timeoutSeconds")]
+                _timeout: u64,
+            },
+        }
+        let setup = ToolSetup::BuiltIn {
+            ids: vec!["go".into()],
+        };
+        let request = |tool_setup| {
+            serde_json::to_value(HelperRequest::Shell {
+                access: "workspace-write",
+                tool_setup,
+                tool_bindings: None,
+                command: "echo ok",
+                cwd: ".",
+                timeout_seconds: 2,
+            })
+            .unwrap()
+        };
+        assert!(serde_json::from_value::<PreviousRequest>(request(None)).is_ok());
+        let wire = request(Some(&setup));
+        assert_eq!(wire["toolSetupV1"]["ids"][0], "go");
+        assert!(serde_json::from_value::<PreviousRequest>(wire).is_err());
+    }
 
     #[test]
     fn scratch_redaction_preserves_sibling_names_and_delimiters() {

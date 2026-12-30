@@ -126,7 +126,7 @@ fn active_tool_bindings(record: &ProjectRecord) -> Result<Option<String>> {
         "bindings": selected,
         "definitions": definitions,
     }))?;
-    if json.len() > 16 * 1024 {
+    if json.len() > forgemcp_protocol::tool_setup::MAX_BINDINGS_BYTES {
         bail!("Selected build environment data exceeds its size limit.");
     }
     Ok(Some(json))
@@ -162,9 +162,9 @@ pub(crate) fn configuration(
         tool_setup: record
             .tool_environment
             .as_ref()
-            .map(|setup| setup.script())
+            .map(|env| env.setup())
             .transpose()?
-            .filter(|script| !script.is_empty()),
+            .flatten(),
         tool_bindings: active_tool_bindings(record)?,
         tool_roots: {
             let project = record.clone();

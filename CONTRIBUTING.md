@@ -76,7 +76,7 @@ pwsh -NoProfile -File scripts/windows/acceptance/test-project-binding-helper.ps1
 pwsh -NoProfile -File scripts/windows/acceptance/test-project-bindings-profiles.ps1
 ```
 
-`-CustomScriptModes` 用临时项目检查追加（含零匹配）、独占、停用与恢复、源文件编辑、恰好一次执行、失败停止后续命令及只读 Shell、健康检查和受控 Git 无脚本副作用。`cargo test -p forgemcp-server --lib p5_` 另验证组合字节边界、旧快照读取以及合成 PowerShell 进程的执行，不代替真实 MXC 验收。
+`-CustomScriptModes` 用临时项目检查四项全开时的 16 KiB 快照、追加（含零匹配）、独占、停用与恢复、源文件编辑、恰好一次执行、失败停止后续命令及只读 Shell、健康检查和受控 Git 无脚本副作用。`cargo test -p forgemcp-server --lib p5_` 另验证快照字节边界、旧快照读取以及合成 PowerShell 进程的执行，不代替真实 MXC 验收。
 
 `-MultiEnvironment` 在同一临时项目验证四个子目录、标志共存、零匹配、停用 Android 后重启 Core 以及恢复原 JBR、目录授权和私有调试密钥槽内的测试字节。它不代替真实签名。`test-project-bindings-profiles.ps1` 另在独立 PowerShell 进程运行同一组脚本；它不验证 MXC 隔离。
 
@@ -145,9 +145,9 @@ pwsh -NoProfile -File scripts/windows/acceptance/test-v4-upgrade-local.ps1 -Prev
 
 ## 增加内置构建环境
 
-将初始化脚本放在 `scripts/windows/environments/`，在[环境清单](crates/forgemcp-server/src/project_registry/environments.rs)中增加一条定义，用 `include_str!` 嵌入脚本。标识使用小写字母开头的短名称，可含数字和连字符。标识会写入项目登记，发布后请保持稳定。用 `signals` 声明推荐环境的项目特征，用 `dependencies` 声明本机候选目录、文件标志和最小授权范围。目录标志以反斜杠结尾。不要从项目文件提取授权路径。桌面按定义生成表单和确认提示。
+将初始化脚本放在 `scripts/windows/environments/`，在[环境清单](crates/forgemcp-server/src/project_registry/environments.rs)中增加一条定义，在[初始化协议](crates/forgemcp-protocol/src/tool_setup.rs)中登记同名标识并用 `include_str!` 嵌入脚本。标识使用小写字母开头的短名称，可含数字和连字符。标识会写入项目登记，发布后请保持稳定。用 `signals` 声明推荐环境的项目特征，用 `dependencies` 声明本机候选目录、文件标志和最小授权范围。目录标志以反斜杠结尾。不要从项目文件提取授权路径。桌面按定义生成表单和确认提示。
 
-新增环境应使用已授权的只读工具与项目专属目录，在临时项目中验证构建、拒绝路径和授权恢复。通过工作目录标志判断脚本是否适用，组合时各脚本单独执行，合计上限为 16 KiB。运行桌面测试检查四项并选、撤销草稿、独立停用和恢复。安装包需重新构建才能包含新定义。
+新增环境应使用已授权的只读工具与项目专属目录，在临时项目中验证构建、拒绝路径和授权恢复。通过工作目录标志判断脚本是否适用，内置步骤和自定义快照各自限为 16 KiB，在独立作用域执行。运行桌面测试检查四项并选、撤销草稿、独立停用和恢复。安装包需重新构建才能包含新定义。
 
 ## 提交前
 

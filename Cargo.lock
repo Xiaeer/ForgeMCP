@@ -610,6 +610,7 @@ version = "4.0.0"
 dependencies = [
  "find-msvc-tools",
  "forgemcp-platform",
+ "forgemcp-protocol",
  "hex",
  "mxc-sdk",
  "serde",
@@ -660,6 +661,7 @@ name = "forgemcp-runner"
 version = "4.0.0"
 dependencies = [
  "forgemcp-platform",
+ "forgemcp-protocol",
  "forgemcp-workspace",
  "hex",
  "regex",
