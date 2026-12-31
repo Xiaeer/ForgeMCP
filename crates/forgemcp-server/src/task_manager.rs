@@ -251,6 +251,7 @@ impl ExecutionTaskManager {
         verifier(grant, access)
     }
 
+    #[cfg(test)]
     pub(crate) async fn execute_shell(
         self: &Arc<Self>,
         command: String,

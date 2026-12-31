@@ -608,6 +608,16 @@ fn apply_input_constraints(name: &str, schema: &mut Value) {
             string_property(schema, "cwd", Some(1), Some(1_000), None);
             integer_property(schema, "timeoutSeconds", Some(1), Some(300));
             execution_mode_property(schema);
+            string_property(
+                schema,
+                "network",
+                Some(1),
+                Some(
+                    crate::project_registry::shell_network::MAX_SHELL_NETWORK_GRANT_REF_CHARS
+                        as u64,
+                ),
+                Some(crate::project_registry::shell_network::SHELL_NETWORK_GRANT_PATTERN),
+            );
         }
         "git_diff" => {
             string_property(schema, "path", Some(1), Some(1_000), None);

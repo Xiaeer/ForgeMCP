@@ -15,6 +15,11 @@ use uuid::Uuid;
 pub const SHELL_NETWORK_FORMAT_VERSION: u32 = 1;
 const MAX_SHELL_NETWORK_GRANTS: usize = 128;
 
+/// Public MCP single-call Shell network grant reference format (PC5).
+/// Binds exact project UUID, client ID, Shell role, verified mode and monotonic version.
+pub(crate) const SHELL_NETWORK_GRANT_PATTERN: &str = "^sn1:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[a-z][a-z0-9-]{0,39}:(read-only|workspace-write):host-only:v[1-9][0-9]*$";
+pub(crate) const MAX_SHELL_NETWORK_GRANT_REF_CHARS: usize = 160;
+
 /// Combinations verified in PC2 for per-call MXC execution (`001` host loopback).
 /// Internet, private-network and custom combinations remain unverified and blocked.
 pub const VERIFIED_EXECUTION_NETWORK_COMBINATIONS: &[NetworkSwitches] =
@@ -24,6 +29,95 @@ pub const VERIFIED_EXECUTION_NETWORK_COMBINATIONS: &[NetworkSwitches] =
 /// Internet, private-network and custom combinations remain deferred.
 pub const fn is_pc3_selectable(switches: NetworkSwitches) -> bool {
     !switches.egress_default && !switches.ingress_default
+}
+
+pub(crate) const fn shell_network_role_name(role: ShellNetworkRole) -> &'static str {
+    match role {
+        ShellNetworkRole::ReadOnly => "read-only",
+        ShellNetworkRole::WorkspaceWrite => "workspace-write",
+    }
+}
+
+pub(crate) const fn shell_network_mode_name(switches: NetworkSwitches) -> Option<&'static str> {
+    if !switches.egress_default && !switches.ingress_default && switches.host_loopback {
+        Some("host-only")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn format_shell_network_grant_reference(grant: &ShellNetworkGrant) -> Option<String> {
+    if grant.version == 0 {
+        return None;
+    }
+    let mode = shell_network_mode_name(grant.switches())?;
+    Some(format!(
+        "sn1:{}:{}:{}:{}:v{}",
+        grant.project_id.hyphenated(),
+        grant.client,
+        shell_network_role_name(grant.role()),
+        mode,
+        grant.version
+    ))
+}
+
+pub(crate) fn is_valid_shell_network_grant_reference_syntax(value: &str) -> bool {
+    parse_shell_network_grant_reference(value, WorkspaceMode::SandboxedExec).is_ok()
+}
+
+pub(crate) fn parse_shell_network_grant_reference(
+    value: &str,
+    client_max_access: WorkspaceMode,
+) -> Result<ShellNetworkLaunchGrant> {
+    if value.is_empty() || value.len() > MAX_SHELL_NETWORK_GRANT_REF_CHARS || !value.is_ascii() {
+        bail!("Shell network grant reference is invalid.");
+    }
+    let parts = value.split(':').collect::<Vec<_>>();
+    let [prefix, raw_id, client, raw_role, raw_mode, raw_version] = parts.as_slice() else {
+        bail!("Shell network grant reference is invalid.");
+    };
+    if *prefix != "sn1" {
+        bail!("Shell network grant reference version is unsupported.");
+    }
+    let project_id = Uuid::parse_str(raw_id)
+        .map_err(|_| anyhow::anyhow!("Shell network grant reference is invalid."))?;
+    if project_id.hyphenated().to_string() != *raw_id {
+        bail!("Shell network grant reference project identifier must be canonical lowercase UUID.");
+    }
+    validate_client(client)
+        .map_err(|_| anyhow::anyhow!("Shell network grant reference client is invalid."))?;
+    let role = match *raw_role {
+        "read-only" => ShellNetworkRole::ReadOnly,
+        "workspace-write" => ShellNetworkRole::WorkspaceWrite,
+        _ => bail!("Shell network grant reference Shell role is invalid."),
+    };
+    let switches = match *raw_mode {
+        "host-only" => NetworkSwitches::HOST_ONLY,
+        _ => bail!("Requested Shell network combination is unsupported."),
+    };
+    let Some(digits) = raw_version.strip_prefix('v') else {
+        bail!("Shell network grant reference version is invalid.");
+    };
+    if digits.is_empty()
+        || digits.starts_with('0')
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        bail!("Shell network grant reference version is invalid.");
+    }
+    let grant_version = digits
+        .parse::<u64>()
+        .map_err(|_| anyhow::anyhow!("Shell network grant reference version is invalid."))?;
+    if grant_version == 0 {
+        bail!("Shell network grant reference version must be positive.");
+    }
+    Ok(ShellNetworkLaunchGrant {
+        project_id,
+        client: (*client).to_owned(),
+        client_max_access,
+        role,
+        switches,
+        grant_version,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -283,6 +377,15 @@ impl ShellNetworkPolicy {
         &self.grants
     }
 
+    // A pending verification cannot authorize a launch. Keep the watermark
+    // so even an interrupted check cannot reuse a previous grant version.
+    pub(super) fn suspended(&self) -> Self {
+        Self {
+            version: self.version,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn validate(&self, project: &ProjectRecord) -> Result<()> {
         if self.format_version != SHELL_NETWORK_FORMAT_VERSION {
             bail!(
@@ -511,6 +614,65 @@ mod tests {
             .set_sandbox_state(alias, ProjectShellState::Ready)
             .unwrap();
         record.project_id
+    }
+
+    #[tokio::test]
+    async fn pc5_reverification_preserves_grants_only_on_success() {
+        let tree = TestTree::new();
+        let data = tree.data_root();
+        let mut registry = ProjectRegistry::open(&data).unwrap();
+        let id = ready_project(&mut registry, &tree, "app");
+        registry
+            .change_client_access("app", "gateway", Some(WorkspaceMode::SandboxedExec))
+            .unwrap();
+        let role = ShellNetworkRole::ReadOnly;
+        let host = NetworkSwitches::HOST_ONLY;
+        registry
+            .set_shell_network(id, "local", role, host, 0)
+            .unwrap();
+        registry
+            .set_shell_network(id, "gateway", ShellNetworkRole::WorkspaceWrite, host, 1)
+            .unwrap();
+        let before = registry.find("app").unwrap().shell_network.clone();
+
+        registry
+            .verify_sandbox("app", async |root, pending| {
+                let snapshot = ProjectRegistrySnapshot::load(root)?;
+                assert_eq!(&snapshot.projects()[0], pending);
+                assert_eq!(pending.shell_state, ProjectShellState::Pending);
+                assert!(pending.shell_network.grants().is_empty());
+                assert!(acquire_project_lease(root, id).is_err());
+                Ok(true)
+            })
+            .await
+            .unwrap();
+        drop(registry);
+        let mut registry = ProjectRegistry::open(&data).unwrap();
+        assert_eq!(registry.find("app").unwrap().shell_network, before);
+        assert!(
+            registry
+                .verify_sandbox("app", async |_, _| bail!("synthetic verification failure"))
+                .await
+                .is_err()
+        );
+        let failed = registry.find("app").unwrap();
+        assert_eq!(failed.shell_state, ProjectShellState::Quarantined);
+        assert!(failed.shell_network.grants().is_empty());
+        assert_eq!(failed.shell_network.policy_version(), 3);
+        let recovered = registry
+            .verify_sandbox("app", async |_, _| Ok(true))
+            .await
+            .unwrap();
+        assert!(recovered.shell_network.grants().is_empty());
+        assert!(
+            registry
+                .set_shell_network(id, "local", role, host, 2)
+                .is_err()
+        );
+        let fresh = registry
+            .set_shell_network(id, "local", role, host, 3)
+            .unwrap();
+        assert_eq!(fresh.grant_version, Some(4));
     }
 
     #[test]
@@ -1705,5 +1867,54 @@ mod tests {
                 policy_version: 2,
             }
         );
+    }
+
+    #[test]
+    fn pc5_grant_reference_format_and_strict_parsing() {
+        let project_id = Uuid::new_v4();
+        let grant = ShellNetworkGrant {
+            project_id,
+            client: "local".to_owned(),
+            role: StoredShellRole::ReadOnly,
+            switches: StoredNetworkSwitches::from(NetworkSwitches::HOST_ONLY),
+            version: 7,
+        };
+        let reference = format_shell_network_grant_reference(&grant).expect("valid reference");
+        assert_eq!(
+            reference,
+            format!("sn1:{project_id}:local:read-only:host-only:v7")
+        );
+        let parsed =
+            parse_shell_network_grant_reference(&reference, WorkspaceMode::SandboxedExec).unwrap();
+        assert_eq!(parsed.project_id, project_id);
+        assert_eq!(parsed.client, "local");
+        assert_eq!(parsed.role, ShellNetworkRole::ReadOnly);
+        assert_eq!(parsed.switches, NetworkSwitches::HOST_ONLY);
+        assert_eq!(parsed.grant_version, 7);
+
+        let upper_id = project_id.to_string().to_uppercase();
+        for invalid in [
+            "".to_owned(),
+            "host-only".to_owned(),
+            "001".to_owned(),
+            "custom".to_owned(),
+            "none".to_owned(),
+            format!("sn2:{project_id}:local:read-only:host-only:v1"),
+            format!("sn1:{upper_id}:local:read-only:host-only:v1"),
+            format!("sn1:{project_id}:LOCAL:read-only:host-only:v1"),
+            format!("sn1:{project_id}:local:git:host-only:v1"),
+            format!("sn1:{project_id}:local:read-only:internet-only:v1"),
+            format!("sn1:{project_id}:local:read-only:custom:v1"),
+            format!("sn1:{project_id}:local:read-only:host-only:v0"),
+            format!("sn1:{project_id}:local:read-only:host-only:v01"),
+            format!("sn1:{project_id}:local:read-only:host-only:1"),
+            format!("sn1:{project_id}:local:read-only:host-only:v1:extra"),
+        ] {
+            assert!(
+                parse_shell_network_grant_reference(&invalid, WorkspaceMode::SandboxedExec)
+                    .is_err(),
+                "must reject invalid grant reference: {invalid}"
+            );
+        }
     }
 }

@@ -155,6 +155,12 @@ namespace ForgeDesktop
                 hint = "项目身份已变化。请刷新项目列表，核对代号和完整路径后再操作。";
             else if (reason.Contains("Build environment changed"))
                 hint = "构建环境已在其他位置更改。已保留最新配置，请重新核对。";
+            else if (reason.Contains("Shell network authorization changed"))
+                hint = "Shell 网络授权版本已变化。已保留最新授权，请刷新后重试。";
+            else if (reason.Contains("before authorizing Shell network access"))
+                hint = "请先启用并验证项目 Shell，并为该连接授予「读写与隔离命令」，再开启仅访问本机。";
+            else if (reason.Contains("Shell network"))
+                hint = "未能更新 Shell 网络权限，原有授权未改变。";
             else if (reason.Contains("16 KiB"))
                 hint = "自定义脚本须为非空 UTF-8 文本，最多 16 KiB。原配置未改变。";
             else if (reason.Contains("application name")) hint = "仅输入程序名，例如 python.exe，不要包含命令参数或路径。";

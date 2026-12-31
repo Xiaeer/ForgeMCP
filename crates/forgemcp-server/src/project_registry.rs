@@ -744,10 +744,45 @@ impl ProjectRegistry {
         Ok(record)
     }
 
+    /// Keep the original grants exclusively in this verification attempt.
+    /// Cancellation or a failed final write leaves a grant-free pending record.
+    pub(crate) async fn verify_sandbox(
+        &mut self,
+        alias: &str,
+        check: impl AsyncFnOnce(&Path, &ProjectRecord) -> Result<bool>,
+    ) -> Result<ProjectRecord> {
+        let project = self.find(alias)?;
+        let _lease = self.lease_for_update(project.project_id)?;
+        let mut network = project.shell_network.clone();
+        let pending =
+            self.save_sandbox_state(alias, ProjectShellState::Pending, network.suspended())?;
+        if let Err(error) = check(self.data_root(), &pending).await {
+            network.revoke_all()?;
+            self.save_sandbox_state(alias, ProjectShellState::Quarantined, network)?;
+            return Err(
+                error.context("Shell verification failed. Project registered for file tools only.")
+            );
+        }
+        self.save_sandbox_state(alias, ProjectShellState::Ready, network)
+    }
+
     pub(crate) fn set_sandbox_state(
         &mut self,
         alias: &str,
         shell_state: ProjectShellState,
+    ) -> Result<ProjectRecord> {
+        let mut network = self.find(alias)?.shell_network.clone();
+        if shell_state != ProjectShellState::Ready {
+            network.revoke_all()?;
+        }
+        self.save_sandbox_state(alias, shell_state, network)
+    }
+
+    fn save_sandbox_state(
+        &mut self,
+        alias: &str,
+        shell_state: ProjectShellState,
+        network: ShellNetworkPolicy,
     ) -> Result<ProjectRecord> {
         self.require_no_broker_operation()?;
         let alias = normalize_project_alias(alias)?;
@@ -762,9 +797,7 @@ impl ProjectRegistry {
         }
         let mut next = self.document.clone();
         next.projects[index].shell_state = shell_state;
-        if shell_state != ProjectShellState::Ready {
-            next.projects[index].shell_network.revoke_all()?;
-        }
+        next.projects[index].shell_network = network;
         // A user may have initialized or removed a repository since adding
         // the folder. Refresh on successful verification, under the lease.
         if shell_state == ProjectShellState::Ready {
@@ -1359,6 +1392,13 @@ enum ProjectCliCommand {
         client: String,
         access: Option<WorkspaceMode>,
     },
+    Network {
+        alias: String,
+        client: String,
+        role: ShellNetworkRole,
+        switches: NetworkSwitches,
+        expected_version: u64,
+    },
     CheckTools {
         alias: String,
         name: Option<String>,
@@ -1425,9 +1465,10 @@ pub async fn run_project_cli(arguments: &[String]) -> Result<()> {
             ProjectCliCommand::Bindings { .. }
                 | ProjectCliCommand::EnvironmentDraft { .. }
                 | ProjectCliCommand::ConfigureEnvironment { .. }
+                | ProjectCliCommand::Network { .. }
         ) || matches!(&parsed.command, ProjectCliCommand::Tools { action: ToolChange::Prepare(setup), .. } if !setup.bindings.is_empty()))
     {
-        bail!("Explicit bindings require --project-id.");
+        bail!("Explicit bindings and Shell network updates require --project-id.");
     }
     if let Some(id) = expected_id {
         let alias = match &parsed.command {
@@ -1438,6 +1479,7 @@ pub async fn run_project_cli(arguments: &[String]) -> Result<()> {
             | ProjectCliCommand::Shell { alias, .. }
             | ProjectCliCommand::Remove { alias, .. }
             | ProjectCliCommand::Access { alias, .. }
+            | ProjectCliCommand::Network { alias, .. }
             | ProjectCliCommand::CheckTools { alias, .. } => alias,
             _ => bail!("--project-id requires a project management command with an alias."),
         };
@@ -1490,6 +1532,17 @@ pub async fn run_project_cli(arguments: &[String]) -> Result<()> {
             registry.change_client_access(&alias, &client, access)?;
             print_record(registry.find(&alias)?);
         }
+        ProjectCliCommand::Network {
+            alias,
+            client,
+            role,
+            switches,
+            expected_version,
+        } => {
+            let project_id = registry.find(&alias)?.project_id;
+            registry.set_shell_network(project_id, &client, role, switches, expected_version)?;
+            print_record(registry.find_by_id(project_id)?);
+        }
         ProjectCliCommand::CheckTools {
             alias,
             name,
@@ -1535,7 +1588,20 @@ pub async fn run_project_cli(arguments: &[String]) -> Result<()> {
                         "toolEnvironment": project.tool_environment.as_ref().map(ToolEnvironment::name).filter(|name| !name.is_empty()),
                         "excludedToolRoots": project.excluded_tool_roots.iter().map(|p| crate::mxc::runtime_compatible_path(p)).collect::<Vec<_>>(),
                         "clientAccess": project.client_access,
-                        "autoUserTools": project.auto_user_tools
+                        "autoUserTools": project.auto_user_tools,
+                        "shellNetwork": {
+                            "version": project.shell_network.policy_version(),
+                            "grants": project.shell_network.grants().iter().filter_map(|grant| {
+                                shell_network::shell_network_mode_name(grant.switches()).map(|mode| {
+                                    serde_json::json!({
+                                        "client": grant.client(),
+                                        "role": shell_network::shell_network_role_name(grant.role()),
+                                        "mode": mode,
+                                        "version": grant.version(),
+                                    })
+                                })
+                            }).collect::<Vec<_>>(),
+                        }
                     })
                 })
                 .collect::<Vec<_>>();
@@ -1620,7 +1686,9 @@ fn parse_project_cli(arguments: &[String]) -> Result<ProjectCli> {
     }
     index += 1;
     let operation = arguments.get(index).map(String::as_str).ok_or_else(|| {
-        anyhow::anyhow!("project requires add, list, show, access, shell, tools, or remove.")
+        anyhow::anyhow!(
+            "project requires add, list, show, access, network, shell, tools, or remove."
+        )
     })?;
     index += 1;
 
@@ -1714,6 +1782,55 @@ fn parse_project_cli(arguments: &[String]) -> Result<ProjectCli> {
                 alias: alias.clone(),
                 client: client.clone(),
                 access,
+            }
+        }
+        "network" => {
+            let mut positional = Vec::new();
+            let mut expected_version = None;
+            while index < arguments.len() {
+                let argument = &arguments[index];
+                if argument == "--expected-version" || argument.starts_with("--expected-version=") {
+                    if expected_version.is_some() {
+                        bail!("--expected-version may only be specified once.");
+                    }
+                    let raw = option_value(arguments, &mut index, "--expected-version")?;
+                    expected_version = Some(raw.parse::<u64>().map_err(|_| {
+                        anyhow::anyhow!("--expected-version must be a non-negative integer.")
+                    })?);
+                } else if argument.starts_with('-') {
+                    bail!("Unknown project network argument: {argument}");
+                } else {
+                    positional.push(argument.clone());
+                }
+                index += 1;
+            }
+            let [alias, client, raw_role, raw_mode] = positional.as_slice() else {
+                bail!(
+                    "Use project network <alias> <client> read-only|workspace-write none|host-only --expected-version <version> --project-id <uuid>."
+                );
+            };
+            validate_client(client)?;
+            let role = match raw_role.as_str() {
+                "read-only" => ShellNetworkRole::ReadOnly,
+                "workspace-write" => ShellNetworkRole::WorkspaceWrite,
+                _ => bail!("Shell role must be read-only or workspace-write."),
+            };
+            let switches = match raw_mode.as_str() {
+                "none" => NetworkSwitches::DISABLED,
+                "host-only" => NetworkSwitches::HOST_ONLY,
+                _ => bail!(
+                    "Only 'none' (000) and 'host-only' (001) Shell network modes are supported."
+                ),
+            };
+            let expected_version = expected_version.ok_or_else(|| {
+                anyhow::anyhow!("project network requires --expected-version <version>.")
+            })?;
+            ProjectCliCommand::Network {
+                alias: alias.clone(),
+                client: client.clone(),
+                role,
+                switches,
+                expected_version,
             }
         }
         "tools" if arguments.len() >= index + 2 => {
@@ -1917,6 +2034,28 @@ fn print_record(record: &ProjectRecord) {
     }
     for (client, mode) in &record.client_access {
         println!("Client:      {client} {}", mode.as_str());
+    }
+    if record.shell_network.grants().is_empty() {
+        println!(
+            "Network:     none (version={})",
+            record.shell_network.policy_version()
+        );
+    } else {
+        println!(
+            "Network:     version={}",
+            record.shell_network.policy_version()
+        );
+        for grant in record.shell_network.grants() {
+            if let Some(mode) = shell_network::shell_network_mode_name(grant.switches()) {
+                println!(
+                    "  Grant:     {} {} {} (v{})",
+                    grant.client(),
+                    shell_network::shell_network_role_name(grant.role()),
+                    mode,
+                    grant.version()
+                );
+            }
+        }
     }
 }
 
@@ -3745,5 +3884,177 @@ mod tests {
                 confirmed: false
             }
         );
+    }
+
+    #[tokio::test]
+    async fn pc5_cli_project_network_parses_enforces_cas_and_rejects_unverified_modes() {
+        let parsed = parse_project_cli(&[
+            "--data-root=D:/private".to_owned(),
+            "project".to_owned(),
+            "network".to_owned(),
+            "alpha".to_owned(),
+            "local".to_owned(),
+            "read-only".to_owned(),
+            "host-only".to_owned(),
+            "--expected-version".to_owned(),
+            "3".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.command,
+            ProjectCliCommand::Network {
+                alias: "alpha".to_owned(),
+                client: "local".to_owned(),
+                role: ShellNetworkRole::ReadOnly,
+                switches: NetworkSwitches::HOST_ONLY,
+                expected_version: 3,
+            }
+        );
+
+        for invalid in [
+            vec![
+                "project",
+                "network",
+                "alpha",
+                "local",
+                "read-only",
+                "host-only",
+            ],
+            vec![
+                "project",
+                "network",
+                "alpha",
+                "local",
+                "read-only",
+                "internet-only",
+                "--expected-version",
+                "0",
+            ],
+            vec![
+                "project",
+                "network",
+                "alpha",
+                "local",
+                "read-only",
+                "custom",
+                "--expected-version",
+                "0",
+            ],
+            vec![
+                "project",
+                "network",
+                "alpha",
+                "local",
+                "git",
+                "host-only",
+                "--expected-version",
+                "0",
+            ],
+        ] {
+            let owned = invalid.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            assert!(
+                parse_project_cli(&owned).is_err(),
+                "must reject invalid CLI args: {owned:?}"
+            );
+        }
+
+        let tree = TestTree::new();
+        let data = tree.data_root();
+        let project = tree.project("alpha");
+        let mut registry = ProjectRegistry::open(&data).unwrap();
+        let id = registry
+            .add(&project, Some("alpha"), false, &BTreeMap::new())
+            .unwrap()
+            .record
+            .project_id;
+        registry
+            .set_sandbox_state("alpha", ProjectShellState::Ready)
+            .unwrap();
+        drop(registry);
+
+        let data_arg = data.to_string_lossy().into_owned();
+        let id_arg = id.to_string();
+
+        // Missing --project-id must fail.
+        assert!(
+            run_project_cli(&[
+                "--data-root".into(),
+                data_arg.clone(),
+                "project".into(),
+                "network".into(),
+                "alpha".into(),
+                "local".into(),
+                "read-only".into(),
+                "host-only".into(),
+                "--expected-version".into(),
+                "0".into(),
+            ])
+            .await
+            .is_err()
+        );
+
+        // Valid grant advances policy version 0 -> 1.
+        run_project_cli(&[
+            "--data-root".into(),
+            data_arg.clone(),
+            "project".into(),
+            "network".into(),
+            "alpha".into(),
+            "local".into(),
+            "read-only".into(),
+            "host-only".into(),
+            "--expected-version".into(),
+            "0".into(),
+            "--project-id".into(),
+            id_arg.clone(),
+        ])
+        .await
+        .unwrap();
+
+        // Stale expected version 0 must fail.
+        assert!(
+            run_project_cli(&[
+                "--data-root".into(),
+                data_arg.clone(),
+                "project".into(),
+                "network".into(),
+                "alpha".into(),
+                "local".into(),
+                "read-only".into(),
+                "none".into(),
+                "--expected-version".into(),
+                "0".into(),
+                "--project-id".into(),
+                id_arg.clone(),
+            ])
+            .await
+            .is_err()
+        );
+
+        // Revoke at expected version 1 succeeds and advances to version 2.
+        run_project_cli(&[
+            "--data-root".into(),
+            data_arg,
+            "project".into(),
+            "network".into(),
+            "alpha".into(),
+            "local".into(),
+            "read-only".into(),
+            "none".into(),
+            "--expected-version".into(),
+            "1".into(),
+            "--project-id".into(),
+            id_arg,
+        ])
+        .await
+        .unwrap();
+
+        let verified = ProjectRegistry::open(&data).unwrap();
+        let slot = verified
+            .shell_network_state(id, "local", ShellNetworkRole::ReadOnly)
+            .unwrap();
+        assert_eq!(slot.switches, NetworkSwitches::DISABLED);
+        assert_eq!(slot.grant_version, None);
+        assert_eq!(slot.policy_version, 2);
     }
 }

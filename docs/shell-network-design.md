@@ -1,6 +1,6 @@
 # Shell 网络权限设计
 
-**当前状态**　正式 MCP Shell、受控 Git、工具发现和健康检查仍然默认禁网。[三开关模型](../crates/forgemcp-protocol/src/shell_network.rs)用于方向推导和[独立测试程序](../crates/forgemcp-native-sandbox/examples/pc2-network/main.rs)。[本机存储契约](../crates/forgemcp-server/src/project_registry/shell_network.rs)已覆盖 `000`/`001` 授权与版本管理，PC4 已接通内部版本化单次调用契约 [`shellNetworkV1`](../crates/forgemcp-protocol/src/shell_network_request.rs)（仅支持 `001` 宿主回环）并在真实 MXC 中完成验收；正式 MCP 参数、CLI 与桌面面板开关留待 PC5。实施与验证范围见[执行计划](shell-network-execution-plan.md#进度表)。
+**当前状态**　MCP Shell 默认禁网（`000`）。受控 Git、工具发现和健康检查始终禁网。[三开关模型](../crates/forgemcp-protocol/src/shell_network.rs)用于方向推导和[独立测试程序](../crates/forgemcp-native-sandbox/examples/pc2-network/main.rs)。PC3–PC5 已完成 `000`/`001` 的本机授权存储、内部单次版本化请求 [`shellNetworkV1`](../crates/forgemcp-protocol/src/shell_network_request.rs)、MCP 单次 `network` 引用与 `get_project_capabilities.shellNetwork` 查询、本机 `forgemcp project network` CLI 以及桌面面板「Shell 网络权限」管理界面（首期仅提供“禁止网络访问”与“仅访问本机”）。公网、局域网与自定义组合仍暂缓。实施与验证范围见[执行计划](shell-network-execution-plan.md#进度表)。
 
 ## 设计决定
 
@@ -14,7 +14,7 @@ IP、端口和协议等精细控制以及代理模式均无开发计划。当前
 
 ## 一次调用如何执行
 
-下图描述单次调用的授权执行路径。[Core](../crates/forgemcp-server/src/mxc.rs) 与 [Runner](../crates/forgemcp-runner/src/mxc.rs) 共享配置固定为 `network=none`，无单次请求时保持原禁网路径；仅当通过[网关](../crates/forgemcp-server/src/project_gateway.rs)与[任务管理器](../crates/forgemcp-server/src/task_manager.rs)两次复核后，才向单次[辅助程序](../crates/forgemcp-native-sandbox/src/mxc_runtime/policy.rs)发送版本化 `shellNetworkV1`（目前仅 `001`）。MCP 工具层尚未暴露该参数（PC5）。
+下图描述单次调用的授权执行路径。[Core](../crates/forgemcp-server/src/mxc.rs) 与 [Runner](../crates/forgemcp-runner/src/mxc.rs) 共享配置固定为 `network=none`，无单次 `network` 参数时保持原禁网路径；仅当调用方传入 `get_project_capabilities` 返回的精确授权引用（`sn1:...`）并通过[网关](../crates/forgemcp-server/src/project_gateway.rs)与[任务管理器](../crates/forgemcp-server/src/task_manager.rs)两次复核后，才向单次[辅助程序](../crates/forgemcp-native-sandbox/src/mxc_runtime/policy.rs)发送版本化 `shellNetworkV1`（目前仅 `001`）。
 
 ```text
 本机面板或管理命令 ── 项目登记（UUID、客户端、目录、工具绑定、网络授权）
@@ -75,22 +75,22 @@ Core 统一判断权限。Tunnel 与 Remote 继续使用原有稳定入口，传
 | 官方路径 | 在 ForgeMCP 中的取舍 |
 | --- | --- |
 | 禁止外部网络 | 正式路径。三个字段均显式拒绝，无出站规则、无代理 |
-| 原生直连 | 计划只使用上述开关。私网能力 `privateNetworkClientServer` 包含服务端能力，默认出站拒绝时仍可有私网入站 |
+| 原生直连 | 当前只开放宿主回环 H。私网能力 `privateNetworkClientServer` 包含服务端能力，默认出站拒绝时仍可有私网入站 |
 | 仅代理出站 | 官方推荐的受控代理方案。调用方需提供运行中的代理，客户端需支持相应代理协议。要求 `ingress.default=allow`，无对端身份时还要求允许宿主回环。暂不采用 |
 
 **宿主回环的边界。** SDK 能描述 IP、协议和端口出站规则。开启宿主回环时不能依赖这些规则实现本机端口隔离，见[上游问题 #1665](https://github.com/microsoft/mxc/issues/1665)。本设计只表达宿主回环整体开关。
 
 **支持范围由实测决定。** 分别记录模型能否表达、当前系统是否验证通过、用户是否明确授权。三项均满足才可执行联网请求。尤其要验证宿主两个方向、其他本机地址、私网边界和 DNS。按 Windows 构建与 SDK 版本记录证据。操作系统支持通过回环连接宿主服务和承载容器监听服务的版本可能不同。缺少对照、出现未披露的额外访问或实际方向与约定不符时，保留禁网并停用该组合。SDK 接受请求、一次连接失败或另一组合通过都不能替代验收。
 
-### 后续授权与执行设计草案
+### 授权与执行
 
-1. **本机明确授权。** 项目 UUID、客户端代号和 Shell 角色共同确定一项授权。建议每项保存一个确认过的三开关组合，初始及旧登记均为 `000`。同一角色可以选择禁网或该项授权。用户能在确认前看到实际方向、涉及的脚本和风险。撤权、降权、删除重建和代号复用不能继承旧授权。
-2. **单次明确请求。** 后续工具拟允许本次调用显式引用当前授权。省略始终禁网。引用须绑定具体组合和授权版本，不能用可漂移的“自定义”名称。客户端不得提交原始开关、规则或代理。请求与授权不符、组合未验证或后端不支持时，在初始化和用户命令前整次拒绝。不给请求自动补齐其他开关，也不静默改为禁网运行。
+1. **本机明确授权。** 项目 UUID、客户端代号和 Shell 角色共同确定一项授权。新项目及未设置网络权限的旧登记均为 `000`。同一角色可以选择禁网或该项授权。用户能在确认前看到实际方向、涉及的脚本和风险。撤权、降权、删除重建和代号复用不能继承旧授权。
+2. **单次明确请求。** 两种 Shell 均接受当前角色的 `network` 授权引用。省略始终禁网。引用须绑定具体组合和授权版本，不能用可漂移的“自定义”名称。客户端不得提交原始开关、规则或代理。请求与授权不符、组合未验证或后端不支持时，在初始化和用户命令前整次拒绝。不给请求自动补齐其他开关，也不静默改为禁网运行。
 3. **启动前复核。** [网关](../crates/forgemcp-server/src/project_gateway.rs)检查权限，[任务管理器](../crates/forgemcp-server/src/task_manager.rs)保存本次授权快照。`wait` 与 `background` 使用相同逻辑。排队后启动前再核对身份、授权版本与后端。通过 [Runner](../crates/forgemcp-runner/src/mxc.rs) 传递给单次辅助程序，复核协议、角色与策略。旧版本、未知字段和不一致一律拒绝。共享 Runner 的默认值保持禁网。
-4. **撤销与恢复。** 活动任务持有项目锁时提示撤权未完成，取消或等待后重试。撤权成功使旧上下文失效。超时、取消和退出都清理本次资源。日志只留必要的模式、结果类别和耗时，不记凭据或请求正文。
+4. **撤销与恢复。** 活动任务持有项目锁时提示撤权未完成，取消或等待后重试。撤权成功使旧上下文失效。重新验证 Shell 成功时，原授权及其版本保持不变。验证失败或停用 Shell 会撤销项目的全部网络授权。超时、取消和退出都清理本次资源。日志只留必要的模式、结果类别和耗时，不记凭据或请求正文。
 
-允许出站的进程可发送其能读取的项目内容、工具数据或缓存。允许入站可能暴露容器内的服务。面板须逐项说明，默认取消。禁网仍允许命令输出通过 MCP 返回客户端。上述存储、请求和交互细节留待后续阶段确定。
+允许出站的进程可发送其能读取的项目内容、工具数据或缓存。允许入站可能暴露容器内的服务。面板须逐项说明，默认取消。禁网仍允许命令输出通过 MCP 返回客户端。
 
 ## 交付判据
 
-网络第一阶段只验收三开关语义和现有禁网边界。后续每个拟开放组合都需要真实 MXC 的正反例、明确授权、并发隔离、撤权拒绝、恢复成功和文件权限回归证据。未满足条件的组合保持不可用。逐项结论写入[执行计划](shell-network-execution-plan.md#网络验收矩阵)。
+当前提供 `000` 和 `001`。本机验收检查 MXC 实际收发、授权、并发隔离、撤权、恢复和文件权限。系统解析器可能使用本地缓存或静态记录。DNS 查询是否离开容器，需要受控对端和有效对照才能判定。逐项结论写入[执行计划](shell-network-execution-plan.md#网络验收矩阵)。

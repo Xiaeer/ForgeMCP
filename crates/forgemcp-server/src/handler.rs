@@ -2,12 +2,20 @@ use crate::config::{GatewayConfiguration, WorkspaceMode};
 use crate::diagnostics::{self, Diagnostics};
 use crate::history_dispatch::run_history;
 use crate::project_gateway::{ProjectContext, ProjectGateway};
-use crate::project_registry::{ProjectRecord, normalize_project_alias};
+use crate::project_registry::shell_network::{
+    VERIFIED_EXECUTION_NETWORK_COMBINATIONS, format_shell_network_grant_reference,
+    is_valid_shell_network_grant_reference_syntax, parse_shell_network_grant_reference,
+    shell_network_mode_name,
+};
+use crate::project_registry::{
+    ProjectRecord, ShellNetworkAuthorizationCheck, normalize_project_alias,
+};
 use crate::read_limiter::ReadLimiter;
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use forgemcp_history::{ChangeSummary, ProjectHistory, RecordedChange};
+use forgemcp_protocol::shell_network::ShellNetworkRole;
 use forgemcp_protocol::{MULTI_PROJECT_INSTRUCTIONS, load_tool_catalog};
 use forgemcp_runner::{GitPrecondition, GitStagePath, IsolatedRunner, NativeShellAccess};
 #[cfg(test)]
@@ -418,7 +426,7 @@ impl ForgeMcpHandler {
         let gateway = Some(&self.gateway);
         #[cfg(test)]
         let gateway = self.gateway.as_ref();
-        let (workspace, history, mutation_gate, tasks, runner, project_id) =
+        let (workspace, history, mutation_gate, tasks, runner, project_id, gateway_session) =
             if let Some(gateway) = gateway {
                 if name == "list_projects" {
                     let _: NoArguments = parse_arguments(arguments)?;
@@ -448,10 +456,21 @@ impl ForgeMcpHandler {
                 }
                 if name == "get_project_capabilities" {
                     let _: NoArguments = parse_arguments(arguments)?;
-                    return Ok(
-                        json_success(&ProjectCapabilities::new(&context, context.mode))
-                            .unwrap_or_else(|error| tool_error(error.message())),
-                    );
+                    return Ok(json_success(&ProjectCapabilities::new(
+                        &context,
+                        context.mode,
+                        gateway.client(),
+                        gateway.max_access(),
+                    ))
+                    .unwrap_or_else(|error| tool_error(error.message())));
+                }
+                // Validate tool schema syntax before initializing a cold execution
+                // runtime so malformed arguments fail fast with INVALID_PARAMS.
+                if matches!(
+                    name,
+                    "execute_project_shell" | "execute_project_shell_write"
+                ) {
+                    validate_public_arguments(name, &arguments)?;
                 }
                 let execution = if gateway_execution_tool(name) {
                     let execution_result = {
@@ -482,6 +501,7 @@ impl ForgeMcpHandler {
                     execution.as_ref().map(|value| value.tasks.clone()),
                     execution.as_ref().map(|value| value.runner.clone()),
                     Some(context.record.project_id),
+                    Some((gateway.client().to_owned(), gateway.max_access())),
                 )
             } else {
                 #[cfg(test)]
@@ -495,6 +515,7 @@ impl ForgeMcpHandler {
                         self.mutation_gate.clone(),
                         self.tasks.clone(),
                         self.runner.clone(),
+                        None,
                         None,
                     )
                 }
@@ -591,13 +612,47 @@ impl ForgeMcpHandler {
                 } else {
                     NativeShellAccess::ReadOnly
                 };
+                let network_grant = match input.network {
+                    Some(reference) => {
+                        let Some((client, client_max_access)) = gateway_session else {
+                            return Ok(tool_error(
+                                "Shell network authorization requires a project gateway.",
+                            ));
+                        };
+                        let grant = match parse_shell_network_grant_reference(
+                            &reference,
+                            client_max_access,
+                        ) {
+                            Ok(grant) => grant,
+                            Err(error) => return Ok(tool_error(&error.to_string())),
+                        };
+                        if project_id != Some(grant.project_id) {
+                            return Ok(tool_error(
+                                "Shell network grant does not belong to this project.",
+                            ));
+                        }
+                        if grant.client != client {
+                            return Ok(tool_error(
+                                "Shell network grant does not match this client session.",
+                            ));
+                        }
+                        if grant.role != access.role() {
+                            return Ok(tool_error(
+                                "Shell network grant does not match this Shell role.",
+                            ));
+                        }
+                        Some(grant)
+                    }
+                    None => None,
+                };
                 let tasks = Self::require_tasks(&tasks)?;
                 match input.execution_mode {
                     ExecutionMode::Wait => tasks
-                        .execute_shell(
+                        .execute_shell_with_network(
                             input.command,
                             input.cwd,
                             access,
+                            network_grant,
                             input.timeout_seconds,
                             cancellation,
                         )
@@ -610,7 +665,13 @@ impl ForgeMcpHandler {
                             ShellWaitResult::Task(task) => task_success(task),
                         }),
                     ExecutionMode::Background => tasks
-                        .start_shell(input.command, input.cwd, access, input.timeout_seconds)
+                        .start_shell_with_network(
+                            input.command,
+                            input.cwd,
+                            access,
+                            network_grant,
+                            input.timeout_seconds,
+                        )
                         .await
                         .map_err(WorkspaceError::denied)
                         .and_then(task_success),
@@ -1261,6 +1322,16 @@ fn validate_public_arguments(name: &str, arguments: &Value) -> Result<(), ErrorD
         }
         "execute_project_shell" | "execute_project_shell_write" => {
             validate_optional_path(arguments.get("cwd"), "cwd")?;
+            if let Some(network) = arguments.get("network")
+                && !network.is_null()
+            {
+                let Some(reference) = network.as_str() else {
+                    return Err(argument_contract_error("network"));
+                };
+                if !is_valid_shell_network_grant_reference_syntax(reference) {
+                    return Err(argument_contract_error("network"));
+                }
+            }
         }
         "git_diff" => validate_optional_path(arguments.get("path"), "path")?,
         "git_stage" => validate_git_stage_paths(arguments.get("paths"))?,
@@ -1455,6 +1526,9 @@ pub(crate) struct ShellInput {
     /// Wait up to 30 seconds, then return a task ID; background returns a task ID immediately.
     #[serde(default)]
     execution_mode: ExecutionMode,
+    /// Optional Shell network grant reference returned by get_project_capabilities for this project and Shell role. Omit to run offline.
+    #[serde(default)]
+    network: Option<String>,
 }
 
 #[derive(Clone, Copy, Default, JsonSchema, serde::Deserialize)]
@@ -2048,6 +2122,26 @@ impl From<ProjectRecord> for ProjectSummary {
 
 #[derive(JsonSchema, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct ShellNetworkGrantCapability {
+    /// Verified combination identifier (`host-only` = bidirectional host loopback only, 001).
+    mode: &'static str,
+    /// Monotonic positive authorization version for this grant.
+    grant_version: u64,
+    /// Exact single-call `network` argument value for this project, client, and Shell role.
+    grant: String,
+}
+
+#[derive(JsonSchema, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectShellNetworkCapabilities {
+    /// Active network grant for execute_project_shell (read-only role), or null when offline.
+    read_only: Option<ShellNetworkGrantCapability>,
+    /// Active network grant for execute_project_shell_write (workspace-write role), or null when offline.
+    workspace_write: Option<ShellNetworkGrantCapability>,
+}
+
+#[derive(JsonSchema, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct ProjectCapabilities {
     project: String,
     max_access: &'static str,
@@ -2058,10 +2152,16 @@ pub(crate) struct ProjectCapabilities {
     git_available: bool,
     shell_state: &'static str,
     runner_state: &'static str,
+    shell_network: ProjectShellNetworkCapabilities,
 }
 
 impl ProjectCapabilities {
-    fn new(context: &ProjectContext, max_access: WorkspaceMode) -> Self {
+    fn new(
+        context: &ProjectContext,
+        max_access: WorkspaceMode,
+        client: &str,
+        client_max_access: WorkspaceMode,
+    ) -> Self {
         let project = &context.record;
         let execution = context.execution();
         let runner_state = if max_access != WorkspaceMode::SandboxedExec {
@@ -2079,17 +2179,45 @@ impl ProjectCapabilities {
         } else {
             project.shell_state.as_str()
         };
+        let shell = max_access == WorkspaceMode::SandboxedExec
+            && project.shell_state == crate::project_registry::ProjectShellState::Ready
+            && matches!(runner_state, "idle" | "ready");
+        let shell_network_ready =
+            shell && execution.is_none_or(|value| value.runner.host_loopback_available());
+        let network_slot = |role: ShellNetworkRole| -> Option<ShellNetworkGrantCapability> {
+            if !shell_network_ready {
+                return None;
+            }
+            let state = project.shell_network_state(client, role);
+            let version = state.grant_version?;
+            let authorized = project
+                .authorize_shell_network(
+                    ShellNetworkAuthorizationCheck {
+                        project_id: project.project_id,
+                        client,
+                        client_max_access,
+                        role,
+                        requested_switches: state.switches,
+                        expected_grant_version: version,
+                    },
+                    VERIFIED_EXECUTION_NETWORK_COMBINATIONS,
+                )
+                .ok()?;
+            let mode = shell_network_mode_name(authorized.switches())?;
+            let grant = format_shell_network_grant_reference(&authorized)?;
+            Some(ShellNetworkGrantCapability {
+                mode,
+                grant_version: authorized.version(),
+                grant,
+            })
+        };
         Self {
             project: project.alias.clone(),
             max_access: max_access.as_str(),
             read: true,
             edit: max_access != WorkspaceMode::ReadOnly,
-            shell: max_access == WorkspaceMode::SandboxedExec
-                && project.shell_state == crate::project_registry::ProjectShellState::Ready
-                && matches!(runner_state, "idle" | "ready"),
-            git: max_access == WorkspaceMode::SandboxedExec
-                && project.shell_state == crate::project_registry::ProjectShellState::Ready
-                && matches!(runner_state, "idle" | "ready")
+            shell,
+            git: shell
                 && execution.map_or_else(
                     || crate::mxc::controlled_git_available(project),
                     |value| value.runner.native_git_available(),
@@ -2097,6 +2225,10 @@ impl ProjectCapabilities {
             git_available: project.git_available,
             shell_state: project.shell_state.as_str(),
             runner_state,
+            shell_network: ProjectShellNetworkCapabilities {
+                read_only: network_slot(ShellNetworkRole::ReadOnly),
+                workspace_write: network_slot(ShellNetworkRole::WorkspaceWrite),
+            },
         }
     }
 }
@@ -2244,6 +2376,8 @@ mod tests {
         let before = serde_json::to_value(ProjectCapabilities::new(
             &alpha,
             WorkspaceMode::SandboxedExec,
+            "local",
+            WorkspaceMode::SandboxedExec,
         ))
         .unwrap();
         assert_eq!(before["runnerState"], "idle");
@@ -2253,6 +2387,8 @@ mod tests {
         assert!(!error.contains(&fixture.temporary.to_string_lossy().to_string()));
         let after = serde_json::to_value(ProjectCapabilities::new(
             &alpha,
+            WorkspaceMode::SandboxedExec,
+            "local",
             WorkspaceMode::SandboxedExec,
         ))
         .unwrap();
@@ -2269,6 +2405,8 @@ mod tests {
             .unwrap();
         let other = serde_json::to_value(ProjectCapabilities::new(
             &beta,
+            WorkspaceMode::SandboxedExec,
+            "local",
             WorkspaceMode::SandboxedExec,
         ))
         .unwrap();
@@ -4085,5 +4223,146 @@ mod tests {
             "Text files returned in structuredContent."
         );
         assert_eq!(batch["content"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[tokio::test]
+    async fn pc5_capabilities_expose_only_authorized_client_grants_and_reject_invalid_shell_network()
+     {
+        use crate::project_registry::{ProjectRegistry, ProjectShellState};
+        use forgemcp_protocol::shell_network::{NetworkSwitches, ShellNetworkRole};
+        use std::collections::BTreeMap;
+
+        let fixture = ContractFixture::create();
+        let data_root = fixture.temporary.join("private-state");
+        let beta_root = fixture.temporary.join("beta");
+        fs::create_dir(&beta_root).unwrap();
+        fs::write(beta_root.join("hello.txt"), b"beta").unwrap();
+
+        let mut registry = ProjectRegistry::open(&data_root).unwrap();
+        let alpha_id = registry
+            .add(&fixture.root, Some("alpha"), false, &BTreeMap::new())
+            .unwrap()
+            .record
+            .project_id;
+        let beta_id = registry
+            .add(&beta_root, Some("beta"), false, &BTreeMap::new())
+            .unwrap()
+            .record
+            .project_id;
+        registry
+            .set_sandbox_state("alpha", ProjectShellState::Ready)
+            .unwrap();
+        registry
+            .set_sandbox_state("beta", ProjectShellState::Ready)
+            .unwrap();
+        registry
+            .change_client_access("alpha", "gateway", Some(WorkspaceMode::SandboxedExec))
+            .unwrap();
+        registry
+            .set_shell_network(
+                alpha_id,
+                "local",
+                ShellNetworkRole::ReadOnly,
+                NetworkSwitches::HOST_ONLY,
+                0,
+            )
+            .unwrap();
+        drop(registry);
+
+        let local_gateway = Arc::new(
+            ProjectGateway::open_for_client(&data_root, WorkspaceMode::SandboxedExec, "local")
+                .unwrap(),
+        );
+        let local_handler = ForgeMcpHandler::from_gateway_configuration(
+            &GatewayConfiguration {
+                data_root: data_root.clone(),
+                max_access: WorkspaceMode::SandboxedExec,
+                client: "local".to_owned(),
+                diagnostics: crate::diagnostics::DiagnosticConfiguration::default(),
+            },
+            local_gateway.clone(),
+        )
+        .unwrap();
+
+        let alpha_caps = contract_call(
+            &local_handler,
+            "get_project_capabilities",
+            json!({"project": "alpha"}),
+        )
+        .await;
+        assert_ne!(alpha_caps["isError"], true);
+        let ro_cap = &alpha_caps["structuredContent"]["shellNetwork"]["readOnly"];
+        assert_eq!(ro_cap["mode"], "host-only");
+        assert_eq!(ro_cap["grantVersion"], 1);
+        assert_eq!(
+            ro_cap["grant"],
+            format!("sn1:{alpha_id}:local:read-only:host-only:v1")
+        );
+        assert!(alpha_caps["structuredContent"]["shellNetwork"]["workspaceWrite"].is_null());
+
+        let beta_caps = contract_call(
+            &local_handler,
+            "get_project_capabilities",
+            json!({"project": "beta"}),
+        )
+        .await;
+        assert!(beta_caps["structuredContent"]["shellNetwork"]["readOnly"].is_null());
+        assert!(beta_caps["structuredContent"]["shellNetwork"]["workspaceWrite"].is_null());
+
+        // Malformed network values fail fast with INVALID_PARAMS without leaking host paths.
+        let temp_path = fixture.temporary.to_string_lossy().to_string();
+        for bad in [
+            json!(""),
+            json!("host-only"),
+            json!("001"),
+            json!("custom"),
+            json!("internet-only"),
+            json!(format!("sn1:{alpha_id}:local:read-only:internet-only:v1")),
+            json!(format!("sn1:{alpha_id}:local:read-only:host-only:v0")),
+            json!({"mode": "host-only", "grantVersion": 1}),
+            json!(true),
+        ] {
+            let err = local_handler
+                .execute_workspace_tool(
+                    "execute_project_shell",
+                    json!({
+                        "project": "alpha",
+                        "command": "Write-Output hi",
+                        "network": bad
+                    }),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+            assert!(!err.message.contains(&temp_path));
+        }
+        let _ = beta_id;
+        local_gateway.close().await.unwrap();
+
+        // Client "gateway" sees null shellNetwork (local's grant is isolated).
+        let remote_gateway = Arc::new(
+            ProjectGateway::open_for_client(&data_root, WorkspaceMode::SandboxedExec, "gateway")
+                .unwrap(),
+        );
+        let remote_handler = ForgeMcpHandler::from_gateway_configuration(
+            &GatewayConfiguration {
+                data_root: data_root.clone(),
+                max_access: WorkspaceMode::SandboxedExec,
+                client: "gateway".to_owned(),
+                diagnostics: crate::diagnostics::DiagnosticConfiguration::default(),
+            },
+            remote_gateway.clone(),
+        )
+        .unwrap();
+        let gw_caps = contract_call(
+            &remote_handler,
+            "get_project_capabilities",
+            json!({"project": "alpha"}),
+        )
+        .await;
+        assert!(gw_caps["structuredContent"]["shellNetwork"]["readOnly"].is_null());
+        assert!(gw_caps["structuredContent"]["shellNetwork"]["workspaceWrite"].is_null());
+        remote_gateway.close().await.unwrap();
     }
 }

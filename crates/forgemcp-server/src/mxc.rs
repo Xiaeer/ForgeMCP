@@ -190,16 +190,22 @@ pub async fn doctor() -> Result<()> {
     fs::create_dir(&root)?;
     let result = check_temporary_project(&root).await;
     let cleanup = fs::remove_dir_all(&root);
-    result?;
+    let host_loopback = result?;
     cleanup?;
     println!(
         "{}",
-        serde_json::json!({"ready":true,"version":env!("CARGO_PKG_VERSION"),"backend":"mxc-process-v1","network":"none"})
+        serde_json::json!({
+            "ready": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "backend": "mxc-process-v1",
+            "network": "none",
+            "shellNetworkHostLoopback": host_loopback
+        })
     );
     Ok(())
 }
 
-async fn check_temporary_project(root: &Path) -> Result<()> {
+async fn check_temporary_project(root: &Path) -> Result<bool> {
     let project = root.join("project");
     fs::create_dir(&project)?;
     let registry_dir = root.join("registry");
@@ -220,11 +226,10 @@ fn open_runner(data_root: &Path, record: &ProjectRecord) -> Result<MxcRunner> {
     Ok(runner)
 }
 
-async fn check_runner(data_root: &Path, record: &ProjectRecord) -> Result<()> {
-    open_runner(data_root, record)?
-        .verify_available(CancellationToken::new())
-        .await?;
-    Ok(())
+async fn check_runner(data_root: &Path, record: &ProjectRecord) -> Result<bool> {
+    let runner = open_runner(data_root, record)?;
+    runner.verify_available(CancellationToken::new()).await?;
+    Ok(runner.host_loopback_available())
 }
 
 // One read-only query, even with thousands of programs. Never interpolate
@@ -381,27 +386,16 @@ pub(crate) async fn check_tools(
     Ok(())
 }
 
-/// The registry is exclusively locked for this transaction. Take a lease too:
-/// no grant may change under a running project. Persist Pending *first* so a
-/// crash or failed check cannot leave an unchecked project ready to execute.
 pub(crate) async fn change_shell(
     registry: &mut ProjectRegistry,
     alias: &str,
     enable: bool,
 ) -> Result<ProjectRecord> {
-    let project = registry.find(alias)?;
-    let _lease = registry.lease_for_update(project.project_id)?;
-    if !enable {
-        return registry.set_sandbox_state(alias, ProjectShellState::Disabled);
+    if enable {
+        return registry.verify_sandbox(alias, check_runner).await;
     }
-    let pending = registry.set_sandbox_state(alias, ProjectShellState::Pending)?;
-    if let Err(error) = check_runner(registry.data_root(), &pending).await {
-        registry.set_sandbox_state(alias, ProjectShellState::Quarantined)?;
-        return Err(
-            error.context("Shell verification failed. Project registered for file tools only.")
-        );
-    }
-    registry.set_sandbox_state(alias, ProjectShellState::Ready)
+    let _lease = registry.lease_for_update(registry.find(alias)?.project_id)?;
+    registry.set_sandbox_state(alias, ProjectShellState::Disabled)
 }
 
 #[cfg(test)]

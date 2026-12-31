@@ -177,6 +177,14 @@ impl ProjectGateway {
         })
     }
 
+    pub(crate) fn client(&self) -> &str {
+        &self.client
+    }
+
+    pub(crate) fn max_access(&self) -> WorkspaceMode {
+        self.max_access
+    }
+
     pub(crate) fn list_projects(&self) -> Result<(u64, Vec<ProjectRecord>), &'static str> {
         let mut state = self.lock_state()?;
         if state.closed {

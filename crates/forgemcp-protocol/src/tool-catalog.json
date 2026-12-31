@@ -664,7 +664,7 @@
     },
     "execute_project_shell": {
       "title": "Execute read-only isolated project shell",
-      "description": "Run one PowerShell command in the selected project's read-only Microsoft MXC role with private scratch, bounded output, and process-tree cleanup on cancellation or forced termination. Wait mode returns the command result if it finishes within 30 seconds; otherwise it returns a cancellable task ID without restarting the command. Background mode returns a task ID immediately. Poll get_project_task_status for the final output; timeoutSeconds still limits command execution, independently of the wait window. Shell networking is disabled.",
+      "description": "Run one PowerShell command in the selected project's read-only Microsoft MXC role with private scratch, bounded output, and process-tree cleanup on cancellation or forced termination. Wait mode returns the command result if it finishes within 30 seconds; otherwise it returns a cancellable task ID without restarting the command. Background mode returns a task ID immediately. Poll get_project_task_status for the final output; timeoutSeconds still limits command execution, independently of the wait window. Shell networking is disabled by default; pass the exact network grant reference from get_project_capabilities for this project and read-only role to request locally authorized host-loopback networking (host-only) for this call.",
       "inputSchema": {
         "$defs": {
           "0": {
@@ -694,6 +694,17 @@
             "enum": [
               "wait",
               "background"
+            ]
+          },
+          "network": {
+            "default": null,
+            "description": "Optional Shell network grant reference returned by get_project_capabilities for this project and Shell role. Omit to run offline.",
+            "maxLength": 160,
+            "minLength": 1,
+            "pattern": "^sn1:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[a-z][a-z0-9-]{0,39}:(read-only|workspace-write):host-only:v[1-9][0-9]*$",
+            "type": [
+              "string",
+              "null"
             ]
           },
           "timeoutSeconds": {
@@ -970,7 +981,7 @@
     },
     "execute_project_shell_write": {
       "title": "Execute writable isolated project shell",
-      "description": "Run one PowerShell command in the selected project's workspace-write Microsoft MXC role. The command can modify the worktree but cannot write registered Git metadata, and it does not provide file-history rollback. Wait mode returns the command result if it finishes within 30 seconds; otherwise it returns a cancellable task ID without restarting the command. Background mode returns a task ID immediately. Poll get_project_task_status for the final output; timeoutSeconds still limits command execution, independently of the wait window. Shell networking is disabled.",
+      "description": "Run one PowerShell command in the selected project's workspace-write Microsoft MXC role. The command can modify the worktree but cannot write registered Git metadata, and it does not provide file-history rollback. Wait mode returns the command result if it finishes within 30 seconds; otherwise it returns a cancellable task ID without restarting the command. Background mode returns a task ID immediately. Poll get_project_task_status for the final output; timeoutSeconds still limits command execution, independently of the wait window. Shell networking is disabled by default; pass the exact network grant reference from get_project_capabilities for this project and workspace-write role to request locally authorized host-loopback networking (host-only) for this call.",
       "inputSchema": {
         "$defs": {
           "0": {
@@ -1000,6 +1011,17 @@
             "enum": [
               "wait",
               "background"
+            ]
+          },
+          "network": {
+            "default": null,
+            "description": "Optional Shell network grant reference returned by get_project_capabilities for this project and Shell role. Omit to run offline.",
+            "maxLength": 160,
+            "minLength": 1,
+            "pattern": "^sn1:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[a-z][a-z0-9-]{0,39}:(read-only|workspace-write):host-only:v[1-9][0-9]*$",
+            "type": [
+              "string",
+              "null"
             ]
           },
           "timeoutSeconds": {
@@ -1276,7 +1298,7 @@
     },
     "get_project_capabilities": {
       "title": "Get project capabilities",
-      "description": "Return the effective read, edit, Shell, and Git capabilities for one registered project alias without exposing its host path.",
+      "description": "Return the effective read, edit, Shell, Shell network grant references, and Git capabilities for one registered project alias without exposing its host path.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -1293,6 +1315,61 @@
         "type": "object"
       },
       "outputSchema": {
+        "$defs": {
+          "0": {
+            "additionalProperties": false,
+            "properties": {
+              "readOnly": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/1"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Active network grant for execute_project_shell (read-only role), or null when offline."
+              },
+              "workspaceWrite": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/1"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Active network grant for execute_project_shell_write (workspace-write role), or null when offline."
+              }
+            },
+            "type": "object"
+          },
+          "1": {
+            "additionalProperties": false,
+            "properties": {
+              "grant": {
+                "description": "Exact single-call `network` argument value for this project, client, and Shell role.",
+                "type": "string"
+              },
+              "grantVersion": {
+                "description": "Monotonic positive authorization version for this grant.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "mode": {
+                "description": "Verified combination identifier (`host-only` = bidirectional host loopback only, 001).",
+                "type": "string"
+              }
+            },
+            "required": [
+              "mode",
+              "grantVersion",
+              "grant"
+            ],
+            "type": "object"
+          }
+        },
         "additionalProperties": false,
         "properties": {
           "edit": {
@@ -1319,6 +1396,9 @@
           "shell": {
             "type": "boolean"
           },
+          "shellNetwork": {
+            "$ref": "#/$defs/0"
+          },
           "shellState": {
             "type": "string"
           }
@@ -1332,7 +1412,8 @@
           "git",
           "gitAvailable",
           "shellState",
-          "runnerState"
+          "runnerState",
+          "shellNetwork"
         ],
         "type": "object"
       },

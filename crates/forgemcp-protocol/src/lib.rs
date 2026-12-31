@@ -94,7 +94,20 @@ mod tests {
         for name in ["execute_project_shell", "execute_project_shell_write"] {
             let schema = &catalog.tools[name].input_schema;
             assert_eq!(schema["additionalProperties"], false, "{name}");
-            assert!(schema["properties"].get("network").is_none(), "{name}");
+            let required = schema["required"].as_array().expect("required fields");
+            assert!(
+                !required.iter().any(|field| field == "network"),
+                "{name} must keep network optional so omission stays offline"
+            );
+            let network = schema["properties"]
+                .get("network")
+                .expect("PC5 optional Shell network grant reference");
+            assert_eq!(network["type"], serde_json::json!(["string", "null"]));
+            let pattern = network["pattern"]
+                .as_str()
+                .expect("network reference must be pattern-constrained");
+            assert!(pattern.starts_with("^sn1:"));
+            assert!(pattern.contains(":host-only:v[1-9][0-9]*$"));
             let mode = &schema["properties"]["executionMode"];
             assert_eq!(mode["default"], "wait", "{name}");
             assert_eq!(mode["enum"], serde_json::json!(["wait", "background"]));

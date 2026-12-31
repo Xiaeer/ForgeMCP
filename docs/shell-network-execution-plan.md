@@ -2,7 +2,7 @@
 
 **当前只推进本地回环（`001`，仅访问本机）。** 默认保持禁网（`000`）。仅访问互联网、本机与互联网、局域网通信和自定义组合暂缓开发。保留[三开关模型](shell-network-design.md#预设与自定义)及八组对照测试。精细过滤和代理模式均无开发计划。
 
-`001` 只请求 MXC 的宿主回环开关 H。实测可通过回环地址和本机网卡地址双向通信。两轮外部采样中，独立局域网对端未收到容器发出的标记，公网出站和 DNS 仍需受控对端核对，公网入站、局域网入站和 IPv6 仍待补验。PC3（本机授权与存储）及 PC4（版本化单次内部隔离策略与真实 MXC 验收）均已通过。正式 MCP Shell 仍禁网，尚未开放联网 CLI、MCP 参数或面板开关（留待 PC5）。
+`001` 只请求 MXC 的宿主回环开关 H。实测可通过回环地址和本机网卡地址双向通信。两轮外部采样中，独立局域网对端未收到容器发出的标记，公网出站和 DNS 仍需受控对端核对，公网入站、局域网入站和 IPv6 仍待补验。PC3（本机授权与存储）、PC4（版本化单次内部隔离策略）与 PC5（MCP 单次调用引用、能力查询、本机 CLI 与桌面面板管理界面）均已完成真机验收。正式 MCP Shell 默认仍禁网（`000`），下一步进入 PC6 联合验收与交付。
 
 ## 进度表
 
@@ -12,8 +12,8 @@
 | PC2 原生能力验证 | PC1 | `000`/`001` 本机与出站已采样，外部隔离与 DNS 待补验 | 用独立测试程序验证 `000`/`001` 的回环、本机网卡、局域网对端、公网出站与 DNS |
 | PC3 本机授权 | PC1、PC2 本机采样 | 离线已验收 | 只处理禁网和仅访问本机，按项目、客户端、Shell 角色管理授权版本 |
 | PC4 单次隔离策略 | PC2 对应组合、PC3 | 真机已验收 | 版本化内部单次请求、准入与启动前二次复核、文件/工具/`.git`/并发/清理边界 |
-| PC5 调用与管理 | PC4 | 下一步 | 本机确认及撤销、两种 Shell、任务、兼容和拒绝测试 |
-| PC6 联合验收 | PC5 | 待开始 | 按组合决定是否交付，更新用户可见文档 |
+| PC5 调用与管理 | PC4 | 真机已验收 | 本机确认及撤销、两种 Shell 单次引用、任务、兼容和拒绝测试 |
+| PC6 联合验收 | PC5 | 下一步 | 按组合决定是否交付，更新用户可见文档 |
 
 PC1 仅验证离线模型和现有禁网请求。PC2 起按组合记录“已验证 / 待补验 / 不支持”，只有同一后端上具备完整证据的组合能进入后续开放流程。没有可交付的联网组合时维持 `000`。
 
@@ -42,7 +42,7 @@ PC1 仅验证离线模型和现有禁网请求。PC2 起按组合记录“已验
 
 ### 网络验收矩阵
 
-按 E、I、H 顺序记录。每一行都要检查全部方向。“宿主双向”指容器连接宿主服务和宿主连接容器监听服务。公网入站不在任何授权中。下表是测试目标，当前仅 `000` 用于正式请求。
+按 E、I、H 顺序记录。每一行都要检查全部方向。“宿主双向”指容器连接宿主服务和宿主连接容器监听服务。公网入站不在任何授权中。下表列出各组合的测试目标。正式请求默认使用 `000`，符合授权条件的 Shell 可单次使用 `001`。
 
 | EIH | 应允许的通信 | 应拒绝的通信（各行另查公网入站） | 回环与本机网卡结果相同（每个地址的单向次数） |
 | --- | --- | --- | --- |
@@ -154,3 +154,13 @@ PC1 仅验证离线模型和现有禁网请求。PC2 起按组合记录“已验
   8. 直接向真实辅助程序发送 8 组非法/越权线协议帧（向 `verify`/`git-status` 注入 `shellNetworkV1`、未知 `network`/`shellNetworkV2` 字段、`internet-only`、角色错配、`grantVersion=0`、顶层 `network`）及向 `MxcRunner::open` 传非 `none` 配置均被拒绝。
 - 同步复跑并全部通过现有正式路径回归：`build-desktop.ps1 -TestOnly -TestPanel`（含路径重映射 release 构建、PE/CRT、全部 WPF 面板/托盘/绑定与 MXC doctor）、`test-mxc-source-local.ps1`（`-WithRust -RepositoryCheck`、`-PanelScratch`、`-ProjectBindings`、`-MultiEnvironment`、`-CustomScriptModes`）、`adapters/remote/test-remote-local.ps1 -WithMxc`，以及工作区全部 Rust 检查（415 项通过，0 失败，0 忽略，含全部硬链接测试）、`generate-tool-catalog` 无差异、脚本解析、架构与 Tunnel/客户端更新检查。
 - 正式 MCP Shell 工具契约（`tool-catalog.json`）、CLI 与桌面面板尚未开放联网参数或开关；下一步进入 PC5。
+
+### 2026-12-31 · PC5 · 真机验收
+
+- **本机管理 CLI 与健康探测**：在[项目登记](../crates/forgemcp-server/src/project_registry.rs)新增 `forgemcp project network <alias> <client> <read-only|workspace-write> <none|host-only> --expected-version <version> --project-id <uuid>`，仅支持 `none`（`000`）和 `host-only`（`001`），强制校验项目 UUID 与 CAS 授权版本；`project list --json` 补充 `shellNetwork` 摘要；[forgemcp doctor](../crates/forgemcp-server/src/mxc.rs) 保持 `network=none` 并补充 `shellNetworkHostLoopback` 探测结果。
+- **MCP 单次引用与工具契约**：在 [handler.rs](../crates/forgemcp-server/src/handler.rs) 与 [contract.rs](../crates/forgemcp-server/src/contract.rs) 确定单次引用格式 `sn1:<project_uuid>:<client>:<role>:host-only:v<grant_version>`，仅由 `get_project_capabilities` 的 `shellNetwork`（`readOnly` / `workspaceWrite`）在当前连接有效授权且 Shell 就绪时返回；`execute_project_shell` 与 `execute_project_shell_write` 新增可选 `network` 参数，省略保持禁网，`wait` 与 `background` 共享同一快照并在入队及启动前二次复核；重新生成并审查 [tool-catalog.json](../crates/forgemcp-protocol/src/tool-catalog.json)，严格保持 9 / 19 / 28 个工具且无原始开关、规则或代理字段。
+- **桌面面板管理界面**：新增 [ShellNetwork.cs](../desktop/windows/ShellNetwork.cs) 并在 [Panel.xaml](../desktop/windows/Panel.xaml)、[App.cs](../desktop/windows/App.cs)、[Commands.cs](../desktop/windows/Commands.cs) 接入项目管理页「网络权限」折叠卡片。首期仅提供“禁止网络访问”与“仅访问本机”；开启前弹窗明确披露宿主双向通信、本机网卡 IPv4 地址、本机代理转发及角色风险，取消/关闭不改变授权；`doctor` 未通过宿主回环探测时自动禁用“仅访问本机”并说明原因，同时保留已有授权的降级撤销能力。
+- **真机与全量验收**：
+  - [Smoke.cs](../desktop/windows/Smoke.cs) 新增 `TestSavedShellNetwork`，随 `build-desktop.ps1 -TestOnly -TestPanel` 在真实 WPF、Core 与 MXC 下验证：仅两项选项、风险披露、取消/关闭不变、角色隔离持久化与重启重载、重新验证成功保留授权和版本、CAS 版本冲突报错刷新、未通过后端门禁时禁用授权但允许降级撤销、真实活动 `001` 后台任务阻断撤权 → 取消任务 → 撤权成功、旧记录无 `shellNetwork` 字段安全降级及项目移除清理。
+  - 新增 [test-mxc-pc5-local.ps1](../scripts/windows/acceptance/test-mxc-pc5-local.ps1)，用临时 release 副本运行独立 `forgemcp.exe serve` stdio 会话，在真实 MXC 中通过 `doctor` 探测、28 工具面、旧调用默认禁网、重新验证成功后沿用双角色授权、`001` 读写 `wait` 和只读 `background` 的 TCP/UDP 回显、跨角色/跨项目/跨客户端/陈旧版本/非法格式拒绝与零副作用、超时/取消、活动任务阻断撤权与恢复。另用缺少辅助程序的副本验证重验失败后撤销剩余授权，恢复 Shell 后仍须重新授权。
+  - 工作区全量 Rust 测试（420 项通过，0 失败，0 忽略，含全部硬链接测试与新增 5 项 `pc5_` 单测/独立 stdio 集成测试）、格式化、全目标检查、Clippy `-D warnings`、`generate-tool-catalog` 无差异、原有 MXC 回归（`-WithRust -RepositoryCheck`）、`adapters/remote/test-remote-local.ps1 -WithMxc`、架构、Tunnel 与客户端更新检查均通过。Tunnel 和 Remote 保持仅调用稳定 Core 入口，未做耦合修改。下一步进入 PC6 联合验收。

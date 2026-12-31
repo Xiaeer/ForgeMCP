@@ -40,7 +40,12 @@ namespace ForgeDesktop
         public bool autoUserTools { get; set; }
         public string toolEnvironment { get; set; }
         public Dictionary<string,string> clientAccess { get; set; }
+        public ShellNetworkStateInfo shellNetwork { get; set; }
         public bool gitAvailable { get; set; }
+        public int ActiveShellNetworkGrantCount
+        {
+            get { return shellNetwork == null || shellNetwork.grants == null ? 0 : shellNetwork.grants.Length; }
+        }
         public bool Enabled { get { return shellState == "ready"; } }
         public bool Disabled { get { return shellState == "disabled"; } }
         public string AccessSummary
@@ -112,6 +117,8 @@ namespace ForgeDesktop
         private Project[] projects = new Project[0];
         private Project selected;
         private bool shellReady;
+        private bool hostLoopbackReady;
+        private string hostLoopbackReason;
         private bool checking;
         private bool busy;
         private bool cloudEditing;
@@ -469,6 +476,7 @@ namespace ForgeDesktop
             BindTools();
             BindRemote();
             BindConnectionAccess();
+            BindShellNetwork();
             ClickAsync("PickClient", PickClient);
             ClickAsync("GetClient", () => GetPackage(false, null));
             ClickAsync("DownloadPS", () => GetPackage(true, null));
@@ -589,6 +597,7 @@ namespace ForgeDesktop
             Show("BuildFooter",false);
             Show("Shade",false);
             Find<Grid>("Workspace").IsEnabled = !busy;
+            shellNetworkExpandedProjectId = null;
             selected = null;
         }
 
@@ -601,7 +610,7 @@ namespace ForgeDesktop
             shell.IsEnabled = shellReady;
             shell.IsChecked = false;
             Text("AllowHint", shellReady ?
-                "命令禁网，写入不加入文件历史。自动只读访问已识别的 PATH 程序目录，可按项目关闭或排除。" :
+                "命令默认禁网，写入不加入文件历史。自动只读访问已识别的 PATH 程序目录，可按项目关闭或排除。" :
                 "环境检测尚未通过。你可以先添加项目，稍后在项目管理中启用命令。");
             SelectFolder();
         }
@@ -672,12 +681,15 @@ namespace ForgeDesktop
                 "粘贴到对话中检查权限。有执行权限时会运行一条只读命令。" :
                 "粘贴到对话中，检查当前连接对本项目的实际权限。");
             string hint = project.Enabled ?
-                "命令可写项目文件，已禁网。" :
+                (project.ActiveShellNetworkGrantCount > 0 ?
+                    "命令可写项目文件，默认禁网；当前有 " + project.ActiveShellNetworkGrantCount + " 项仅本机网络授权。" :
+                    "命令可写项目文件，默认禁网。") :
                 project.Disabled ? "所有连接均无法运行命令。文件权限仍按上方设置执行。" :
                 "上次验证未通过。请重新验证此项目的隔离环境。";
             if (project.Enabled)
                 hint += project.gitAvailable ? "已检测到 Git 元数据。" : "未检测到独立 .git 目录。";
             Text("GitNotice",hint);
+            DisplayShellNetwork(project);
             Button("ChangeShell").Content = project.Disabled ? "启用 Shell" : "停用 Shell";
             Show("VerifyShell",!project.Disabled);
             Text("ToolLabel", !String.IsNullOrEmpty(project.toolEnvironment) ?
@@ -1010,13 +1022,20 @@ namespace ForgeDesktop
             {
                 await Task.Run(() => install.CheckPackage(false));
                 coreOk = true;
-                await Task.Run(() => Commands.Run(install.Core, "doctor"));
+                string doctorText = await Task.Run(() => Commands.Run(install.Core, "doctor"));
                 shellReady = true;
+                DoctorReport report = null;
+                try { report = json.Deserialize<DoctorReport>(doctorText); } catch { }
+                hostLoopbackReady = report != null && report.shellNetworkHostLoopback;
+                hostLoopbackReason = hostLoopbackReady ? null :
+                    "当前运行环境的 MXC 宿主回环探测未通过，已禁用「仅访问本机」（仍可撤销已有授权）。";
             }
             catch (Exception error)
             {
                 failure = error.Message;
                 shellReady = false;
+                hostLoopbackReady = false;
+                hostLoopbackReason = "运行环境检测未通过，无法确认 MXC 宿主回环支持，已禁用「仅访问本机」。";
             }
             finally
             {
@@ -1029,9 +1048,11 @@ namespace ForgeDesktop
                     var allow = Find<CheckBox>("AllowShell");
                     allow.IsEnabled = shellReady;
                     if (!shellReady) allow.IsChecked = false;
-                    Text("AllowHint", shellReady ? "命令禁网，写入不加入文件历史。自动只读访问已识别的 PATH 程序目录，可按项目关闭或排除。" :
+                    Text("AllowHint", shellReady ? "命令默认禁网，写入不加入文件历史。自动只读访问已识别的 PATH 程序目录，可按项目关闭或排除。" :
                         "环境检测未通过。可以先添加项目，稍后再启用命令。");
                 }
+                if (Visible("Shade") && Visible("ManageSheet") && selected != null)
+                    DisplayShellNetwork(selected);
             }
         }
 
@@ -1054,7 +1075,7 @@ namespace ForgeDesktop
                     Result=coreOk?"校验通过":"需要修复", Color=coreOk?good:bad, Tint=coreOk?goodTint:badTint,
                     Border=coreOk?goodBorder:badBorder, IconBg=coreOk?"#F4F2EC":badTint,
                     IconBorder=coreOk?"#DDD9D0":badBorder, IconColor=coreOk?"#2E3542":bad, Divider=rowDivider},
-                new {Icon="\uEA18", Name="Microsoft MXC", Detail=ready?"已在隔离环境运行 PowerShell，命令网络已禁用。":"请检查系统版本和下方诊断。文件工具可独立使用。",
+                new {Icon="\uEA18", Name="Microsoft MXC", Detail=ready?(hostLoopbackReady?"已在隔离环境运行 PowerShell，默认禁网；宿主回环（001）探测通过。":"已在隔离环境运行 PowerShell，命令网络已禁用；宿主回环（001）不可用。"):"请检查系统版本和下方诊断。文件工具可独立使用。",
                     Result=ready?"启动成功":"不可用", Color=ready?good:bad, Tint=ready?goodTint:badTint,
                     Border=ready?goodBorder:badBorder, IconBg=ready?"#F4F2EC":badTint,
                     IconBorder=ready?"#DDD9D0":badBorder, IconColor=ready?"#2E3542":bad, Divider=rowDivider},

@@ -1318,6 +1318,251 @@ namespace ForgeDesktop
             Console.WriteLine("PASS stale WPF authorization rejected on project re-registration and drawer closed");
         }
 
+        private ShellNetworkRow NetworkRow(string profile, string role)
+        {
+            return Find<ItemsControl>("ShellNetworkRows").Items.Cast<ShellNetworkRow>()
+                .Single(r => r.Profile == profile && r.Role == role);
+        }
+
+        private ComboBox NetworkPicker(int index)
+        {
+            var rows = Find<ItemsControl>("ShellNetworkRows");
+            var picker = FirstVisual<ComboBox>(rows.ItemContainerGenerator.ContainerFromIndex(index));
+            Check(picker != null && picker.DataContext == rows.Items[index] &&
+                picker.SelectedIndex == ((ShellNetworkRow)rows.Items[index]).Level,
+                "display actual Shell network grant");
+            return picker;
+        }
+
+        private async Task ChangeShellNetworkInView(Action change, string response, bool expectError = false)
+        {
+            int before = accessDialogs;
+            accessDialogChoice = response;
+            try
+            {
+                change();
+                var limit = System.Diagnostics.Stopwatch.StartNew();
+                while ((busy || before == accessDialogs) && limit.Elapsed < TimeSpan.FromSeconds(20))
+                    await Task.Delay(15);
+                Check(!busy && before + 1 == accessDialogs, "one confirmation for each Shell network change");
+                string err = Find<TextBlock>("SheetError").Text;
+                if (expectError) Check(err.Length > 0, "expected Shell network save failure message");
+                else Check(err.Length == 0, "unexpected Shell network error: " + err);
+            }
+            finally { accessDialogChoice = "Cancel"; }
+        }
+
+        private async Task TestSavedShellNetwork(Installation paths, string lab)
+        {
+            Check(hostLoopbackReady, "MXC doctor must report host-loopback support on this Windows host");
+            var view = (FrameworkElement)window.Content;
+            view.Measure(new Size(window.Width, window.Height - 34));
+            view.Arrange(new Rect(0, 0, window.Width, window.Height - 34));
+            view.UpdateLayout();
+
+            // Collapsed by default so ManageSheet stays compact; open explicitly.
+            Check(!Visible("ShellNetworkCard"), "Shell network card collapsed by default");
+            Button("ToggleShellNetwork").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+            view.UpdateLayout();
+            Check(Visible("ShellNetworkCard") && Find<ItemsControl>("ShellNetworkRows").Items.Count == 2,
+                "local read-only and workspace-write rows visible");
+
+            var roRow = NetworkRow("local", "read-only");
+            var wwRow = NetworkRow("local", "workspace-write");
+            Check(roRow.Choices.Length == 2 && roRow.Choices[0] == "禁止网络访问" && roRow.Choices[1] == "仅访问本机" &&
+                roRow.Level == 0 && wwRow.Level == 0,
+                "only default-deny and host-only choices exist, defaulting to offline");
+
+            // Verify risk disclosure in confirmation dialog (bidirectional host loopback, NIC IPv4, local proxy forwarding).
+            var grantDialog = ShellNetworkDialog(roRow, 1);
+            string grantDesc = ((TextBlock)grantDialog.FindName("Description")).Text;
+            Check(grantDesc.Contains("宿主双向通信") && grantDesc.Contains("本机网卡地址") &&
+                grantDesc.Contains("本机代理转发") && ((Button)grantDialog.FindName("Cancel")).IsDefault,
+                "grant confirmation explains bidirectional host loopback, NIC IPv4 and local proxy risks");
+
+            // Cancel and Dismiss never change saved authorization.
+            await ChangeShellNetworkInView(() => NetworkPicker(0).SetCurrentValue(ComboBox.SelectedIndexProperty, 1), "Cancel");
+            view.UpdateLayout();
+            Check(NetworkPicker(0).SelectedIndex == 0 && selected.ActiveShellNetworkGrantCount == 0,
+                "cancel preserves offline Shell network state");
+            await ChangeShellNetworkInView(() => NetworkPicker(0).SetCurrentValue(ComboBox.SelectedIndexProperty, 1), "Dismiss");
+            view.UpdateLayout();
+            Check(NetworkPicker(0).SelectedIndex == 0 && selected.ActiveShellNetworkGrantCount == 0,
+                "dismiss preserves offline Shell network state");
+
+            // Confirm read-only 001 grant; workspace-write stays offline (role isolation) and persists across restart.
+            await ChangeShellNetworkInView(() => NetworkPicker(0).SetCurrentValue(ComboBox.SelectedIndexProperty, 1), "Accept");
+            view.UpdateLayout();
+            Check(Visible("ShellNetworkSaved") && NetworkPicker(0).SelectedIndex == 1 && NetworkPicker(1).SelectedIndex == 0 &&
+                selected.ActiveShellNetworkGrantCount == 1 && selected.shellNetwork.version == 1,
+                "confirmed read-only 001 grant saved independently of workspace-write");
+
+            var restarted = new AppWindow(paths, false);
+            await restarted.ReadProjects();
+            var reloaded = restarted.projects.Single(p => p.projectId == selected.projectId);
+            Check(reloaded.shellNetwork != null && reloaded.shellNetwork.version == 1 &&
+                reloaded.ActiveShellNetworkGrantCount == 1 &&
+                reloaded.shellNetwork.grants[0].role == "read-only" &&
+                reloaded.shellNetwork.grants[0].mode == "host-only",
+                "restarted panel reloads saved Shell network grant");
+
+            // Save failure (stale CAS version conflict) displays error and refreshes to actual saved state.
+            Commands.Execute(paths, "network", selected.alias, "local", "workspace-write", "host-only",
+                "--expected-version", "1", "--project-id", selected.projectId);
+            await ChangeShellNetworkInView(() => NetworkPicker(0).SetCurrentValue(ComboBox.SelectedIndexProperty, 0),
+                "Accept", expectError: true);
+            view.UpdateLayout();
+            Check(Find<TextBlock>("SheetError").Text.Contains("版本已变化") &&
+                selected.shellNetwork.version == 2 && selected.ActiveShellNetworkGrantCount == 2 &&
+                NetworkPicker(0).SelectedIndex == 1 && NetworkPicker(1).SelectedIndex == 1,
+                "stale version save failure preserves grants and refreshes UI");
+            Text("SheetError", "");
+
+            await ToggleShell(true);
+            view.UpdateLayout();
+            Check(selected.Enabled && selected.shellNetwork.version == 2 &&
+                selected.ActiveShellNetworkGrantCount == 2 &&
+                NetworkPicker(0).SelectedIndex == 1 && NetworkPicker(1).SelectedIndex == 1 &&
+                String.IsNullOrEmpty(Find<TextBlock>("SheetError").Text),
+                "successful Shell recheck preserves both roles and the network policy version");
+
+            // Revoke workspace-write back to 000 cleanly (version 2 -> 3).
+            await ChangeShellNetworkInView(() => NetworkPicker(1).SetCurrentValue(ComboBox.SelectedIndexProperty, 0), "Accept");
+            view.UpdateLayout();
+            Check(selected.shellNetwork.version == 3 && selected.ActiveShellNetworkGrantCount == 1 &&
+                NetworkPicker(0).SelectedIndex == 1 && NetworkPicker(1).SelectedIndex == 0,
+                "independent workspace-write revocation keeps read-only grant");
+
+            // Unverified backend disables enabling 001 with visible reason, while still allowing compatible downgrade (revoke).
+            bool savedReady = hostLoopbackReady;
+            string savedReason = hostLoopbackReason;
+            hostLoopbackReady = false;
+            hostLoopbackReason = "当前系统未通过宿主回环验证，已禁用仅访问本机。";
+            DisplayShellNetwork(selected);
+            view.UpdateLayout();
+            Check(Visible("ShellNetworkNotice") && Find<TextBlock>("ShellNetworkNoticeText").Text.Contains("未通过宿主回环验证") &&
+                !NetworkPicker(1).IsEnabled && NetworkPicker(0).IsEnabled,
+                "unverified backend disables enabling 001 while keeping revoke enabled");
+            hostLoopbackReady = savedReady;
+            hostLoopbackReason = savedReason;
+            DisplayShellNetwork(selected);
+            view.UpdateLayout();
+
+            // Active real MXC background Shell task blocks panel revocation; cancelling the task lets revocation succeed.
+            var coreInfo = Commands.StartInfo(paths.Core, "serve", "--data-root", paths.Data, "--client", "local", "--max-access", "sandboxed-exec");
+            using (var core = System.Diagnostics.Process.Start(coreInfo))
+            {
+                Check(core != null, "start Core stdio for active-task revocation check");
+                try
+                {
+                    Func<int, string, object, Dictionary<string, object>> callMcp = (id, method, arguments) => {
+                        var envelope = new Dictionary<string, object> {
+                            { "jsonrpc", "2.0" },
+                            { "id", id },
+                            { "method", "tools/call" },
+                            { "params", new Dictionary<string, object> {
+                                { "name", method },
+                                { "arguments", arguments },
+                                { "_meta", new Dictionary<string, object> {
+                                    { "io.modelcontextprotocol/protocolVersion", "2026-07-28" },
+                                    { "io.modelcontextprotocol/clientCapabilities", new Dictionary<string, object>() },
+                                    { "io.modelcontextprotocol/clientInfo", new Dictionary<string, object> { { "name", "panel-smoke" }, { "version", "1.0.0" } } }
+                                } }
+                            } }
+                        };
+                        core.StandardInput.WriteLine(json.Serialize(envelope));
+                        core.StandardInput.Flush();
+                        var line = core.StandardOutput.ReadLineAsync();
+                        Check(line.Wait(20000) && !String.IsNullOrEmpty(line.Result), "MCP stdio reply for " + method);
+                        return json.Deserialize<Dictionary<string, object>>(line.Result);
+                    };
+
+                    var capsReply = callMcp(1, "get_project_capabilities", new Dictionary<string, object> { { "project", selected.alias } });
+                    var capsResult = (Dictionary<string, object>)capsReply["result"];
+                    var capsContent = (Dictionary<string, object>)capsResult["structuredContent"];
+                    var netCaps = (Dictionary<string, object>)capsContent["shellNetwork"];
+                    var roCap = (Dictionary<string, object>)netCaps["readOnly"];
+                    string grantRef = (string)roCap["grant"];
+                    Check(grantRef.StartsWith("sn1:") && grantRef.EndsWith(":local:read-only:host-only:v1") && netCaps["workspaceWrite"] == null,
+                        "MCP capabilities expose exact read-only grant reference");
+
+                    var startReply = callMcp(2, "execute_project_shell", new Dictionary<string, object> {
+                        { "project", selected.alias },
+                        { "command", "Start-Sleep -Seconds 25" },
+                        { "executionMode", "background" },
+                        { "timeoutSeconds", 30 },
+                        { "network", grantRef }
+                    });
+                    var startContent = (Dictionary<string, object>)((Dictionary<string, object>)startReply["result"])["structuredContent"];
+                    string taskId = (string)startContent["taskId"];
+                    Check(!String.IsNullOrEmpty(taskId), "started background 001 Shell task");
+
+                    // Wait briefly until task is running inside MXC, then attempt revocation through WPF panel -> MUST FAIL.
+                    await Task.Delay(350);
+                    await ChangeShellNetworkInView(() => NetworkPicker(0).SetCurrentValue(ComboBox.SelectedIndexProperty, 0),
+                        "Accept", expectError: true);
+                    view.UpdateLayout();
+                    Check(Find<TextBlock>("SheetError").Text.Contains("项目正在使用") &&
+                        selected.ActiveShellNetworkGrantCount == 1 && NetworkPicker(0).SelectedIndex == 1,
+                        "active 001 task blocks revocation in WPF panel");
+                    Text("SheetError", "");
+
+                    var cancelReply = callMcp(3, "cancel_project_task", new Dictionary<string, object> {
+                        { "project", selected.alias },
+                        { "taskId", taskId }
+                    });
+                    var cancelContent = (Dictionary<string, object>)((Dictionary<string, object>)cancelReply["result"])["structuredContent"];
+                    Check((string)cancelContent["status"] == "cancelled", "cancelled active 001 task");
+
+                    core.StandardInput.Close();
+                    Check(core.WaitForExit(10000) && core.ExitCode == 0, "Core stdio closed cleanly after task cancellation");
+                }
+                finally
+                {
+                    if (!core.HasExited) core.Kill();
+                }
+            }
+
+            // Now revocation through WPF panel succeeds cleanly!
+            await ChangeShellNetworkInView(() => NetworkPicker(0).SetCurrentValue(ComboBox.SelectedIndexProperty, 0), "Accept");
+            view.UpdateLayout();
+            Check(selected.ActiveShellNetworkGrantCount == 0 && NetworkPicker(0).SelectedIndex == 0 &&
+                selected.shellNetwork.version == 4,
+                "revocation succeeds cleanly after task cancellation");
+
+            // Legacy project record without shellNetwork field degrades safely to offline (000).
+            var legacy = new Project {
+                alias = "legacy-app",
+                projectId = Guid.NewGuid().ToString(),
+                projectRoot = selected.projectRoot,
+                shellState = "ready",
+                clientAccess = new Dictionary<string, string> { { "local", "sandboxed-exec" } },
+                shellNetwork = null
+            };
+            Check(new ShellNetworkRow(legacy, "local", "read-only", true, null).Level == 0,
+                "legacy project without shellNetwork defaults safely to offline");
+
+            // Project with active 001 grant can be removed cleanly without touching original folder.
+            string removableDir = Path.Combine(lab, "network-remove-project");
+            Directory.CreateDirectory(removableDir);
+            File.WriteAllText(Path.Combine(removableDir, "keep-net.txt"), "keep");
+            Commands.Execute(paths, "add", removableDir, "--alias", "net-remove", "--enable-shell");
+            await ReadProjects();
+            var removable = projects.Single(p => p.alias == "net-remove");
+            Commands.Execute(paths, "network", "net-remove", "local", "read-only", "host-only",
+                "--expected-version", "0", "--project-id", removable.projectId);
+            Commands.Execute(paths, "shell", "net-remove", "disable", "--project-id", removable.projectId);
+            Commands.Execute(paths, "remove", "net-remove", "--confirm", "--project-id", removable.projectId);
+            await ReadProjects();
+            Check(!projects.Any(p => p.alias == "net-remove") && File.Exists(Path.Combine(removableDir, "keep-net.txt")),
+                "project with Shell network grant removed cleanly while preserving folder");
+
+            // Collapse card back and re-select my-app cleanly for downstream smoke tests.
+            shellNetworkExpandedProjectId = null;
+            Manage(projects.Single(p => p.alias == "my-app"));
+            Console.WriteLine("PASS WPF Shell network grants, risk dialog, cancel, CAS conflict, backend gate, active-task block, cancel-then-revoke, restart and removal");
+        }
+
         private AccessRow GrantRow(string profile)
         {
             return Find<ItemsControl>("AccessRows").Items.Cast<AccessRow>().Single(r => r.Profile == profile);
@@ -2376,7 +2621,7 @@ namespace ForgeDesktop
                 panel.Box("ProjectPath").Text = project;
                 panel.Box("Alias").Text = "my-app";
                 panel.Find<CheckBox>("AllowShell").IsChecked = true;
-                panel.Text("AllowHint","命令禁网，写入不加入文件历史。自动只读访问已识别的 PATH 程序目录，可按项目关闭或排除。");
+                panel.Text("AllowHint","命令默认禁网，写入不加入文件历史。自动只读访问已识别的 PATH 程序目录，可按项目关闭或排除。");
                 panel.Box("ProjectPath").Text = @"D:\Projects\my-app";
                 panel.Render("add");
                 panel.Box("ProjectPath").Text = project;
@@ -2386,6 +2631,7 @@ namespace ForgeDesktop
                 Check(panel.selected.clientAccess.Count == 1 && panel.selected.clientAccess.ContainsKey("local"),
                     "new projects local only");
                 await panel.TestSavedAccess();
+                await panel.TestSavedShellNetwork(paths, lab);
                 await panel.TestSavedEnvironment(lab);
                 await panel.TestReplacedProject(lab);
                 string prompt = ProbeText(panel.selected);

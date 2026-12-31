@@ -1093,6 +1093,109 @@ fn edit_gateway_scopes_revisions_history_and_mutations_per_project() {
     assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
 }
 
+#[test]
+fn pc5_stdio_shell_network_capabilities_tool_counts_and_invalid_inputs() {
+    let fixture = Fixture::create();
+    let alpha_id = {
+        let registry = ProjectRegistry::open(&fixture.data_root).unwrap();
+        registry.find("alpha").unwrap().project_id
+    };
+
+    // Confirm 9 / 19 / 28 tool surface counts remain unchanged in independent stdio sessions.
+    for (mode, expected_count) in [
+        ("read-only", 9usize),
+        ("edit", 19usize),
+        ("sandboxed-exec", 28usize),
+    ] {
+        let (mut child, receiver, reader) = start_server_with_access(&fixture, mode);
+        let tools = list_all_tools(child.stdin.as_mut().unwrap(), &receiver);
+        assert_eq!(tools.len(), expected_count, "mode {mode}");
+        if mode == "sandboxed-exec" {
+            for shell_tool in ["execute_project_shell", "execute_project_shell_write"] {
+                let entry = tools
+                    .iter()
+                    .find(|item| item["name"] == shell_tool)
+                    .expect("shell tool present");
+                assert!(entry["inputSchema"]["properties"].get("network").is_some());
+                assert!(
+                    !entry["inputSchema"]["required"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|field| field == "network")
+                );
+            }
+        }
+        drop(child.stdin.take());
+        stop_child(&mut child);
+        let _ = reader.join();
+    }
+
+    // Exercise get_project_capabilities, legacy read calls, and invalid network syntax over stdio.
+    let (mut child, receiver, reader) = start_server_with_access(&fixture, "sandboxed-exec");
+    let stdin = child.stdin.as_mut().unwrap();
+    let caps = call(
+        stdin,
+        &receiver,
+        1,
+        "get_project_capabilities",
+        json!({"project": "alpha"}),
+    );
+    assert_ne!(caps["result"]["isError"], true, "{caps}");
+    assert!(caps["result"]["structuredContent"]["shellNetwork"]["readOnly"].is_null());
+    assert!(caps["result"]["structuredContent"]["shellNetwork"]["workspaceWrite"].is_null());
+
+    // Legacy tool call continues working identically.
+    let read = call(
+        stdin,
+        &receiver,
+        2,
+        "read_project_text_file",
+        json!({"project": "alpha", "path": "marker.txt"}),
+    );
+    assert_eq!(
+        read["result"]["structuredContent"]["content"],
+        "alpha-marker"
+    );
+
+    // Invalid network inputs return JSON-RPC INVALID_PARAMS without leaking fixture host paths.
+    let fixture_root = fixture.root.to_string_lossy().into_owned();
+    for (rpc_id, bad_network) in [
+        (3, json!("")),
+        (4, json!("host-only")),
+        (5, json!("001")),
+        (6, json!("custom")),
+        (7, json!("internet-only")),
+        (
+            8,
+            json!(format!("sn1:{alpha_id}:local:read-only:internet-only:v1")),
+        ),
+        (
+            9,
+            json!(format!("sn1:{alpha_id}:local:read-only:host-only:v0")),
+        ),
+        (10, json!({"mode": "host-only", "grantVersion": 1})),
+    ] {
+        let reply = call(
+            stdin,
+            &receiver,
+            rpc_id,
+            "execute_project_shell",
+            json!({
+                "project": "alpha",
+                "command": "Write-Output ok",
+                "network": bad_network
+            }),
+        );
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+        assert!(!reply.to_string().contains(&fixture_root), "{reply}");
+    }
+
+    drop(child.stdin.take());
+    stop_child(&mut child);
+    let _ = reader.join();
+}
+
 fn start_server(
     fixture: &Fixture,
 ) -> (
