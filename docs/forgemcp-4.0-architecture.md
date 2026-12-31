@@ -112,7 +112,7 @@ Gemini 等 ── HTTPS 代理 ── 远程适配器 ── stdio ┤
 ## 启用与失败处理
 
 1. 本地登记绝对目录。拒绝卷根、用户主目录、系统目录、运行时私有目录、目录联接、重复或嵌套的项目。授权检查会统一 Windows 普通路径与长路径前缀。默认只启用文件工具。
-2. 启用 Shell 时持有注册锁和项目活动锁，先写入 `pending`，再用当前安装中的辅助进程实际启动只读 PowerShell。成功写入 `ready`，失败写入 `quarantined` 并保留文件工具。恢复时重新执行验证。
+2. 启用 Shell 时持有注册锁和项目活动锁，先写入 `pending`，再用当前安装中的辅助进程实际启动只读 PowerShell。验证期间，磁盘上的 `pending` 记录没有可用的网络授权。仅在本次验证成功后，才将 `ready` 与原网络授权、授权版本和项目网络版本一起写回。验证失败时写入 `quarantined` 并撤销网络授权，文件工具仍可用。验证中断后重新启用 Shell 也不会恢复旧授权。
 3. 网关按需加载项目并再次核对目录身份。首次执行验证当前运行环境。其他项目可继续独立使用。执行失败时不会重试有副作用的命令，也不会回退到直接在宿主运行。
 4. 每次调用在取得并发名额后验证辅助进程摘要，建立独享临时目录，使用匿名管道传输一次性请求。调用结束或取消时释放资源。标准输出与标准错误共用 1 MiB 上限，超过时终止命令并告知截断。内部响应额外预留 JSON 转义空间。命令限时独立于 MCP 的 30 秒同步等待窗口。用户可通过任务标识查询和取消长命令。
 
@@ -127,6 +127,12 @@ $core = Join-Path $env:LOCALAPPDATA 'ForgeMCP-v4\core\forgemcp.exe'
 & $core project shell my-app enable
 & $core project access my-app gemini read-only
 & $core project access my-app gateway edit
+# 可选。为本地只读 Shell 授予本机网络权限
+$app = (& $core project list --json | ConvertFrom-Json) | Where-Object alias -eq 'my-app'
+& $core project network my-app local read-only host-only --expected-version $app.shellNetwork.version --project-id $app.projectId
+# 撤销前重新读取项目的网络版本，沿用原项目 UUID
+$current = (& $core project list --json | ConvertFrom-Json) | Where-Object projectId -eq $app.projectId
+& $core project network my-app local read-only none --expected-version $current.shellNetwork.version --project-id $app.projectId
 & $core project tools my-app check
 & $core project tools my-app check --include python
 & $core project tools my-app check rustc
@@ -139,7 +145,7 @@ $core = Join-Path $env:LOCALAPPDATA 'ForgeMCP-v4\core\forgemcp.exe'
 & $core project list --json
 ```
 
-`project access` 支持 `off`、`read-only`、`edit`、`sandboxed-exec`。面板将 `project list --json` 中的 `projectId` 通过末尾的 `--project-id <UUID>` 传给管理命令，避免过期窗口误操作重用同一代号的项目。
+`project access` 支持 `off`、`read-only`、`edit`、`sandboxed-exec`。`project network` 仅支持 `none`（`000` 默认禁网）和 `host-only`（`001` 仅访问本机），必须同时传入 `--expected-version <版本>` 与 `--project-id <UUID>` 进行 CAS 版本校验。`--expected-version` 使用刚读取的项目级 `shellNetwork.version`。撤销时重新读取版本，将 `host-only` 换成 `none`。授权按 `(项目 UUID, 客户端, read-only|workspace-write)` 独立管理；停用 Shell 或降级客户端访问权限时会自动撤销对应网络授权。面板同样将 `project list --json` 中的 `projectId` 通过末尾的 `--project-id <UUID>` 传给管理命令，避免过期窗口误操作重用同一代号的项目。
 
 撤销工具目录使用 `& $core project tools my-app remove "D:\Tools\Rust"`。停用命令使用 `& $core project shell my-app disable`。只有停用后才能执行 `& $core project remove my-app --confirm`，该操作会清除这个项目的私有历史。使用独立测试目录时，管理命令的全局参数 `--data-root <绝对目录>` 放在 `project` 前面，网关的同名参数放在 `serve` 后面。
 
@@ -161,11 +167,11 @@ PowerShell 使用非交互模式。本机实测完全禁用 Win32k 时无法通�
 
 | 入口 | 项目工作区 | 根目录下的 .git | 独享临时目录 | 网络 |
 | --- | --- | --- | --- | --- |
-| 只读 Shell | 读 | 读 | 读写 | 禁用 |
-| 写入 Shell | 读写 | 只读，未建仓也保留该名称 | 读写 | 禁用 |
-| 受控 Git | 读 | 按固定操作写入 | 读写 | 禁用 |
+| 只读 Shell | 读 | 读 | 读写 | 默认禁用；传入有效 `network` 引用时单次开启宿主回环（`001`） |
+| 写入 Shell | 读写 | 只读，未建仓也保留该名称 | 读写 | 默认禁用；传入有效 `network` 引用时单次开启宿主回环（`001`） |
+| 受控 Git | 读 | 按固定操作写入 | 读写 | 始终禁用 |
 
-[PC2 本机网络取证](../CONTRIBUTING.md#pc2-本机网络取证)使用单独构建的 Cargo 示例。它只启动临时目录中的测试程序副本，独立构造 ProcessContainer 请求。Core、Runner、正式辅助程序和安装包均不提供这个入口。
+共享 Runner 配置保持 `network=none`。无单次 `network` 请求时，辅助程序仍显式拒绝全部三个网络开关。仅当调用方传入 `get_project_capabilities` 返回的精确授权引用（`sn1:<project_uuid>:<client>:<role>:host-only:v<version>`），且网关与任务管理器在入队和启动前两次复核项目身份、客户端、角色、单调授权版本及后端宿主回环支持后，才向单次辅助程序发送版本化 `shellNetworkV1`（`host-only`），只打开 `ingress.host_loopback=Allow`，公网出站与私网入站保持 `Deny`。受控 Git、工具发现和 `forgemcp doctor` 始终禁网。公网、私网与自定义联网组合保持禁用与拒绝状态；[PC2 本机网络取证](../CONTRIBUTING.md#pc2-本机网络取证)等验收程序不随安装包分发。
 
 Shell 可以读取已选项目内的文件，包括项目中原有的敏感内容。不要将存放私钥、浏览器数据或整套用户配置的目录添加为项目或工具目录。文件编辑工具有变更历史，Shell 写入只提供有界的变更报告。变更报告可能截断，不能替代 Git 备份。
 
@@ -229,7 +235,7 @@ Core 编译时嵌入[内置环境清单](../crates/forgemcp-server/src/project_r
 
 写入型 Shell 通过私有请求字段 `toolSetupV1` 传递有序内置标识、执行模式和可选的自定义快照。绑定数据另传，最多 16 KiB。辅助程序在创建私有工具目录前校验角色、步骤和绑定归属。每步源码由独立环境变量传入，最多 16 KiB。[启动脚本](../scripts/windows/environments/shell-bootstrap.ps1)在执行第一步前清除所有步骤的传输变量。新旧程序混用时，遇到无法识别的初始化字段会拒绝执行。升级和回退需使用配套的 Core、辅助程序与登记备份。
 
-初始化脚本在同一个禁网 MXC 内、用户命令之前以单独的 PowerShell 作用域运行。追加模式逐一运行匹配的内置环境后执行一次已保存快照，即使零匹配也执行；独占模式只执行快照且不传入暂停环境的绑定数据。停用后恢复所选内置环境。新组合中的步骤抛出终止错误或最后一条外部命令返回非零退出码时，报告失败步骤并停止后续步骤和用户命令。用 `$env:` 设置子进程环境，遇到不可恢复的初始化错误用 `throw` 中止。只读 Shell、健康检查和受控 Git 不加载这个脚本。配置不能扩大工具目录授权。已绑定环境的路径与已知版本作为结构化数据传入，不拼成脚本文本；仅在工作目录标志匹配后，复核所需目录是否获准、标志是否可读，以及已知版本是否一致。拒绝时不会执行用户命令或静默换用其他候选。
+初始化脚本在用户命令之前以单独的 PowerShell 作用域运行。脚本和用户命令在同一个 MXC 容器中，共享本次写入型 Shell 的网络权限。默认禁网，传入有效授权引用时允许访问本机。追加模式逐一运行匹配的内置环境后执行一次已保存快照，即使零匹配也执行；独占模式只执行快照且不传入暂停环境的绑定数据。停用后恢复所选内置环境。新组合中的步骤抛出终止错误或最后一条外部命令返回非零退出码时，报告失败步骤并停止后续步骤和用户命令。用 `$env:` 设置子进程环境，遇到不可恢复的初始化错误用 `throw` 中止。只读 Shell、健康检查和受控 Git 不加载这个脚本。配置不能扩大工具目录授权。已绑定环境的路径与已知版本作为结构化数据传入，不拼成脚本文本；仅在工作目录标志匹配后，复核所需目录是否获准、标志是否可读，以及已知版本是否一致。拒绝时不会执行用户命令或静默换用其他候选。
 
 | 变量 | 生命周期与权限 |
 | --- | --- |
@@ -269,7 +275,7 @@ Vite 默认使用 esbuild 打包配置时，可能因枚举项目上级目录被
 
 同一环境的初始化持有文件锁。在带随机后缀的新目录内直接创建 venv 和 pip，检查 `pyvenv.cfg`、实际解释器、虚拟环境与基础安装前缀、运行时版本及 pip 来源后，原子替换当前目录的标记。每次复用前都重新检查。目录损坏、丢失或上次未完成时另建，失败时阻止用户命令。旧目录和未发布的半成品保留到移除项目登记。私有目录由该项目的写入型 Shell 共享，按子目录分开依赖不提供同项目内的访问隔离。标记不能授予目录权限，宿主不运行其中的程序。
 
-匹配后设置 `VIRTUAL_ENV`，在内置步骤结束时保持其 `Scripts` 位于 PATH 首位。pip 缓存和 Python 字节码缓存在该环境内分开保存，保留本次 Shell 的临时目录。默认禁用用户级包和 pip 配置文件，设置 `PIP_NO_INDEX=1`，仅将已选 wheel 目录的文件 URI 写入 `PIP_FIND_LINKS`。显式省略来源不会撤销现有目录权限，也不会自动改用其他来源。撤权后仍绑定该源时初始化失败，恢复授权或重新确认选择后可继续使用已安装的包。网络仍由 MXC 禁止。
+匹配后设置 `VIRTUAL_ENV`，在内置步骤结束时保持其 `Scripts` 位于 PATH 首位。pip 缓存和 Python 字节码缓存在该环境内分开保存，保留本次 Shell 的临时目录。默认禁用用户级包和 pip 配置文件，设置 `PIP_NO_INDEX=1`，仅将已选 wheel 目录的文件 URI 写入 `PIP_FIND_LINKS`。显式省略来源不会撤销现有目录权限，也不会自动改用其他来源。撤权后仍绑定该源时初始化失败，恢复授权或重新确认选择后可继续使用已安装的包。pip 的离线配置与本次 Shell 的 MXC 网络权限相互独立。
 
 ## Shell 性能
 

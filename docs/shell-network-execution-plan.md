@@ -2,7 +2,7 @@
 
 **当前只推进本地回环（`001`，仅访问本机）。** 默认保持禁网（`000`）。仅访问互联网、本机与互联网、局域网通信和自定义组合暂缓开发。保留[三开关模型](shell-network-design.md#预设与自定义)及八组对照测试。精细过滤和代理模式均无开发计划。
 
-`001` 只请求 MXC 的宿主回环开关 H。实测可通过回环地址和本机网卡地址双向通信。两轮外部采样中，独立局域网对端未收到容器发出的标记，公网出站和 DNS 仍需受控对端核对，公网入站、局域网入站和 IPv6 仍待补验。PC3（本机授权与存储）、PC4（版本化单次内部隔离策略）与 PC5（MCP 单次调用引用、能力查询、本机 CLI 与桌面面板管理界面）均已完成真机验收。正式 MCP Shell 默认仍禁网（`000`），下一步进入 PC6 联合验收与交付。
+`001` 只请求 MXC 的宿主回环开关 H。实测可通过回环地址和本机网卡地址双向通信。两轮外部采样中，独立局域网对端未收到容器发出的标记，公网出站与 DNS 的观测结果与 `000` 一致。**本机回环和授权流程已验收，默认仍为 `000`。** 公网出站和 DNS 仍需受控对端核对，公网入站、局域网入站和 IPv6 仍待补验。
 
 ## 进度表
 
@@ -13,7 +13,7 @@
 | PC3 本机授权 | PC1、PC2 本机采样 | 离线已验收 | 只处理禁网和仅访问本机，按项目、客户端、Shell 角色管理授权版本 |
 | PC4 单次隔离策略 | PC2 对应组合、PC3 | 真机已验收 | 版本化内部单次请求、准入与启动前二次复核、文件/工具/`.git`/并发/清理边界 |
 | PC5 调用与管理 | PC4 | 真机已验收 | 本机确认及撤销、两种 Shell 单次引用、任务、兼容和拒绝测试 |
-| PC6 联合验收 | PC5 | 下一步 | 按组合决定是否交付，更新用户可见文档 |
+| PC6 联合验收 | PC5 | `001` 本机功能已验收，外部隔离待补验 | 按组合决定交付范围，全量联合回归并更新用户可见文档 |
 
 PC1 仅验证离线模型和现有禁网请求。PC2 起按组合记录“已验证 / 待补验 / 不支持”，只有同一后端上具备完整证据的组合能进入后续开放流程。没有可交付的联网组合时维持 `000`。
 
@@ -164,3 +164,13 @@ PC1 仅验证离线模型和现有禁网请求。PC2 起按组合记录“已验
   - [Smoke.cs](../desktop/windows/Smoke.cs) 新增 `TestSavedShellNetwork`，随 `build-desktop.ps1 -TestOnly -TestPanel` 在真实 WPF、Core 与 MXC 下验证：仅两项选项、风险披露、取消/关闭不变、角色隔离持久化与重启重载、重新验证成功保留授权和版本、CAS 版本冲突报错刷新、未通过后端门禁时禁用授权但允许降级撤销、真实活动 `001` 后台任务阻断撤权 → 取消任务 → 撤权成功、旧记录无 `shellNetwork` 字段安全降级及项目移除清理。
   - 新增 [test-mxc-pc5-local.ps1](../scripts/windows/acceptance/test-mxc-pc5-local.ps1)，用临时 release 副本运行独立 `forgemcp.exe serve` stdio 会话，在真实 MXC 中通过 `doctor` 探测、28 工具面、旧调用默认禁网、重新验证成功后沿用双角色授权、`001` 读写 `wait` 和只读 `background` 的 TCP/UDP 回显、跨角色/跨项目/跨客户端/陈旧版本/非法格式拒绝与零副作用、超时/取消、活动任务阻断撤权与恢复。另用缺少辅助程序的副本验证重验失败后撤销剩余授权，恢复 Shell 后仍须重新授权。
   - 工作区全量 Rust 测试（420 项通过，0 失败，0 忽略，含全部硬链接测试与新增 5 项 `pc5_` 单测/独立 stdio 集成测试）、格式化、全目标检查、Clippy `-D warnings`、`generate-tool-catalog` 无差异、原有 MXC 回归（`-WithRust -RepositoryCheck`）、`adapters/remote/test-remote-local.ps1 -WithMxc`、架构、Tunnel 与客户端更新检查均通过。Tunnel 和 Remote 保持仅调用稳定 Core 入口，未做耦合修改。下一步进入 PC6 联合验收。
+
+### 2026-12-31 · PC6 · 联合验收与 `001` 交付
+
+- **交付决定**：按实测证据，本次交付默认禁网（`000`）与可选本机确认的“仅访问本机（`001`）”两项；其余六种开关组合均拒绝。DNS 隔离和外部通信边界仍待补验。三个开关不区分地址族，IPv6 未测。
+- **用户可见文档同步**：已更新 [README.md](../README.md)、[工具清单](tools.md)、[架构与执行边界](forgemcp-4.0-architecture.md)、[设计说明](shell-network-design.md)、[贡献指南](../CONTRIBUTING.md)与本计划表，与可观察行为保持一致。
+- **联合验收结果**（Windows x64 `10.0.26300.0` 普通用户会话，`mxc-sdk 1.2.0`，临时 release 副本，不改动 `dist/`）：
+  - Rust 全量校验：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets --locked --offline`、`cargo clippy --workspace --all-targets --locked --offline -- -D warnings`、`cargo test --workspace --locked --offline`（420 项通过，0 失败，0 忽略，含全部硬链接测试）、`generate-tool-catalog` 零差异（9 / 19 / 28 工具面不变）。
+  - 桌面与适配器：`build-desktop.ps1 -TestOnly -TestPanel`（含路径重映射 release 构建、PE/CRT、全部 WPF 面板/托盘/绑定、Shell 网络权限 UI 与 MXC doctor）、`scripts/architecture/test-core-tunnel-decoupling.ps1`、`adapters/tunnel/test-tunnel-adapter.ps1`、`adapters/tunnel/test-client-updates.ps1`、`adapters/remote/test-remote-local.ps1 -WithMxc` 均通过。
+  - 真机 MXC 本地验收：`test-mxc-pc5-local.ps1`（端到端 MCP stdio `000`/`001`、重验、读写 `wait`、只读 `background`、拒绝、撤权与恢复）、`test-mxc-pc4-local.ps1`（8 组隔离/并发/线协议场景）、`test-mxc-source-local.ps1`（`-WithRust -RepositoryCheck`、`-PanelScratch`、`-ProjectBindings`、`-MultiEnvironment`、`-CustomScriptModes`）均通过。
+- **未运行的可选外部夹具项**：`-PythonFixture`、`-RustFixture`、`-GoSdk`、`-ViteFixture`、`-GradleDistribution`、`-PreviousSetup` 依赖外部独立离线工具包，本轮未提供对应夹具目录因而跳过。未覆盖 `dist/`，未安装到生产目录，未推送远程。
