@@ -141,13 +141,12 @@ namespace ForgeDesktop
 
         private void UpdateShellNetworkToggleButton(Project project, bool open)
         {
-            if (open)
-            {
-                Button("ToggleShellNetwork").Content = "收起网络权限";
-                return;
-            }
-            int active = project != null ? project.ActiveShellNetworkGrantCount : 0;
-            Button("ToggleShellNetwork").Content = active > 0 ? "网络权限 · " + active : "网络权限";
+            int active = project.ActiveShellNetworkGrantCount;
+            string summary = active > 0 ? "默认禁网 · " + active + " 项本机访问授权" : "默认禁网";
+            Text("ShellNetworkSummary",summary);
+            Find<TextBlock>("ShellNetworkSummary").Foreground = (System.Windows.Media.Brush)window.FindResource(active > 0 ? "AccentDeep" : "Muted");
+            Find<System.Windows.Shapes.Path>("NetworkChevron").RenderTransform = new System.Windows.Media.RotateTransform(open ? 180 : 0);
+            System.Windows.Automation.AutomationProperties.SetName(Button("ToggleShellNetwork"),(open ? "收起" : "展开")+"网络权限，"+summary);
         }
 
         private void DisplayShellNetwork(Project project)
@@ -203,7 +202,6 @@ namespace ForgeDesktop
 
             Text("ShellNetworkNoticeText", notice ?? "");
             Show("ShellNetworkNotice", !String.IsNullOrEmpty(notice));
-            Text("ShellNetworkHint", "首期仅提供「禁止网络访问」与「仅访问本机（001）」。未在调用中显式引用当前授权时始终禁网。");
         }
 
         private bool CanChangeShellNetwork(ShellNetworkRow row, int level)

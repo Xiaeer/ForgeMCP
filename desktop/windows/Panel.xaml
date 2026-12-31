@@ -2230,65 +2230,74 @@
                 </Border>
                 <Border Style="{StaticResource Card}" CornerRadius="11" Padding="14,10" Margin="0,0,0,9">
                   <StackPanel>
-                    <TextBlock x:Name="Permission" FontSize="14.5" FontWeight="SemiBold" Foreground="{StaticResource Ink}"/>
-                    <TextBlock x:Name="GitNotice" Style="{StaticResource Caption}" Margin="0,3,0,8"/>
-                    <WrapPanel>
-                      <Button Content="启用 Shell" x:Name="ChangeShell" Margin="0,0,8,0" Padding="12,5" MinHeight="32" FontSize="13"/>
-                      <Button Content="重新验证 Shell" ToolTip="在隔离环境中运行测试命令并重新检查 Git。验证成功会保留 Shell 网络授权。验证失败会暂停命令并撤销网络授权，连接的项目访问权限保持不变。" x:Name="VerifyShell" Margin="0,0,8,0" Padding="12,5" MinHeight="32" FontSize="13"/>
-                      <Button x:Name="OpenEnvironment" Content="构建环境" Style="{StaticResource SubtleAccentButton}" Margin="0,0,8,0" Padding="12,5" MinHeight="32" FontSize="13"/>
-                      <Button x:Name="ToggleShellNetwork" Content="网络权限" Padding="12,5" MinHeight="32" FontSize="13"
-                              ToolTip="按连接和只读/写入角色管理 Shell 网络授权（默认禁网，首期仅提供仅访问本机）"/>
-                    </WrapPanel>
-                  </StackPanel>
-                </Border>
-                <Border x:Name="ShellNetworkCard" Style="{StaticResource Card}" CornerRadius="11" Padding="14,10" Margin="0,0,0,9" Visibility="Collapsed">
-                  <StackPanel>
-                    <DockPanel>
-                      <Border DockPanel.Dock="Right" Visibility="{Binding Visibility, ElementName=ShellNetworkSaved}"
-                              Background="{StaticResource SuccessTint}" BorderBrush="{StaticResource SuccessBorder}" BorderThickness="1" CornerRadius="5" Padding="7,1" VerticalAlignment="Center">
-                        <TextBlock x:Name="ShellNetworkSaved" Text="已保存" Foreground="{StaticResource SuccessText}" FontSize="12" FontWeight="SemiBold" Visibility="Collapsed"/>
-                      </Border>
-                      <TextBlock FontSize="14.5" FontWeight="SemiBold" Foreground="{StaticResource Ink}" Text="Shell 网络权限"/>
+                    <DockPanel Margin="0,-2,-2,0">
+                      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                        <Button Content="重新验证" AutomationProperties.Name="重新验证 Shell" ToolTip="在隔离环境中运行测试命令并重新检查 Git。验证成功会保留 Shell 网络授权。验证失败会暂停命令并撤销网络授权，连接的项目访问权限保持不变。" x:Name="VerifyShell" Margin="0,0,5,0" Padding="11,4" MinHeight="32" FontSize="13"/>
+                        <Button Content="启用 Shell" x:Name="ChangeShell" Padding="11,4" MinHeight="32" FontSize="13"/>
+                      </StackPanel>
+                      <StackPanel VerticalAlignment="Center" Orientation="Horizontal">
+                        <TextBlock Text="项目 Shell" FontSize="14.5" FontWeight="SemiBold" Foreground="{StaticResource Ink}" VerticalAlignment="Center"/>
+                        <Border x:Name="ShellBadge" Background="{Binding StatusBackground}" BorderBrush="{Binding StatusBorder}" BorderThickness="1" CornerRadius="5" Padding="7,1" Margin="9,0,0,0">
+                          <TextBlock x:Name="Permission" FontSize="12" FontWeight="SemiBold" Foreground="{Binding StatusColor}"/>
+                        </Border>
+                      </StackPanel>
                     </DockPanel>
-                    <TextBlock Style="{StaticResource Caption}" Margin="0,3,0,6" Text="按连接与只读/写入角色分别授权。公网、局域网与自定义组合暂未开放。"/>
-                    <Border x:Name="ShellNetworkNotice" Background="#FEF4E1" BorderBrush="#EBC98A" BorderThickness="1" CornerRadius="7" Padding="10,7" Margin="0,0,0,7" Visibility="Collapsed">
-                      <TextBlock x:Name="ShellNetworkNoticeText" FontSize="12.5" Foreground="#8F4A06" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="GitNotice" Style="{StaticResource Caption}" Margin="0,3,0,9"/>
+                    <Border Height="1" Background="{StaticResource Line}"/>
+                    <Button x:Name="ToggleShellNetwork" Style="{StaticResource GhostButton}" HorizontalContentAlignment="Stretch"
+                            Padding="6,5" MinHeight="34" Margin="-8,3,-8,-6" FontSize="13.5"
+                            ToolTip="按连接和 Shell 角色分别授权，默认禁网">
+                      <DockPanel>
+                        <Path x:Name="NetworkChevron" DockPanel.Dock="Right" Data="M0,0 L4.5,4.5 L9,0" Stroke="{StaticResource Muted}"
+                              StrokeThickness="1.7" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                              RenderTransformOrigin="0.5,0.5" VerticalAlignment="Center" Margin="10,0,3,0"/>
+                        <TextBlock x:Name="ShellNetworkSummary" DockPanel.Dock="Right" FontWeight="Normal" Foreground="{StaticResource Muted}" FontSize="12.5" VerticalAlignment="Center"/>
+                        <StackPanel Orientation="Horizontal">
+                          <TextBlock Text="网络权限" FontWeight="SemiBold" Foreground="{StaticResource Ink}" VerticalAlignment="Center"/>
+                          <TextBlock x:Name="ShellNetworkSaved" Text="已保存" Foreground="{StaticResource SuccessText}" Margin="9,0,0,0" FontSize="12" VerticalAlignment="Center" Visibility="Collapsed"/>
+                        </StackPanel>
+                      </DockPanel>
+                    </Button>
+                    <Border x:Name="ShellNetworkCard" Visibility="Collapsed" Margin="0,5,0,0">
+                      <StackPanel>
+                        <TextBlock Style="{StaticResource Caption}" Margin="0,0,0,5" Text="每个连接的只读 Shell 和写入型 Shell 可分别授权。"/>
+                        <Border x:Name="ShellNetworkNotice" Background="#FEF4E1" BorderBrush="#EBC98A" BorderThickness="1" CornerRadius="7" Padding="10,7" Margin="0,0,0,7" Visibility="Collapsed">
+                          <TextBlock x:Name="ShellNetworkNoticeText" FontSize="12.5" Foreground="#8F4A06" TextWrapping="Wrap"/>
+                        </Border>
+                        <ItemsControl x:Name="ShellNetworkRows" AutomationProperties.Name="各连接与角色的 Shell 网络权限">
+                          <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                              <DockPanel Margin="0,3">
+                                <ComboBox DockPanel.Dock="Right" Width="176" MinHeight="32" Padding="10,4" Margin="12,0,0,0" FontSize="13"
+                                          VerticalAlignment="Center"
+                                          ItemsSource="{Binding Choices}" SelectedIndex="{Binding Level, Mode=OneWay}"
+                                          IsEnabled="{Binding CanEdit}" ToolTip="{Binding PickerTooltip}"
+                                          ToolTipService.ShowOnDisabled="True"
+                                          IsSynchronizedWithCurrentItem="False" IsTextSearchEnabled="False"
+                                          AutomationProperties.Name="{Binding AccessibleName}">
+                                  <ComboBox.Style>
+                                    <Style TargetType="ComboBox" BasedOn="{StaticResource {x:Type ComboBox}}">
+                                      <Setter Property="Foreground" Value="{StaticResource SuccessText}"/>
+                                      <Setter Property="Background" Value="{StaticResource SuccessTint}"/>
+                                      <Setter Property="BorderBrush" Value="{StaticResource SuccessBorder}"/>
+                                      <Style.Triggers>
+                                        <Trigger Property="SelectedIndex" Value="0">
+                                          <Setter Property="Foreground" Value="{StaticResource Muted}"/>
+                                          <Setter Property="Background" Value="{StaticResource InsetBg}"/>
+                                          <Setter Property="BorderBrush" Value="{StaticResource LineStrong}"/>
+                                        </Trigger>
+                                      </Style.Triggers>
+                                    </Style>
+                                  </ComboBox.Style>
+                                </ComboBox>
+                                <TextBlock Text="{Binding Title}" ToolTip="{Binding Subtitle}" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource Ink}" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                              </DockPanel>
+                            </DataTemplate>
+                          </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <TextBlock Style="{StaticResource Caption}" Margin="0,4,0,0" Text="每次调用需引用授权才能访问本机。公网和局域网暂未开放。"/>
+                      </StackPanel>
                     </Border>
-                    <ItemsControl x:Name="ShellNetworkRows" AutomationProperties.Name="各连接与角色的 Shell 网络权限">
-                      <ItemsControl.ItemTemplate>
-                        <DataTemplate>
-                          <DockPanel Margin="0,3">
-                            <ComboBox DockPanel.Dock="Right" Width="154" MinHeight="32" Padding="10,4" Margin="12,0,0,0" FontSize="13"
-                                      VerticalAlignment="Center"
-                                      ItemsSource="{Binding Choices}" SelectedIndex="{Binding Level, Mode=OneWay}"
-                                      IsEnabled="{Binding CanEdit}" ToolTip="{Binding PickerTooltip}"
-                                      ToolTipService.ShowOnDisabled="True"
-                                      IsSynchronizedWithCurrentItem="False" IsTextSearchEnabled="False"
-                                      AutomationProperties.Name="{Binding AccessibleName}">
-                              <ComboBox.Style>
-                                <Style TargetType="ComboBox" BasedOn="{StaticResource {x:Type ComboBox}}">
-                                  <Setter Property="Foreground" Value="{StaticResource SuccessText}"/>
-                                  <Setter Property="Background" Value="{StaticResource SuccessTint}"/>
-                                  <Setter Property="BorderBrush" Value="{StaticResource SuccessBorder}"/>
-                                  <Style.Triggers>
-                                    <Trigger Property="SelectedIndex" Value="0">
-                                      <Setter Property="Foreground" Value="{StaticResource Muted}"/>
-                                      <Setter Property="Background" Value="{StaticResource InsetBg}"/>
-                                      <Setter Property="BorderBrush" Value="{StaticResource LineStrong}"/>
-                                    </Trigger>
-                                  </Style.Triggers>
-                                </Style>
-                              </ComboBox.Style>
-                            </ComboBox>
-                            <StackPanel VerticalAlignment="Center">
-                              <TextBlock Text="{Binding Title}" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource Ink}" TextWrapping="Wrap"/>
-                              <TextBlock Text="{Binding Subtitle}" Style="{StaticResource Caption}" Margin="0,1,0,0"/>
-                            </StackPanel>
-                          </DockPanel>
-                        </DataTemplate>
-                      </ItemsControl.ItemTemplate>
-                    </ItemsControl>
-                    <TextBlock x:Name="ShellNetworkHint" Style="{StaticResource Caption}" Margin="0,4,0,0"/>
                   </StackPanel>
                 </Border>
                 <Button x:Name="OpenTools" Style="{StaticResource SubtleAccentButton}" HorizontalContentAlignment="Stretch" Margin="0,0,0,9" Padding="13,8"

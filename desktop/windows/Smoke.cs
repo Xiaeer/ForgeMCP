@@ -954,7 +954,8 @@ namespace ForgeDesktop
                 readBindings(currentFixture)["android-gradle"]["jdk"].path == jdk,"revocation retains the explicit selection without fallback");
             Commands.Execute(install,"tools",fixture.alias,"restore",jdk);
             await ReadProjects();
-            await OpenTools(projects.Single(),false,true);
+            await OpenTools(projects.Single(),false);
+            PressConnectionButton("EnvironmentTab");
             accessDialogChoice = "Accept";
             try {
                 EnvironmentConfigure("android-gradle").RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
@@ -1007,7 +1008,8 @@ namespace ForgeDesktop
             Manage(projects.Single(p => p.alias == "binding-project"));
             Action<string> click = name => Button(name).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
             Action save = () => click("SaveBuildChoices");
-            click("OpenEnvironment");
+            click("OpenTools");
+            click("EnvironmentTab");
             var limit = System.Diagnostics.Stopwatch.StartNew();
             while (scanning && limit.Elapsed < TimeSpan.FromSeconds(15)) await Task.Delay(15);
             exerciseLatestChoices = (panel,accept) => {
@@ -1036,7 +1038,8 @@ namespace ForgeDesktop
             try { click("ToolsBack"); }
             finally { accessDialogChoice = "Cancel"; }
             Check(!Visible("ToolsPage") && !Visible("EnvironmentDirtyBadge"),"confirmed back discards draft");
-            click("OpenEnvironment");
+            click("OpenTools");
+            click("EnvironmentTab");
             Check(EnvironmentChoice("android-gradle").IsChecked==false,"reopen cancelled edit restores persisted checkboxes");
             EnvironmentChoice("android-gradle").IsChecked=true;
             await ChangeAccessInView(save,"Accept");
@@ -1581,8 +1584,26 @@ namespace ForgeDesktop
         {
             Manage(project);
             Render("manage");
-            Check(Find<ScrollViewer>("ProjectPaneScroll").ScrollableHeight == 0,
+            Check(Find<ScrollViewer>("ProjectPaneScroll").ScrollableHeight == 0 &&
+                Find<TextBlock>("ShellNetworkSummary").Text == "默认禁网" &&
+                Find<TextBlock>("ToolLabel").Text.Contains("构建环境"),
                 "default drawer keeps all actions in view");
+            project.shellNetwork = new ShellNetworkStateInfo { version=1, grants=new[] {
+                new ShellNetworkGrantInfo { client="local", role="read-only", mode="host-only", version=1 }
+            }};
+            Manage(project);
+            Render("manage-grant");
+            Check(Find<ScrollViewer>("ProjectPaneScroll").ScrollableHeight == 0 &&
+                Find<TextBlock>("ShellNetworkSummary").Text.Contains("1 项本机访问授权"),
+                "network grant count fits in the collapsed drawer");
+            PressConnectionButton("ToggleShellNetwork");
+            Check(Visible("ShellNetworkCard") && Find<ItemsControl>("ShellNetworkRows").Items.Count == 2,
+                "network row expands to both Shell roles");
+            PressConnectionButton("ToggleShellNetwork");
+            Check(!Visible("ShellNetworkCard"),"network row collapses");
+            project.shellNetwork = null;
+            Manage(project);
+            ((FrameworkElement)window.Content).UpdateLayout();
             var rows = Find<ItemsControl>("AccessRows");
             Check(rows.Items.Cast<AccessRow>().Select(r => r.Name).SequenceEqual(ProfileNames) &&
                 GrantPicker(0).SelectedIndex == 3 && GrantPicker(1).SelectedIndex == 0 &&

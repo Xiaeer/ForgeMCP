@@ -60,7 +60,6 @@ namespace ForgeDesktop
             templates.Add(new DataTemplateKey(typeof(ToolRow)),window.FindResource("ToolCard"));
             templates.Add(new DataTemplateKey(typeof(ToolGroup)),window.FindResource("ToolGroupCard"));
             ClickAsync("OpenTools", () => OpenTools(selected,true));
-            ClickAsync("OpenEnvironment", () => OpenTools(selected,true,true));
             Click("ToolsBack", RequestBackFromTools);
             Click("DismissToolNotice", () => Show("ToolsNotice",false));
             Click("ProgramsTab", () => SelectToolPage(false));
@@ -146,16 +145,15 @@ namespace ForgeDesktop
                 }));
         }
 
-        private async Task OpenTools(Project project, bool fromManage, bool environment = false)
+        private async Task OpenTools(Project project, bool fromManage)
         {
             PrepareTools(project,fromManage);
-            if (environment) SelectToolPage(false,true);
             if (project.Enabled)
             {
-                if (!environment) Box("ToolName").Focus();
+                Box("ToolName").Focus();
                 await SearchTools("");
             }
-            else if (!environment) Box("DirectoryText").Focus();
+            else Box("DirectoryText").Focus();
         }
 
         private void PrepareTools(Project project, bool fromManage)

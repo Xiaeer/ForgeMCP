@@ -675,15 +675,13 @@ namespace ForgeDesktop
             Sheet(false,project.alias);
             Text("SelectedPath",project.DisplayRoot);
             DisplayAccess(project);
-            Text("Permission",project.Enabled ? "项目 Shell  ·  已启用" :
-                project.Disabled ? "项目 Shell  ·  已停用" : "项目 Shell  ·  待验证");
+            Find<Border>("ShellBadge").DataContext = project;
+            Text("Permission", project.Enabled ? "已启用" : project.Disabled ? "已停用" : "待验证");
             Text("ProbeHint",project.Enabled ?
                 "粘贴到对话中检查权限。有执行权限时会运行一条只读命令。" :
                 "粘贴到对话中，检查当前连接对本项目的实际权限。");
             string hint = project.Enabled ?
-                (project.ActiveShellNetworkGrantCount > 0 ?
-                    "命令可写项目文件，默认禁网；当前有 " + project.ActiveShellNetworkGrantCount + " 项仅本机网络授权。" :
-                    "命令可写项目文件，默认禁网。") :
+                "命令可写项目文件。" :
                 project.Disabled ? "所有连接均无法运行命令。文件权限仍按上方设置执行。" :
                 "上次验证未通过。请重新验证此项目的隔离环境。";
             if (project.Enabled)
@@ -694,8 +692,8 @@ namespace ForgeDesktop
             Show("VerifyShell",!project.Disabled);
             Text("ToolLabel", !String.IsNullOrEmpty(project.toolEnvironment) ?
                 "构建环境 · " + EnvironmentName(project) + (project.Enabled ? "" : "（Shell 未启用）") :
-                project.Enabled ? "查找程序、验证运行和管理目录权限" :
-                "管理目录权限。启用 Shell 后可以查找和验证程序。");
+                project.Enabled ? "工具列表 · 目录权限 · 构建环境" :
+                "目录权限 · 构建环境（启用 Shell 后生效）");
         }
 
         private async Task<bool> Change(string progress, Action<string> action)
