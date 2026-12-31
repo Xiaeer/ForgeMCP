@@ -1185,4 +1185,94 @@ mod tests {
         assert!(registry.projects().is_empty());
         assert!(root.is_dir(), "project root must be preserved");
     }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pc3_active_gateway_task_blocks_network_revocation_and_revocation_invalidates_context()
+    {
+        use crate::project_registry::ProjectShellState;
+        use forgemcp_protocol::shell_network::{NetworkSwitches, ShellNetworkRole};
+
+        let tree = TestTree::new();
+        let data_root = tree.data_root();
+        let mut registry = ProjectRegistry::open(&data_root).unwrap();
+        let alpha_root = tree.project("alpha", "alpha");
+        let id = registry
+            .add(&alpha_root, Some("alpha"), false, &BTreeMap::new())
+            .unwrap()
+            .record
+            .project_id;
+        registry
+            .set_sandbox_state("alpha", ProjectShellState::Ready)
+            .unwrap();
+        registry
+            .set_shell_network(
+                id,
+                "local",
+                ShellNetworkRole::ReadOnly,
+                NetworkSwitches::HOST_ONLY,
+                0,
+            )
+            .unwrap();
+        drop(registry);
+
+        let gateway =
+            Arc::new(ProjectGateway::open(&data_root, WorkspaceMode::SandboxedExec).unwrap());
+        let first = context(&gateway, "alpha").await.unwrap();
+        assert_eq!(
+            first
+                .record
+                .shell_network_state("local", ShellNetworkRole::ReadOnly)
+                .grant_version,
+            Some(1)
+        );
+        // Keep an active worker handle so the project context is busy.
+        let active_worker = first.workspace.clone();
+        drop(first);
+
+        // An active task blocks revocation even when idle-release requests are processed.
+        let busy_data = data_root.clone();
+        let blocked = tokio::task::spawn_blocking(move || {
+            let mut registry = ProjectRegistry::open(&busy_data).unwrap();
+            registry.revoke_shell_network(id, "local", ShellNetworkRole::ReadOnly, 1)
+        });
+        within(async {
+            while crate::project_registry::idle_release_request(&data_root) != Some(id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        gateway.release_requested_idle_project();
+        assert_eq!(gateway.context_count(), 1);
+        assert!(within(blocked).await.unwrap().is_err());
+
+        // Once the active worker finishes, an idle handoff lets revocation complete.
+        let retry_data = data_root.clone();
+        let revoke = tokio::task::spawn_blocking(move || {
+            let mut registry = ProjectRegistry::open(&retry_data).unwrap();
+            registry.revoke_shell_network(id, "local", ShellNetworkRole::ReadOnly, 1)
+        });
+        within(async {
+            while crate::project_registry::idle_release_request(&data_root) != Some(id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        drop(active_worker);
+        gateway.release_requested_idle_project();
+        let change = within(revoke).await.unwrap().expect("revocation succeeds");
+        assert!(change.changed);
+        assert_eq!(change.policy_version, 2);
+        assert_eq!(change.switches, NetworkSwitches::DISABLED);
+        assert_eq!(gateway.context_count(), 0);
+
+        // Next access reloads fresh state with the revoked grant and bumped version.
+        let reloaded = context(&gateway, "alpha").await.unwrap();
+        let slot = reloaded
+            .record
+            .shell_network_state("local", ShellNetworkRole::ReadOnly);
+        assert_eq!(slot.switches, NetworkSwitches::DISABLED);
+        assert_eq!(slot.grant_version, None);
+        assert_eq!(slot.policy_version, 2);
+    }
 }

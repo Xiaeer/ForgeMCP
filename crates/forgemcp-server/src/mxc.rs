@@ -447,6 +447,7 @@ mod scratch_tests {
             excluded_tool_roots: Vec::new(),
             auto_user_tools: false,
             client_access: BTreeMap::new(),
+            shell_network: Default::default(),
             shell_state: ProjectShellState::Ready,
         };
         let payload = active_tool_bindings(&record).unwrap().unwrap();
@@ -517,6 +518,42 @@ mod scratch_tests {
             .unwrap();
         assert!(short_shell_parent(&data, &local).is_none());
         assert!(!local.join(crate::config::SHELL_TEMP).exists());
+        fs::remove_dir_all(lab).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pc3_stored_network_grant_keeps_formal_mxc_configuration_offline() {
+        use forgemcp_protocol::shell_network::{NetworkSwitches, ShellNetworkRole};
+
+        let lab = std::env::temp_dir().join(format!("forge-pc3-mxc-{}", Uuid::new_v4()));
+        let project_root = lab.join("project");
+        let data_root = lab.join("registry");
+        let helper = lab.join("forgemcp-native-sandbox.exe");
+        fs::create_dir_all(&project_root).unwrap();
+        fs::write(&helper, b"synthetic-helper").unwrap();
+        let mut registry = ProjectRegistry::open(&data_root).unwrap();
+        let id = registry
+            .add(&project_root, Some("app"), false, &Default::default())
+            .unwrap()
+            .record
+            .project_id;
+        registry
+            .set_sandbox_state("app", ProjectShellState::Ready)
+            .unwrap();
+        registry
+            .set_shell_network(
+                id,
+                "local",
+                ShellNetworkRole::ReadOnly,
+                NetworkSwitches::HOST_ONLY,
+                0,
+            )
+            .unwrap();
+        let record = registry.find_by_id(id).unwrap().clone();
+        drop(registry);
+        let config = configuration(&data_root, &record, &helper).unwrap();
+        assert_eq!(config.network, "none");
         fs::remove_dir_all(lab).unwrap();
     }
 }

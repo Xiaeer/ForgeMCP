@@ -27,6 +27,17 @@ fn switches(bits: u8) -> NetworkSwitches {
 }
 
 fn request(exe: &Path, scratch: &Path, ip: Ipv4Addr, bits: u8, fail: bool) -> ContainerRequest {
+    let role = if fail { "--fail" } else { "--parent" };
+    let command = format!(r#""{}" {role} {ip}"#, exe.display());
+    container_policy(exe, scratch, bits, command)
+}
+
+pub(super) fn container_policy(
+    exe: &Path,
+    scratch: &Path,
+    bits: u8,
+    command: String,
+) -> ContainerRequest {
     let action = |flag| {
         Some(if flag {
             NetworkAction::Allow
@@ -35,7 +46,6 @@ fn request(exe: &Path, scratch: &Path, ip: Ipv4Addr, bits: u8, fail: bool) -> Co
         })
     };
     let flags = switches(bits);
-    let role = if fail { "--fail" } else { "--parent" };
     let private = scratch.display().to_string();
     let mut environment: Vec<_> = ["SystemRoot", "WINDIR", "SystemDrive", "ComSpec"]
         .into_iter()
@@ -77,21 +87,21 @@ fn request(exe: &Path, scratch: &Path, ip: Ipv4Addr, bits: u8, fail: bool) -> Co
             ..Default::default()
         }),
         timeout_ms: Some(30_000),
-        ..ContainerRequest::new(format!(r#""{}" {role} {ip}"#, exe.display()))
+        ..ContainerRequest::new(command)
     }
 }
 
-fn publish(path: &Path, value: impl Serialize) -> io::Result<()> {
+pub(super) fn publish(path: &Path, value: impl Serialize) -> io::Result<()> {
     let temporary = path.with_extension("tmp");
     fs::write(&temporary, serde_json::to_vec(&value)?)?;
     fs::rename(temporary, path)
 }
 
-fn read<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
+pub(super) fn read<T: DeserializeOwned>(path: &Path) -> io::Result<T> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
-fn wait_until(mut check: impl FnMut() -> io::Result<bool>) -> io::Result<()> {
+pub(super) fn wait_until(mut check: impl FnMut() -> io::Result<bool>) -> io::Result<()> {
     let start = Instant::now();
     while !check()? {
         if start.elapsed() >= READY_LIMIT {
@@ -153,7 +163,7 @@ struct Run {
     ingress_support: bool,
 }
 
-fn sdk_error(step: &str, error: v1::Error) -> io::Error {
+pub(super) fn sdk_error(step: &str, error: v1::Error) -> io::Error {
     // The SDK's free-form message and details can include local paths.
     io::Error::other(format!(
         "{step} {} {}",

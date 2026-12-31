@@ -27,7 +27,7 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-运行 `cargo test -p forgemcp-server --lib p6_ --locked --offline` 检查旧登记首次读取和项目身份隔离。桌面旧偏好、真实隔离与独立工具链构建仍需分别验收。
+运行 `cargo test -p forgemcp-server --lib p6_ --locked --offline` 检查旧登记首次读取和项目身份隔离，运行 `cargo test -p forgemcp-server --lib pc3_ --locked --offline` 检查 Shell 网络授权的本机存储契约与撤销边界（正式 Shell 仍保持禁网）。桌面旧偏好、真实隔离与独立工具链构建仍需分别验收。
 
 在禁止创建硬链接的 MXC 中，可单独验证文件历史的常规操作。以下命令只排除必须创建硬链接样本的专项模块，其他失败仍需排查。
 
@@ -166,6 +166,8 @@ pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-network-local.ps1
 第一条检查请求构造、证据判定和宿主回环夹具，不启动 MXC。第二条在真实 MXC 中逐组采样，默认只用 `127.0.0.1`。要单独检查其他本机地址，在受控测试网络上给第二条命令加 `-HostAddress` 并指定本机网卡已分配的单个 IPv4 单播地址。此时宿主和容器会在该地址短暂监听随机端口，记录对应 Windows 网络类别。不要指定第三方地址或开放防火墙。该样本不能作为独立私网节点。
 
 按行查看 JSON 中的 `eih`、`phase`、`role`、`protocol`、`guestToHost` 和 `hostToGuest`。核对两侧监听端口、对照、发送、接收和错误码。程序退出成功只表示采样完成，完整结论按[网络验收矩阵](docs/shell-network-execution-plan.md#网络验收矩阵)另行判定。保留原始输出时放在忽略的 `target` 下，提交记录只写脱敏摘要。
+
+[外部隔离脚本](scripts/windows/acceptance/test-mxc-network-external.ps1)需要本机网卡地址、独立局域网对端地址和该受控对端的 SSH 连接目标。即使省略公网 TCP 和 DNS 目标，脚本仍会连接局域网对端，并通过系统解析器查询 `example.com` 和随机测试域名。脚本不改动防火墙。
 
 ## 增加内置构建环境
 

@@ -1,6 +1,6 @@
 # Shell 网络权限设计
 
-**当前状态**　正式 Shell、受控 Git 和健康检查仍然禁网。[三开关模型](../crates/forgemcp-protocol/src/shell_network.rs)用于方向推导和[独立测试程序](../crates/forgemcp-native-sandbox/examples/pc2-network/main.rs)。没有可用的联网参数或面板开关。实施与验证范围见[执行计划](shell-network-execution-plan.md#进度表)。
+**当前状态**　正式 Shell、受控 Git 和健康检查仍然禁网。[三开关模型](../crates/forgemcp-protocol/src/shell_network.rs)用于方向推导和[独立测试程序](../crates/forgemcp-native-sandbox/examples/pc2-network/main.rs)。[本机存储契约](../crates/forgemcp-server/src/project_registry/shell_network.rs)已覆盖 `000`/`001` 授权与版本管理，但尚未接通运行时执行，也没有可用的联网 CLI、MCP 参数或面板开关。实施与验证范围见[执行计划](shell-network-execution-plan.md#进度表)。
 
 ## 设计决定
 

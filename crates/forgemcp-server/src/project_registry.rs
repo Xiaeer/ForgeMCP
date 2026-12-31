@@ -5,6 +5,7 @@ use forgemcp_platform::{
     FileIdentity, atomic_replace_file, file_identity, file_inspection, open_directory_no_follow,
     open_exclusive_lock_file, open_read_no_follow,
 };
+use forgemcp_protocol::shell_network::{NetworkSwitches, ShellNetworkRole};
 use forgemcp_protocol::tool_setup::{MAX_SETUP_BYTES, ToolSetup};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,6 +16,11 @@ use std::time::SystemTime;
 use uuid::Uuid;
 
 pub(crate) mod environments;
+pub mod shell_network;
+pub use shell_network::{
+    ShellNetworkAuthorizationCheck, ShellNetworkChange, ShellNetworkGrant, ShellNetworkPolicy,
+    ShellNetworkSlotState,
+};
 
 // A v3 installation must never be interpreted as a set of MXC grants.
 const REGISTRY_FORMAT_VERSION: u32 = 2;
@@ -324,6 +330,8 @@ pub struct ProjectRecord {
     pub auto_user_tools: bool,
     #[serde(default = "legacy_client_access")]
     pub client_access: BTreeMap<String, WorkspaceMode>,
+    #[serde(default, skip_serializing_if = "ShellNetworkPolicy::is_default")]
+    pub shell_network: ShellNetworkPolicy,
     pub shell_state: ProjectShellState,
 }
 
@@ -462,6 +470,107 @@ impl ProjectRegistry {
             .ok_or_else(|| anyhow::anyhow!("Project alias '{alias}' is not registered."))
     }
 
+    pub fn find_by_id(&self, project_id: Uuid) -> Result<&ProjectRecord> {
+        self.document
+            .projects
+            .iter()
+            .find(|project| project.project_id == project_id)
+            .ok_or_else(|| anyhow::anyhow!("Project ID '{project_id}' is not registered."))
+    }
+
+    pub fn shell_network_state(
+        &self,
+        project_id: Uuid,
+        client: &str,
+        role: ShellNetworkRole,
+    ) -> Result<ShellNetworkSlotState> {
+        validate_client(client)?;
+        let record = self.find_by_id(project_id)?;
+        Ok(record.shell_network_state(client, role))
+    }
+
+    pub fn set_shell_network(
+        &mut self,
+        project_id: Uuid,
+        client: &str,
+        role: ShellNetworkRole,
+        switches: NetworkSwitches,
+        expected_version: u64,
+    ) -> Result<ShellNetworkChange> {
+        self.require_no_broker_operation()?;
+        validate_client(client)?;
+        if !shell_network::is_pc3_selectable(switches) {
+            bail!(
+                "Only disabled (000) and host-only loopback (001) Shell network combinations are supported."
+            );
+        }
+        let record = self.find_by_id(project_id)?;
+        let current = record.shell_network_state(client, role);
+        if current.policy_version != expected_version {
+            bail!(
+                "Shell network authorization changed (expected version {expected_version}, current {}). Refresh and retry.",
+                current.policy_version
+            );
+        }
+        if !switches.is_disabled() {
+            if record.shell_state != ProjectShellState::Ready {
+                bail!(
+                    "Enable and verify the project sandbox before authorizing Shell network access."
+                );
+            }
+            if record.client_access.get(client).copied() != Some(WorkspaceMode::SandboxedExec) {
+                bail!(
+                    "Grant sandboxed-exec access to client '{client}' before authorizing Shell network access."
+                );
+            }
+        }
+        if current.switches == switches {
+            return Ok(ShellNetworkChange {
+                project_id,
+                role,
+                switches: current.switches,
+                grant_version: current.grant_version,
+                policy_version: current.policy_version,
+                changed: false,
+            });
+        }
+        let _lease = self.lease_for_update(project_id)?;
+        let mut next = self.document.clone();
+        let project = next
+            .projects
+            .iter_mut()
+            .find(|project| project.project_id == project_id)
+            .expect("registered project");
+        let change = project.shell_network.set_grant(
+            project_id,
+            client,
+            role,
+            switches,
+            expected_version,
+        )?;
+        increment_generation(&mut next)?;
+        validate_document(&next, &self.data_root)?;
+        save_document(&self.data_root, &next)?;
+        self.document = next;
+        Ok(change)
+    }
+
+    pub fn revoke_shell_network(
+        &mut self,
+        project_id: Uuid,
+        client: &str,
+        role: ShellNetworkRole,
+        expected_version: u64,
+    ) -> Result<ShellNetworkChange> {
+        self.set_shell_network(
+            project_id,
+            client,
+            role,
+            NetworkSwitches::DISABLED,
+            expected_version,
+        )
+    }
+
     pub fn add(
         &mut self,
         configured_project_root: &Path,
@@ -563,6 +672,7 @@ impl ProjectRegistry {
             excluded_tool_roots: Vec::new(),
             auto_user_tools: true,
             client_access: BTreeMap::from([("local".to_owned(), WorkspaceMode::SandboxedExec)]),
+            shell_network: ShellNetworkPolicy::default(),
             shell_state: if enable_shell {
                 ProjectShellState::Pending
             } else {
@@ -652,6 +762,9 @@ impl ProjectRegistry {
         }
         let mut next = self.document.clone();
         next.projects[index].shell_state = shell_state;
+        if shell_state != ProjectShellState::Ready {
+            next.projects[index].shell_network.revoke_all()?;
+        }
         // A user may have initialized or removed a repository since adding
         // the folder. Refresh on successful verification, under the lease.
         if shell_state == ProjectShellState::Ready {
@@ -688,6 +801,9 @@ impl ProjectRegistry {
             project.client_access.insert(client.to_owned(), mode);
         } else {
             project.client_access.remove(client);
+        }
+        if access != Some(WorkspaceMode::SandboxedExec) {
+            project.shell_network.revoke_client(client)?;
         }
         increment_generation(&mut next)?;
         validate_document(&next, &self.data_root)?;
@@ -1923,6 +2039,7 @@ fn validate_document(document: &RegistryDocument, data_root: &Path) -> Result<()
         for client in project.client_access.keys() {
             validate_client(client)?;
         }
+        project.shell_network.validate(project)?;
         // Reserve space for revoking every outstanding manual grant.
         if project.excluded_tool_roots.len() + project.tool_roots.len() > 128
             || project.excluded_tool_roots.iter().any(|p| {
