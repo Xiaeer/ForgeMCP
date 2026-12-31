@@ -18,8 +18,8 @@ use uuid::Uuid;
 pub(crate) mod environments;
 pub mod shell_network;
 pub use shell_network::{
-    ShellNetworkAuthorizationCheck, ShellNetworkChange, ShellNetworkGrant, ShellNetworkPolicy,
-    ShellNetworkSlotState,
+    ShellNetworkAuthorizationCheck, ShellNetworkChange, ShellNetworkGrant, ShellNetworkLaunchGrant,
+    ShellNetworkPolicy, ShellNetworkSlotState,
 };
 
 // A v3 installation must never be interpreted as a set of MXC grants.

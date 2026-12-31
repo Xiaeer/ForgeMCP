@@ -5,6 +5,7 @@ use crate::{
     RunnerResult, ShellExecutionResult, ShellRequest,
 };
 use forgemcp_platform::{fill_secure_random, open_read_no_follow};
+use forgemcp_protocol::shell_network_request::{SHELL_NETWORK_V1_HOST_ONLY, ShellNetworkRequestV1};
 use forgemcp_protocol::tool_setup::ToolSetup;
 use forgemcp_workspace::{SafeFs, WorkspaceChange};
 use regex::{Regex, RegexBuilder};
@@ -481,6 +482,8 @@ enum HelperRequest<'a> {
         tool_setup: Option<&'a ToolSetup>,
         #[serde(rename = "toolBindings", skip_serializing_if = "Option::is_none")]
         tool_bindings: Option<&'a str>,
+        #[serde(rename = "shellNetworkV1", skip_serializing_if = "Option::is_none")]
+        shell_network: Option<ShellNetworkRequestV1>,
         command: &'a str,
         cwd: &'a str,
         #[serde(rename = "timeoutSeconds")]
@@ -547,10 +550,18 @@ struct HelperVerifyResult {
     network: String,
     #[serde(default)]
     git_available: bool,
+    #[serde(default)]
+    shell_network_v1: Vec<String>,
 }
 
 fn verification_matches(result: &HelperVerifyResult, expected_network: &str) -> bool {
-    result.verified && result.backend == MXC_BACKEND && result.network == expected_network
+    result.verified
+        && result.backend == MXC_BACKEND
+        && result.network == expected_network
+        && result
+            .shell_network_v1
+            .iter()
+            .all(|mode| mode == SHELL_NETWORK_V1_HOST_ONLY)
 }
 
 pub struct MxcRunner {
@@ -559,6 +570,7 @@ pub struct MxcRunner {
     quarantined: AtomicBool,
     unavailable: AtomicBool,
     git_available: AtomicBool,
+    host_loopback_verified: AtomicBool,
     active_helpers: Arc<AtomicUsize>,
     peak_helpers: Arc<AtomicUsize>,
     project_root_patterns: Vec<Regex>,
@@ -611,6 +623,7 @@ impl MxcRunner {
             quarantined: AtomicBool::new(false),
             unavailable: AtomicBool::new(false),
             git_available: AtomicBool::new(git_available),
+            host_loopback_verified: AtomicBool::new(false),
             active_helpers: Arc::new(AtomicUsize::new(0)),
             peak_helpers: Arc::new(AtomicUsize::new(0)),
             project_root_patterns,
@@ -777,6 +790,12 @@ impl IsolatedRunner for MxcRunner {
         self.configuration.git_available && self.git_available.load(Ordering::Acquire)
     }
 
+    fn host_loopback_available(&self) -> bool {
+        !self.is_quarantined()
+            && !self.unavailable.load(Ordering::Acquire)
+            && self.host_loopback_verified.load(Ordering::Acquire)
+    }
+
     fn verify_available(&self, cancellation: CancellationToken) -> RunnerFuture<'_, ()> {
         Box::pin(async move {
             let result: HelperVerifyResult = self
@@ -790,9 +809,17 @@ impl IsolatedRunner for MxcRunner {
             self.git_available
                 .store(result.git_available, Ordering::Release);
             if !verification_matches(&result, &self.configuration.network) {
+                self.host_loopback_verified.store(false, Ordering::Release);
                 self.quarantine();
                 return Err(RunnerError::denied("MXC helper verification failed."));
             }
+            self.host_loopback_verified.store(
+                result
+                    .shell_network_v1
+                    .iter()
+                    .any(|mode| mode == SHELL_NETWORK_V1_HOST_ONLY),
+                Ordering::Release,
+            );
             Ok(())
         })
     }
@@ -805,6 +832,16 @@ impl IsolatedRunner for MxcRunner {
     ) -> RunnerFuture<'_, ShellExecutionResult> {
         Box::pin(async move {
             validate_timeout(request.timeout_seconds)?;
+            if let Some(network) = request.network {
+                network
+                    .validate_for_role(request.access.role())
+                    .map_err(RunnerError::denied)?;
+                if !self.host_loopback_verified.load(Ordering::Acquire) {
+                    return Err(RunnerError::denied(
+                        "MXC host-loopback networking is unavailable for this runner.",
+                    ));
+                }
+            }
             let access = request.access.as_str();
             let output: HelperExecutionResult = self
                 .request(
@@ -820,6 +857,7 @@ impl IsolatedRunner for MxcRunner {
                             .tool_bindings
                             .as_deref()
                             .filter(|_| access == "workspace-write"),
+                        shell_network: request.network,
                         command: &request.command,
                         cwd: &request.cwd,
                         timeout_seconds: request.timeout_seconds,
@@ -1218,6 +1256,7 @@ mod tests {
                 access: "workspace-write",
                 tool_setup,
                 tool_bindings: None,
+                shell_network: None,
                 command: "echo ok",
                 cwd: ".",
                 timeout_seconds: 2,
@@ -1228,6 +1267,58 @@ mod tests {
         let wire = request(Some(&setup));
         assert_eq!(wire["toolSetupV1"]["ids"][0], "go");
         assert!(serde_json::from_value::<PreviousRequest>(wire).is_err());
+    }
+
+    #[test]
+    fn versioned_shell_network_cannot_be_silently_skipped_by_the_previous_helper() {
+        use forgemcp_protocol::shell_network::ShellNetworkRole;
+
+        #[derive(Deserialize)]
+        #[serde(tag = "operation", rename_all = "kebab-case", deny_unknown_fields)]
+        enum PreviousRequest {
+            Shell {
+                #[serde(rename = "access")]
+                _access: String,
+                #[serde(rename = "toolSetupV1")]
+                _setup: Option<ToolSetup>,
+                #[serde(rename = "toolBindings")]
+                _bindings: Option<String>,
+                #[serde(rename = "command")]
+                _command: String,
+                #[serde(rename = "cwd")]
+                _cwd: String,
+                #[serde(rename = "timeoutSeconds")]
+                _timeout: u64,
+            },
+        }
+        let offline = serde_json::to_value(HelperRequest::Shell {
+            access: "read-only",
+            tool_setup: None,
+            tool_bindings: None,
+            shell_network: None,
+            command: "echo ok",
+            cwd: ".",
+            timeout_seconds: 2,
+        })
+        .unwrap();
+        assert!(offline.get("shellNetworkV1").is_none());
+        assert!(serde_json::from_value::<PreviousRequest>(offline).is_ok());
+
+        let host_only = ShellNetworkRequestV1::host_only(ShellNetworkRole::ReadOnly, 3).unwrap();
+        let online = serde_json::to_value(HelperRequest::Shell {
+            access: "read-only",
+            tool_setup: None,
+            tool_bindings: None,
+            shell_network: Some(host_only),
+            command: "echo ok",
+            cwd: ".",
+            timeout_seconds: 2,
+        })
+        .unwrap();
+        assert_eq!(online["shellNetworkV1"]["mode"], "host-only");
+        assert_eq!(online["shellNetworkV1"]["role"], "read-only");
+        assert_eq!(online["shellNetworkV1"]["grantVersion"], 3);
+        assert!(serde_json::from_value::<PreviousRequest>(online).is_err());
     }
 
     #[test]
@@ -1408,16 +1499,26 @@ mod tests {
             backend: "mxc-process-v1".into(),
             network: "none".into(),
             git_available: true,
+            shell_network_v1: vec!["host-only".into()],
         };
         let legacy = HelperVerifyResult {
             verified: true,
             backend: "unsupported-backend".into(),
             network: "none".into(),
             git_available: true,
+            shell_network_v1: vec![],
+        };
+        let unknown_mode = HelperVerifyResult {
+            verified: true,
+            backend: "mxc-process-v1".into(),
+            network: "none".into(),
+            git_available: true,
+            shell_network_v1: vec!["internet-only".into()],
         };
 
         assert!(verification_matches(&current, "none"));
         assert!(!verification_matches(&legacy, "none"));
         assert!(!verification_matches(&current, "proxy"));
+        assert!(!verification_matches(&unknown_mode, "none"));
     }
 }

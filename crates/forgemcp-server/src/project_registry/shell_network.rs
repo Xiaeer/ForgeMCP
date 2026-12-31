@@ -7,6 +7,7 @@ use crate::config::{WorkspaceMode, validate_client};
 use crate::project_registry::{ProjectRecord, ProjectShellState};
 use anyhow::{Result, bail};
 use forgemcp_protocol::shell_network::{NetworkSwitches, ShellNetworkRole};
+use forgemcp_protocol::shell_network_request::ShellNetworkRequestV1;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -14,9 +15,10 @@ use uuid::Uuid;
 pub const SHELL_NETWORK_FORMAT_VERSION: u32 = 1;
 const MAX_SHELL_NETWORK_GRANTS: usize = 128;
 
-/// Combinations verified for production MXC execution.
-/// Remains empty until PC2 external network isolation and DNS checks finish.
-pub const PRODUCTION_VERIFIED_NETWORK_COMBINATIONS: &[NetworkSwitches] = &[];
+/// Combinations verified in PC2 for per-call MXC execution (`001` host loopback).
+/// Internet, private-network and custom combinations remain unverified and blocked.
+pub const VERIFIED_EXECUTION_NETWORK_COMBINATIONS: &[NetworkSwitches] =
+    &[NetworkSwitches::HOST_ONLY];
 
 /// PC3 only handles default-deny (`000`) and host-only loopback (`001`).
 /// Internet, private-network and custom combinations remain deferred.
@@ -162,6 +164,36 @@ pub struct ShellNetworkAuthorizationCheck<'a> {
     pub role: ShellNetworkRole,
     pub requested_switches: NetworkSwitches,
     pub expected_grant_version: u64,
+}
+
+/// Per-call authorization snapshot captured at admission and re-checked right
+/// before launching the one-shot helper (shared by `wait` and `background`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShellNetworkLaunchGrant {
+    pub project_id: Uuid,
+    pub client: String,
+    pub client_max_access: WorkspaceMode,
+    pub role: ShellNetworkRole,
+    pub switches: NetworkSwitches,
+    pub grant_version: u64,
+}
+
+impl ShellNetworkLaunchGrant {
+    pub fn check(&self) -> ShellNetworkAuthorizationCheck<'_> {
+        ShellNetworkAuthorizationCheck {
+            project_id: self.project_id,
+            client: &self.client,
+            client_max_access: self.client_max_access,
+            role: self.role,
+            requested_switches: self.switches,
+            expected_grant_version: self.grant_version,
+        }
+    }
+
+    pub fn to_wire_request(&self) -> Result<ShellNetworkRequestV1> {
+        ShellNetworkRequestV1::from_verified_switches(self.switches, self.role, self.grant_version)
+            .map_err(anyhow::Error::msg)
+    }
 }
 
 impl ProjectRecord {
@@ -1396,15 +1428,11 @@ mod tests {
             requested_switches: NetworkSwitches::HOST_ONLY,
             expected_grant_version: 1,
         };
-        // Production verified set is empty in PC3: no non-zero grant can execute yet.
-        assert!(
-            project
-                .authorize_shell_network(check, PRODUCTION_VERIFIED_NETWORK_COMBINATIONS)
-                .is_err()
-        );
-        // With a synthetic verified set, only an exact project/client/role/switch/version matches.
-        let verified = [NetworkSwitches::HOST_ONLY];
-        let authorized = project.authorize_shell_network(check, &verified).unwrap();
+        // An empty verified set rejects even a stored 001 grant.
+        assert!(project.authorize_shell_network(check, &[]).is_err());
+        // With the PC2-verified set, only an exact project/client/role/switch/version matches.
+        let verified = VERIFIED_EXECUTION_NETWORK_COMBINATIONS;
+        let authorized = project.authorize_shell_network(check, verified).unwrap();
         assert_eq!(authorized.version(), 1);
         let other = registry
             .shell_network_state(other_id, check.client, check.role)
@@ -1446,7 +1474,7 @@ mod tests {
             },
         ] {
             assert!(
-                project.authorize_shell_network(wrong, &verified).is_err(),
+                project.authorize_shell_network(wrong, verified).is_err(),
                 "{wrong:?}"
             );
         }
@@ -1454,7 +1482,7 @@ mod tests {
             .revoke_shell_network(id, check.client, check.role, 1)
             .unwrap();
         let revoked = registry.find_by_id(id).unwrap();
-        assert!(revoked.authorize_shell_network(check, &verified).is_err());
+        assert!(revoked.authorize_shell_network(check, verified).is_err());
     }
 
     #[test]

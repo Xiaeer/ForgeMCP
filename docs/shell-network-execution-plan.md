@@ -2,17 +2,17 @@
 
 **当前只推进本地回环（`001`，仅访问本机）。** 默认保持禁网（`000`）。仅访问互联网、本机与互联网、局域网通信和自定义组合暂缓开发。保留[三开关模型](shell-network-design.md#预设与自定义)及八组对照测试。精细过滤和代理模式均无开发计划。
 
-`001` 只请求 MXC 的宿主回环开关 H。实测可通过回环地址和本机网卡地址双向通信。两轮外部采样中，独立局域网对端未收到容器发出的标记。公网出站、DNS 和局域网入站仍待补验。PC3 已完成本机授权存储与撤销的离线验收。正式 Shell 仍禁网，未提供联网 CLI、MCP 参数或面板开关。
+`001` 只请求 MXC 的宿主回环开关 H。实测可通过回环地址和本机网卡地址双向通信。两轮外部采样中，独立局域网对端未收到容器发出的标记，公网出站和 DNS 仍需受控对端核对，公网入站、局域网入站和 IPv6 仍待补验。PC3（本机授权与存储）及 PC4（版本化单次内部隔离策略与真实 MXC 验收）均已通过。正式 MCP Shell 仍禁网，尚未开放联网 CLI、MCP 参数或面板开关（留待 PC5）。
 
 ## 进度表
 
 | 阶段 | 依赖 | 状态 | 交付范围 |
 | --- | --- | --- | --- |
 | PC1 三开关模型 | 现有禁网基线 | 离线已验收 | 四个预设、自定义、八组方向推导及正式禁网回归 |
-| PC2 原生能力验证 | PC1 | 本机已采样，外部隔离与 DNS 待补验 | 用独立测试程序验证 `000`/`001` 的回环、本机网卡、局域网对端、公网出站与 DNS |
+| PC2 原生能力验证 | PC1 | `000`/`001` 本机与出站已采样，外部隔离与 DNS 待补验 | 用独立测试程序验证 `000`/`001` 的回环、本机网卡、局域网对端、公网出站与 DNS |
 | PC3 本机授权 | PC1、PC2 本机采样 | 离线已验收 | 只处理禁网和仅访问本机，按项目、客户端、Shell 角色管理授权版本 |
-| PC4 单次隔离策略 | PC2 对应组合、PC3 | 待补齐对应组合的验收证据 | 逐调用构造与复核，验证文件及执行边界 |
-| PC5 调用与管理 | PC4 | 待开始 | 本机确认及撤销、两种 Shell、任务、兼容和拒绝测试 |
+| PC4 单次隔离策略 | PC2 对应组合、PC3 | 真机已验收 | 版本化内部单次请求、准入与启动前二次复核、文件/工具/`.git`/并发/清理边界 |
+| PC5 调用与管理 | PC4 | 下一步 | 本机确认及撤销、两种 Shell、任务、兼容和拒绝测试 |
 | PC6 联合验收 | PC5 | 待开始 | 按组合决定是否交付，更新用户可见文档 |
 
 PC1 仅验证离线模型和现有禁网请求。PC2 起按组合记录“已验证 / 待补验 / 不支持”，只有同一后端上具备完整证据的组合能进入后续开放流程。没有可交付的联网组合时维持 `000`。
@@ -137,3 +137,20 @@ PC1 仅验证离线模型和现有禁网请求。PC2 起按组合记录“已验
 - 新增 10 项 `pc3_` 离线测试覆盖旧登记首次读取不写回、新增/升级默认禁网、未知字段与损坏记录、跨项目 UUID 篡改、版本冲突与 ABA 防重放、角色与客户端隔离、重复保存、降权与停用 Shell 原子撤权、删除重建与代号复用、活动锁与 `ProjectGateway` 活跃上下文阻断及撤权后失效、并发竞争、临时文件/迁移日志写入失败恢复，以及保存 `001` 授权后 `mxc::configuration` 仍固定输出 `network=none`。
 - Rust 格式检查、全工作区全目标检查、Clippy `-D warnings`、锁定离线全工作区测试（409 项通过，0 失败，0 忽略，含全部 21 项硬链接测试及 5 项 `pc2-network` 单测）、`generate-tool-catalog` 无差异确认、`build-desktop.ps1 -TestOnly -TestPanelBindings`（含 release 重建、PE/CRT、构建路径与 7 组 WPF 绑定测试）、改动 PowerShell 解析、架构、Tunnel、客户端更新及 `adapters/remote/test-remote-local.ps1`（回环 9 项）均通过。
 - 本阶段未接通联网执行、未增加 CLI/MCP/面板网络开关。正式请求维持 `000`。
+
+### 2026-12-31 · PC4 · 真机 MXC 验收
+
+- 在[内部网络请求契约](../crates/forgemcp-protocol/src/shell_network_request.rs)定义版本化 `ShellNetworkRequestV1::HostOnly`（`shellNetworkV1`），仅覆盖 `001`（`host-only`），显式携带 `role` 与正整数 `grantVersion`。
+- 在 [Runner](../crates/forgemcp-runner/src/mxc.rs) 与 [MXC 辅助程序](../crates/forgemcp-native-sandbox/src/mxc_runtime/policy.rs) 保持默认无请求路径省略 `shellNetworkV1`、基础配置固定 `network=none`；`Verify` 保持禁网并通过 `v1::probe` 探测宿主回环支持后上报 `shell_network_v1: ["host-only"]`，防止旧辅助程序或不支持的后端被误用；将 `Request::Verify` 与 `Request::GitStatus` 改为结构体变体，配合 `deny_unknown_fields` 严格拒绝在 `verify`、受控 Git 或 Shell 上附加未知字段、非 `host-only` 策略、角色错配或零版本。
+- 在[任务管理器](../crates/forgemcp-server/src/task_manager.rs)与[项目网关](../crates/forgemcp-server/src/project_gateway.rs)为 `wait` 和 `background` 路径接入统一准入校验与出队/等待写入锁后的启动前二次复核（重新加载登记并核对项目 UUID、根身份、客户端、角色、授权版本与后端支持，拒绝扩大权限或静默降级）。`NetworkLaunchVerifier` 改为持有 `Weak<dyn IsolatedRunner>`，修复验收初跑暴露的已初始化项目空闲释放引用计数问题，并补加回归单测。诊断日志新增脱敏模式字段（`none` / `host-only`），受控 Git、工具发现与 `forgemcp doctor` 保持禁网。
+- 在同一 Windows x64 `10.0.26300.0` 普通用户会话与 `mxc-sdk 1.2.0` 上，用临时 release 副本和合成项目运行[PC4 真机脚本](../scripts/windows/acceptance/test-mxc-pc4-local.ps1)与 [pc4-network-acceptance](../crates/forgemcp-server/examples/pc4-network-acceptance.rs)，分别对 IPv4 回环（`127.0.0.1`）与本机网卡 IPv4 地址完成两轮验收（每轮 8 组场景全部通过，`unexpectedHostPackets=0`）：
+  1. `doctor` 与 `Verify` 保持 `network=none` 且上报 `host-only` 支持；受控 `git_status` 与工具发现保持离线；`000` 只读与写入型基线均无包送达。
+  2. `001` 只读 Shell 的 `wait` 路径验证父子进程双向 TCP/UDP 共 8 次收发，`background` 验证单进程双向收发。工作区、工具目录与 `.git` 写保护、相邻项目隔离及独立临时目录清理通过。`dns.lookups` 按 `000`/`001` 和读写角色分别记录解析 `example.com` 的地址数量或套接字错误码。本轮 IPv4 回环复测的四次查询均返回 `11001`。解析失败不能证明 DNS 被阻断，`dns.isolation` 保持 `unverified`。
+  3. 角色错配、未授权写入角色、陈旧/零版本及未验证组合（`100`/`010`/`111`）7 项全部拒绝且零文件副作用。
+  4. 授权 `001` 写入型 Shell 完整执行内置 Go 绑定（`GOROOT`、`GOPROXY=off`、项目私有 `GOPATH`）与 `append` 自定义脚本、父子双进程双向 8 组标记、工作区变更上报，同时保持 `.git`、只读工具目录与相邻项目边界，受控 `git_status` 离线检出变更。
+  5. 同项目 `[001, 000]` 并发、跨项目（`alpha=001` / `beta=000`）并发与隔离、跨客户端（`local` vs `gateway`）隔离均无串流或越权。
+  6. `001` 超时（3 秒）与后台取消均确认终止子进程树并清理私有临时目录，随后 `000` 调用保持禁网。
+  7. 活动 `001` 任务持有项目租约时阻断撤权；任务结束并空闲释放后撤权成功且不影响另一角色；撤权旧版本写入零副作用；单调重授后防 ABA 重放旧版本，新版本恢复双向通信。
+  8. 直接向真实辅助程序发送 8 组非法/越权线协议帧（向 `verify`/`git-status` 注入 `shellNetworkV1`、未知 `network`/`shellNetworkV2` 字段、`internet-only`、角色错配、`grantVersion=0`、顶层 `network`）及向 `MxcRunner::open` 传非 `none` 配置均被拒绝。
+- 同步复跑并全部通过现有正式路径回归：`build-desktop.ps1 -TestOnly -TestPanel`（含路径重映射 release 构建、PE/CRT、全部 WPF 面板/托盘/绑定与 MXC doctor）、`test-mxc-source-local.ps1`（`-WithRust -RepositoryCheck`、`-PanelScratch`、`-ProjectBindings`、`-MultiEnvironment`、`-CustomScriptModes`）、`adapters/remote/test-remote-local.ps1 -WithMxc`，以及工作区全部 Rust 检查（415 项通过，0 失败，0 忽略，含全部硬链接测试）、`generate-tool-catalog` 无差异、脚本解析、架构与 Tunnel/客户端更新检查。
+- 正式 MCP Shell 工具契约（`tool-catalog.json`）、CLI 与桌面面板尚未开放联网参数或开关；下一步进入 PC5。

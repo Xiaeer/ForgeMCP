@@ -92,6 +92,7 @@ fn run_git(
             timeout_seconds: 60,
             extra_environment: environment,
             allow_git_capability: true,
+            shell_network: None,
         },
     )?
     .command)

@@ -1,3 +1,4 @@
+use forgemcp_protocol::shell_network_request::ShellNetworkRequestV1;
 use forgemcp_runner::{
     IsolatedRunner, NativeShellAccess, RunnerError, ShellExecutionResult, ShellRequest,
 };
@@ -13,6 +14,16 @@ use uuid::Uuid;
 
 use crate::diagnostics::{self, CallContext};
 use crate::handler::command_output_value;
+use crate::project_registry::ShellNetworkLaunchGrant;
+
+pub(crate) type NetworkLaunchVerifier = Arc<
+    dyn Fn(
+            &ShellNetworkLaunchGrant,
+            NativeShellAccess,
+        ) -> Result<ShellNetworkRequestV1, RunnerError>
+        + Send
+        + Sync,
+>;
 
 const MAX_TASKS_PER_KIND: usize = 20;
 const MAX_RUNNING_PER_KIND: usize = 2;
@@ -52,6 +63,7 @@ impl TaskStatus {
 enum TaskKind {
     Shell {
         access: NativeShellAccess,
+        network: Option<ShellNetworkLaunchGrant>,
         command: String,
         cwd: String,
         execution: Option<ShellExecutionResult>,
@@ -79,12 +91,14 @@ impl ManagedTask {
         command: String,
         cwd: String,
         access: NativeShellAccess,
+        network: Option<ShellNetworkLaunchGrant>,
         timeout_seconds: u64,
     ) -> Self {
         Self {
             id: Uuid::new_v4(),
             kind: TaskKind::Shell {
                 access,
+                network,
                 command,
                 cwd,
                 execution: None,
@@ -127,11 +141,11 @@ impl ManagedTask {
     }
 }
 
-pub(crate) struct TaskToolResult {
+pub struct TaskToolResult {
     pub structured: Value,
 }
 
-pub(crate) enum ShellWaitResult {
+pub enum ShellWaitResult {
     Completed(ShellExecutionResult),
     Task(TaskToolResult),
 }
@@ -176,6 +190,7 @@ pub struct ExecutionTaskManager {
     workspace: Arc<SafeFs>,
     runner: Arc<dyn IsolatedRunner>,
     mutation_gate: Arc<Mutex<()>>,
+    network_verifier: Option<NetworkLaunchVerifier>,
     state: Mutex<TaskState>,
     shutdown: CancellationToken,
     activity: Notify,
@@ -191,6 +206,7 @@ impl ExecutionTaskManager {
             workspace,
             runner,
             mutation_gate,
+            network_verifier: None,
             state: Mutex::new(TaskState {
                 tasks: HashMap::new(),
                 active_shells: 0,
@@ -201,12 +217,38 @@ impl ExecutionTaskManager {
         })
     }
 
-    pub fn new_gateway(
+    pub(crate) fn new_gateway_with_network(
         workspace: Arc<SafeFs>,
         runner: Arc<dyn IsolatedRunner>,
         mutation_gate: Arc<Mutex<()>>,
+        network_verifier: NetworkLaunchVerifier,
     ) -> Arc<Self> {
-        Self::new(workspace, runner, mutation_gate)
+        Arc::new(Self {
+            workspace,
+            runner,
+            mutation_gate,
+            network_verifier: Some(network_verifier),
+            state: Mutex::new(TaskState {
+                tasks: HashMap::new(),
+                active_shells: 0,
+                closing: false,
+            }),
+            shutdown: CancellationToken::new(),
+            activity: Notify::new(),
+        })
+    }
+
+    fn verify_network_launch(
+        &self,
+        grant: &ShellNetworkLaunchGrant,
+        access: NativeShellAccess,
+    ) -> Result<ShellNetworkRequestV1, RunnerError> {
+        let Some(verifier) = &self.network_verifier else {
+            return Err(RunnerError::denied(
+                "Shell network authorization verifier is unavailable.",
+            ));
+        };
+        verifier(grant, access)
     }
 
     pub(crate) async fn execute_shell(
@@ -217,10 +259,31 @@ impl ExecutionTaskManager {
         timeout_seconds: u64,
         request_cancellation: CancellationToken,
     ) -> Result<ShellWaitResult, String> {
+        self.execute_shell_with_network(
+            command,
+            cwd,
+            access,
+            None,
+            timeout_seconds,
+            request_cancellation,
+        )
+        .await
+    }
+
+    pub async fn execute_shell_with_network(
+        self: &Arc<Self>,
+        command: String,
+        cwd: String,
+        access: NativeShellAccess,
+        network: Option<ShellNetworkLaunchGrant>,
+        timeout_seconds: u64,
+        request_cancellation: CancellationToken,
+    ) -> Result<ShellWaitResult, String> {
         self.execute_shell_with_wait_limit(
             command,
             cwd,
             access,
+            network,
             timeout_seconds,
             request_cancellation,
             SHELL_WAIT_LIMIT,
@@ -228,20 +291,26 @@ impl ExecutionTaskManager {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_shell_with_wait_limit(
         self: &Arc<Self>,
         command: String,
         cwd: String,
         access: NativeShellAccess,
+        network: Option<ShellNetworkLaunchGrant>,
         timeout_seconds: u64,
         request_cancellation: CancellationToken,
         wait_limit: Duration,
     ) -> Result<ShellWaitResult, String> {
         validate_timeout(timeout_seconds)?;
+        if let Some(grant) = &network {
+            self.verify_network_launch(grant, access)
+                .map_err(|error| error.message().to_owned())?;
+        }
         let (id, mut wait_guard) = {
             let mut state = self.state.lock().await;
             admit_shell(&mut state, true)?;
-            let mut task = ManagedTask::shell(command, cwd, access, timeout_seconds);
+            let mut task = ManagedTask::shell(command, cwd, access, network, timeout_seconds);
             task.status = TaskStatus::Running;
             task.started_at = Some(now());
             let id = task.id;
@@ -299,10 +368,26 @@ impl ExecutionTaskManager {
         access: NativeShellAccess,
         timeout_seconds: u64,
     ) -> Result<TaskToolResult, String> {
+        self.start_shell_with_network(command, cwd, access, None, timeout_seconds)
+            .await
+    }
+
+    pub async fn start_shell_with_network(
+        self: &Arc<Self>,
+        command: String,
+        cwd: String,
+        access: NativeShellAccess,
+        network: Option<ShellNetworkLaunchGrant>,
+        timeout_seconds: u64,
+    ) -> Result<TaskToolResult, String> {
         validate_timeout(timeout_seconds)?;
+        if let Some(grant) = &network {
+            self.verify_network_launch(grant, access)
+                .map_err(|error| error.message().to_owned())?;
+        }
         let mut state = self.state.lock().await;
         admit_shell(&mut state, false)?;
-        let task = ManagedTask::shell(command, cwd, access, timeout_seconds);
+        let task = ManagedTask::shell(command, cwd, access, network, timeout_seconds);
         let id = task.id;
         state.tasks.insert(id, task);
         let result = state.tasks[&id].public();
@@ -408,32 +493,57 @@ impl ExecutionTaskManager {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn invoke_shell(
         &self,
         command: String,
         cwd: String,
         access: NativeShellAccess,
+        network: Option<ShellNetworkLaunchGrant>,
         timeout_seconds: u64,
         cancellation: CancellationToken,
         task_id: Option<Uuid>,
     ) -> Result<ShellExecutionResult, RunnerError> {
-        let mut command_log = diagnostics::start_command(&cwd, access, timeout_seconds, task_id);
-        let log_cancellation = command_log.as_ref().map(|_| cancellation.clone());
-        let request = ShellRequest {
-            command,
-            cwd,
-            access,
-            timeout_seconds,
+        let network_mode = if network.is_some() {
+            "host-only"
+        } else {
+            "none"
         };
+        let mut command_log =
+            diagnostics::start_command(&cwd, access, network_mode, timeout_seconds, task_id);
+        let log_cancellation = command_log.as_ref().map(|_| cancellation.clone());
         let result = if access == NativeShellAccess::WorkspaceWrite {
             let wait_phase = crate::diagnostics::phase("mutation_lock_wait");
             let _guard = self.mutation_gate.lock().await;
             drop(wait_phase);
+            // Re-verify authorization right before launching after queue/lock wait.
+            let verified_network = match &network {
+                Some(grant) => Some(self.verify_network_launch(grant, access)?),
+                None => None,
+            };
+            let request = ShellRequest {
+                command,
+                cwd,
+                access,
+                timeout_seconds,
+                network: verified_network,
+            };
             let _phase = crate::diagnostics::phase("runner_request");
             self.runner
                 .execute_shell(self.workspace.clone(), request, cancellation)
                 .await
         } else {
+            let verified_network = match &network {
+                Some(grant) => Some(self.verify_network_launch(grant, access)?),
+                None => None,
+            };
+            let request = ShellRequest {
+                command,
+                cwd,
+                access,
+                timeout_seconds,
+                network: verified_network,
+            };
             let _phase = crate::diagnostics::phase("runner_request");
             self.runner
                 .execute_shell(self.workspace.clone(), request, cancellation)
@@ -506,12 +616,21 @@ impl ExecutionTaskManager {
             match kind {
                 TaskKind::Shell {
                     access,
+                    network,
                     command,
                     cwd,
                     ..
                 } => {
-                    self.invoke_shell(command, cwd, access, timeout, cancellation, Some(id))
-                        .await
+                    self.invoke_shell(
+                        command,
+                        cwd,
+                        access,
+                        network,
+                        timeout,
+                        cancellation,
+                        Some(id),
+                    )
+                    .await
                 }
             }
         })
@@ -796,6 +915,7 @@ mod tests {
             id: Uuid::new_v4(),
             kind: TaskKind::Shell {
                 access: NativeShellAccess::ReadOnly,
+                network: None,
                 command: "dir".to_owned(),
                 cwd: ".".to_owned(),
                 execution: None,
@@ -902,6 +1022,7 @@ mod tests {
                 "long".to_owned(),
                 ".".to_owned(),
                 NativeShellAccess::ReadOnly,
+                None,
                 120,
                 request_cancellation.clone(),
                 Duration::from_millis(1),
@@ -936,6 +1057,7 @@ mod tests {
                 "long".to_owned(),
                 ".".to_owned(),
                 NativeShellAccess::WorkspaceWrite,
+                None,
                 300,
                 CancellationToken::new(),
                 Duration::from_millis(1),
@@ -1292,5 +1414,218 @@ mod tests {
                 .unwrap();
             assert!(accepted < completed);
         }
+    }
+
+    #[tokio::test]
+    async fn pc4_queued_background_and_wait_reverify_network_grant_before_launch_without_side_effects()
+     {
+        use crate::config::WorkspaceMode;
+        use forgemcp_protocol::shell_network::{NetworkSwitches, ShellNetworkRole};
+        use std::sync::atomic::AtomicU64;
+
+        struct RecordingRunner {
+            calls: Arc<AtomicUsize>,
+            last_network: Arc<std::sync::Mutex<Vec<Option<ShellNetworkRequestV1>>>>,
+        }
+
+        impl IsolatedRunner for RecordingRunner {
+            fn describe(&self) -> RunnerDescription {
+                DeniedRunner.describe()
+            }
+
+            fn verify_available(&self, _c: CancellationToken) -> RunnerFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn git_status(
+                &self,
+                _w: Arc<SafeFs>,
+                _c: CancellationToken,
+            ) -> RunnerFuture<'_, GitStatusResult> {
+                Box::pin(async { Err(RunnerError::denied("unused")) })
+            }
+
+            fn git_diff(
+                &self,
+                _w: Arc<SafeFs>,
+                _p: Option<&str>,
+                _s: bool,
+                _c: CancellationToken,
+            ) -> RunnerFuture<'_, CommandResult> {
+                Box::pin(async { Err(RunnerError::denied("unused")) })
+            }
+
+            fn execute_shell(
+                &self,
+                _w: Arc<SafeFs>,
+                request: ShellRequest,
+                _c: CancellationToken,
+            ) -> RunnerFuture<'_, ShellExecutionResult> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.last_network.lock().unwrap().push(request.network);
+                Box::pin(async move {
+                    Ok(ShellExecutionResult {
+                        changes: Vec::new(),
+                        truncated: false,
+                        history_recorded: false,
+                        result: CommandResult {
+                            command: request.command,
+                            exit_code: Some(0),
+                            signal: None,
+                            timed_out: false,
+                            truncated: false,
+                            output_limit_exceeded: false,
+                            termination_requested_by_server: false,
+                            termination_reason: None,
+                            duration_ms: 1,
+                            stdout: "ok".into(),
+                            stderr: String::new(),
+                        },
+                    })
+                })
+            }
+        }
+
+        let tree = TaskTree::new();
+        let workspace = Arc::new(SafeFs::open(&tree.root).unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let last_network = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runner = Arc::new(RecordingRunner {
+            calls: calls.clone(),
+            last_network: last_network.clone(),
+        });
+        let current_version = Arc::new(AtomicU64::new(1));
+        let verifier_version = current_version.clone();
+        let verifier: NetworkLaunchVerifier = Arc::new(move |grant, access| {
+            let live = verifier_version.load(Ordering::Acquire);
+            if grant.grant_version != live {
+                return Err(RunnerError::denied(
+                    "Shell network authorization version is stale.",
+                ));
+            }
+            if grant.role != access.role() {
+                return Err(RunnerError::denied("Shell network role mismatch."));
+            }
+            grant
+                .to_wire_request()
+                .map_err(|e| RunnerError::denied(e.to_string()))
+        });
+        let mutation_gate = Arc::new(Mutex::new(()));
+        let manager = ExecutionTaskManager::new_gateway_with_network(
+            workspace,
+            runner,
+            mutation_gate.clone(),
+            verifier,
+        );
+        let project_id = Uuid::new_v4();
+        let write_grant = ShellNetworkLaunchGrant {
+            project_id,
+            client: "local".into(),
+            client_max_access: WorkspaceMode::SandboxedExec,
+            role: ShellNetworkRole::WorkspaceWrite,
+            switches: NetworkSwitches::HOST_ONLY,
+            grant_version: 1,
+        };
+
+        // Admission rejects role mismatch and stale version immediately with zero launches.
+        assert!(
+            manager
+                .execute_shell_with_network(
+                    "echo bad-role".into(),
+                    ".".into(),
+                    NativeShellAccess::ReadOnly,
+                    Some(write_grant.clone()),
+                    10,
+                    CancellationToken::new(),
+                )
+                .await
+                .is_err()
+        );
+        let mut stale = write_grant.clone();
+        stale.grant_version = 99;
+        assert!(
+            manager
+                .start_shell_with_network(
+                    "echo stale".into(),
+                    ".".into(),
+                    NativeShellAccess::WorkspaceWrite,
+                    Some(stale),
+                    10,
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Queue a background write task while mutation_gate is held, then revoke/bump version.
+        let gate_guard = mutation_gate.lock().await;
+        let queued = manager
+            .start_shell_with_network(
+                "echo revoked-in-queue".into(),
+                ".".into(),
+                NativeShellAccess::WorkspaceWrite,
+                Some(write_grant.clone()),
+                10,
+            )
+            .await
+            .unwrap();
+        let queued_id = Uuid::parse_str(queued.structured["taskId"].as_str().unwrap()).unwrap();
+        current_version.store(2, Ordering::Release);
+        drop(gate_guard);
+
+        let status = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let current = manager.get(queued_id).await.unwrap().structured;
+                if current["status"] != "running" && current["status"] != "queued" {
+                    break current;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(status["status"], "failed");
+        assert!(status["error"].as_str().unwrap().contains("stale"));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "revoked queued task must never launch the helper or fall back to offline"
+        );
+
+        // Offline task still succeeds after revocation, and a freshly versioned grant succeeds.
+        let offline = manager
+            .execute_shell_with_network(
+                "echo offline".into(),
+                ".".into(),
+                NativeShellAccess::WorkspaceWrite,
+                None,
+                10,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(offline, ShellWaitResult::Completed(_)));
+        let mut updated = write_grant;
+        updated.grant_version = 2;
+        let online = manager
+            .execute_shell_with_network(
+                "echo online".into(),
+                ".".into(),
+                NativeShellAccess::WorkspaceWrite,
+                Some(updated),
+                10,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(online, ShellWaitResult::Completed(_)));
+        let recorded = last_network.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0], None);
+        assert_eq!(
+            recorded[1],
+            Some(ShellNetworkRequestV1::host_only(ShellNetworkRole::WorkspaceWrite, 2).unwrap())
+        );
+        manager.close().await.unwrap();
     }
 }

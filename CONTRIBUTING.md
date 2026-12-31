@@ -27,7 +27,7 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-运行 `cargo test -p forgemcp-server --lib p6_ --locked --offline` 检查旧登记首次读取和项目身份隔离，运行 `cargo test -p forgemcp-server --lib pc3_ --locked --offline` 检查 Shell 网络授权的本机存储契约与撤销边界（正式 Shell 仍保持禁网）。桌面旧偏好、真实隔离与独立工具链构建仍需分别验收。
+运行 `cargo test -p forgemcp-server --lib p6_ --locked --offline` 检查旧登记首次读取和项目身份隔离，运行 `cargo test -p forgemcp-server --lib pc3_ --locked --offline` 与 `cargo test -p forgemcp-server --lib pc4_ --locked --offline` 检查 Shell 网络授权存储、撤销、入队复核与空闲释放边界。普通 Windows 会话下可运行 `pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-pc4-local.ps1`（可选 `-HostAddress <本机IPv4>`）用临时 release 副本验收 PC4 单次 `001` 隔离策略与拒绝边界（正式 MCP Shell 工具仍保持禁网）。桌面旧偏好、真实隔离与独立工具链构建仍需分别验收。
 
 在禁止创建硬链接的 MXC 中，可单独验证文件历史的常规操作。以下命令只排除必须创建硬链接样本的专项模块，其他失败仍需排查。
 

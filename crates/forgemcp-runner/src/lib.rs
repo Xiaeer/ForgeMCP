@@ -40,6 +40,10 @@ pub trait IsolatedRunner: Send + Sync {
         false
     }
 
+    fn host_loopback_available(&self) -> bool {
+        false
+    }
+
     fn verify_available(&self, cancellation: CancellationToken) -> RunnerFuture<'_, ()>;
 
     fn git_status(

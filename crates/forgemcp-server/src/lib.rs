@@ -17,6 +17,14 @@ mod root_authorization;
 mod task_manager;
 mod tool_discovery;
 
+/// Internal execution boundary exports used by local PC4 acceptance examples.
+#[doc(hidden)]
+pub mod pc4_acceptance {
+    pub use crate::project_gateway::{ProjectContext, ProjectExecution, ProjectGateway};
+    pub use crate::read_limiter::ReadLimiter;
+    pub use crate::task_manager::{ExecutionTaskManager, ShellWaitResult, TaskToolResult};
+}
+
 use anyhow::{Context, Result};
 use config::GatewayConfiguration;
 use handler::ForgeMcpHandler;

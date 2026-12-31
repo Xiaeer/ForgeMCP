@@ -159,6 +159,19 @@ fn msvc_environment(
 }
 
 impl Request {
+    // Validate before creating directories, locking tools or opening MXC.
+    fn validate_shell_network(&self) -> Result<(), String> {
+        let Self::Shell {
+            access,
+            shell_network: Some(network),
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        network.validate_for_access(access).map_err(str::to_owned)
+    }
+
     // Validate before creating directories or granting the private tool home.
     fn has_tool_setup(&self) -> Result<bool, String> {
         let Self::Shell {
@@ -213,6 +226,7 @@ impl RuntimeConfig {
             excluded_tool_roots,
             request,
         } = launch;
+        request.validate_shell_network()?;
         let has_setup = request.has_tool_setup()?;
         if !project_root.path.is_absolute()
             || !project_storage.is_absolute()
@@ -462,7 +476,14 @@ pub(super) fn container_request(
     cwd: &Path,
     timeout_seconds: u64,
     environment: Vec<(String, String)>,
+    shell_network: Option<ShellNetworkRequestV1>,
 ) -> Result<ContainerRequest, String> {
+    if let Some(network) = shell_network {
+        if access == "git" {
+            return Err("Controlled Git cannot use Shell networking".into());
+        }
+        network.validate_for_access(access).map_err(str::to_owned)?;
+    }
     let mut filesystem = FilesystemPolicy::default();
     let root = config.project_root.path.display().to_string();
     let git = config.git_metadata.path.display().to_string();
@@ -488,19 +509,24 @@ pub(super) fn container_request(
         }
         _ => return Err("MXC access role is unavailable".into()),
     }
+    let host_loopback = match shell_network {
+        None => NetworkAction::Deny,
+        Some(ShellNetworkRequestV1::HostOnly { .. }) => NetworkAction::Allow,
+    };
     Ok(ContainerRequest {
         filesystem: Some(filesystem),
         containment: Containment::ProcessContainer(ProcessContainerConfig::default()),
         network: Some(NetworkPolicy {
             egress: Some(NetworkEgressPolicy {
                 default: Some(NetworkAction::Deny),
-                ..Default::default()
+                allow: None,
+                deny: None,
             }),
             ingress: Some(NetworkIngressPolicy {
                 default: Some(NetworkAction::Deny),
-                host_loopback: Some(NetworkAction::Deny),
+                host_loopback: Some(host_loopback),
             }),
-            ..Default::default()
+            runtime_config: None,
         }),
         // Disabling all Win32k calls prevents even the noninteractive
         // PowerShell startup check on Windows. Keep MXC's clipboard and
@@ -571,9 +597,16 @@ mod tests {
             _locks: vec![],
         };
         for access in ["read-only", "workspace-write", "git"] {
-            let request =
-                container_request(&config, access, "unused".into(), Path::new("."), 2, vec![])
-                    .unwrap();
+            let request = container_request(
+                &config,
+                access,
+                "unused".into(),
+                Path::new("."),
+                2,
+                vec![],
+                None,
+            )
+            .unwrap();
             let network = request.network.unwrap();
             let egress = network.egress.unwrap();
             let ingress = network.ingress.unwrap();
@@ -582,6 +615,111 @@ mod tests {
             assert_eq!(ingress.host_loopback, Some(NetworkAction::Deny), "{access}");
             assert!(egress.allow.is_none() && egress.deny.is_none(), "{access}");
             assert!(network.runtime_config.is_none(), "{access}");
+        }
+    }
+
+    #[test]
+    fn shell_network_v1_validates_role_version_and_builds_explicit_001_policy() {
+        let config = RuntimeConfig {
+            project_root: Boundary {
+                path: "project".into(),
+                identity: Identity { device: 1, file: 1 },
+            },
+            scratch_root: "scratch".into(),
+            git_metadata: GitBoundary {
+                path: "project/.git".into(),
+                identity: Some(Identity { device: 1, file: 2 }),
+                kind: GitMetadataKind::Directory,
+            },
+            shell: Tool {
+                path: "shell".into(),
+                sha256: String::new(),
+            },
+            git: None,
+            tool_home: None,
+            tool_roots: vec![],
+            read_roots: vec![],
+            path: vec![],
+            compiler_environment: BTreeMap::new(),
+            _locks: vec![],
+        };
+        for (access, role) in [
+            ("read-only", ShellNetworkRole::ReadOnly),
+            ("workspace-write", ShellNetworkRole::WorkspaceWrite),
+        ] {
+            let valid = ShellNetworkRequestV1::host_only(role, 2).unwrap();
+            let request = container_request(
+                &config,
+                access,
+                "unused".into(),
+                Path::new("."),
+                2,
+                vec![],
+                Some(valid),
+            )
+            .unwrap();
+            let network = request.network.unwrap();
+            let egress = network.egress.unwrap();
+            let ingress = network.ingress.unwrap();
+            assert_eq!(egress.default, Some(NetworkAction::Deny), "{access}");
+            assert_eq!(ingress.default, Some(NetworkAction::Deny), "{access}");
+            assert_eq!(
+                ingress.host_loopback,
+                Some(NetworkAction::Allow),
+                "{access}"
+            );
+            assert!(egress.allow.is_none() && egress.deny.is_none(), "{access}");
+            assert!(network.runtime_config.is_none(), "{access}");
+
+            let other_role = if role == ShellNetworkRole::ReadOnly {
+                ShellNetworkRole::WorkspaceWrite
+            } else {
+                ShellNetworkRole::ReadOnly
+            };
+            let mismatched = ShellNetworkRequestV1::host_only(other_role, 2).unwrap();
+            assert!(container_request(
+                &config,
+                access,
+                "unused".into(),
+                Path::new("."),
+                2,
+                vec![],
+                Some(mismatched),
+            )
+            .is_err());
+        }
+        // Controlled Git can never carry Shell networking.
+        let ro = ShellNetworkRequestV1::host_only(ShellNetworkRole::ReadOnly, 1).unwrap();
+        assert!(container_request(
+            &config,
+            "git",
+            "unused".into(),
+            Path::new("."),
+            2,
+            vec![],
+            Some(ro),
+        )
+        .is_err());
+
+        // Wire schema rejects unknown versions, unverified modes, role mismatches and Git/Verify injection.
+        for bad in [
+            json!({"operation":"verify","shellNetworkV1":{"mode":"host-only","role":"read-only","grantVersion":1}}),
+            json!({"operation":"git-status","shellNetworkV1":{"mode":"host-only","role":"read-only","grantVersion":1}}),
+            json!({"operation":"shell","access":"read-only","command":"echo ok","cwd":".","timeoutSeconds":2,"shellNetwork":{"mode":"host-only","role":"read-only","grantVersion":1}}),
+            json!({"operation":"shell","access":"read-only","command":"echo ok","cwd":".","timeoutSeconds":2,"shellNetworkV2":{"mode":"host-only","role":"read-only","grantVersion":1}}),
+            json!({"operation":"shell","access":"read-only","command":"echo ok","cwd":".","timeoutSeconds":2,"shellNetworkV1":{"mode":"internet-only","role":"read-only","grantVersion":1}}),
+        ] {
+            assert!(
+                serde_json::from_value::<Request>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+        for bad in [
+            json!({"operation":"shell","access":"read-only","command":"echo ok","cwd":".","timeoutSeconds":2,"shellNetworkV1":{"mode":"host-only","role":"workspace-write","grantVersion":1}}),
+            json!({"operation":"shell","access":"read-only","command":"echo ok","cwd":".","timeoutSeconds":2,"shellNetworkV1":{"mode":"host-only","role":"read-only","grantVersion":0}}),
+        ] {
+            let parsed: Request = serde_json::from_value(bad).unwrap();
+            assert!(parsed.validate_shell_network().is_err());
         }
     }
 

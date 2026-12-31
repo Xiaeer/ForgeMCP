@@ -2,6 +2,8 @@ use forgemcp_platform::{
     atomic_replace_file, file_identity, file_inspection, open_directory_no_follow,
     open_read_no_follow,
 };
+use forgemcp_protocol::shell_network::ShellNetworkRole;
+use forgemcp_protocol::shell_network_request::{ShellNetworkRequestV1, SHELL_NETWORK_V1_HOST_ONLY};
 use forgemcp_protocol::tool_setup::ToolSetup;
 use mxc_sdk::v1::configs::ProcessContainerConfig;
 use mxc_sdk::v1::{
@@ -286,19 +288,21 @@ struct Tool {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "operation", rename_all = "kebab-case", deny_unknown_fields)]
 enum Request {
-    Verify,
+    Verify {},
     Shell {
         access: String,
         #[serde(rename = "toolSetupV1")]
         tool_setup: Option<ToolSetup>,
         #[serde(rename = "toolBindings")]
         tool_bindings: Option<String>,
+        #[serde(rename = "shellNetworkV1", default)]
+        shell_network: Option<ShellNetworkRequestV1>,
         command: String,
         cwd: String,
         #[serde(rename = "timeoutSeconds")]
         timeout_seconds: u64,
     },
-    GitStatus,
+    GitStatus {},
     GitDiff {
         path: Option<String>,
         staged: bool,
@@ -365,6 +369,7 @@ struct RunSpec<'a> {
     timeout_seconds: u64,
     extra_environment: HashMap<String, String>,
     allow_git_capability: bool,
+    shell_network: Option<ShellNetworkRequestV1>,
 }
 struct ApprovedApplicationLock {
     _file: File,
@@ -524,6 +529,7 @@ fn run_command(
         timeout_seconds,
         extra_environment,
         allow_git_capability,
+        shell_network,
     } = spec;
     if !(1..=300).contains(&timeout_seconds)
         || args.len() > MAX_ARGUMENTS
@@ -536,6 +542,9 @@ fn run_command(
     if access == "git" && !allow_git_capability {
         return Err("The Git role is reserved for controlled Git operations.".into());
     }
+    if access == "git" && shell_network.is_some() {
+        return Err("Controlled Git cannot use Shell networking.".into());
+    }
     let _application = lock_tool(application)?;
     let mut watch = ChangeWatch::start(&config.project_root.path)?;
     let request = container_request(
@@ -545,6 +554,7 @@ fn run_command(
         cwd,
         timeout_seconds,
         environment(config, &extra_environment)?,
+        shell_network,
     )?;
     // Never let the SDK select an older ACL-augmenting compatibility tier.
     let probe =
@@ -554,6 +564,14 @@ fn run_command(
         || probe.error.is_some()
     {
         return Err("MXC requires a Windows build with native ProcessContainer support. Run forgemcp doctor.".into());
+    }
+    if shell_network.is_some()
+        && (!probe
+            .probes
+            .base_container_supports_ingress_host_loopback_allow
+            || !probe.warnings.is_empty())
+    {
+        return Err("MXC host-loopback networking is unavailable on this Windows build.".into());
     }
     let started = Instant::now();
     let mut child =
@@ -656,7 +674,7 @@ fn truncate_bytes(value: &str, maximum: usize) -> String {
 
 fn execute(config: &RuntimeConfig, request: Request) -> Result<Value, String> {
     match request {
-        Request::Verify => {
+        Request::Verify {} => {
             let check = run_command(
                 config,
                 &config.shell,
@@ -674,6 +692,7 @@ fn execute(config: &RuntimeConfig, request: Request) -> Result<Value, String> {
                     timeout_seconds: 15,
                     extra_environment: HashMap::new(),
                     allow_git_capability: false,
+                    shell_network: None,
                 },
             )?;
             if check.command.exit_code != Some(0) || check.command.stdout.trim() != "forge-mxc-ok" {
@@ -687,15 +706,42 @@ fn execute(config: &RuntimeConfig, request: Request) -> Result<Value, String> {
                     check.command.stderr.trim()
                 ));
             }
+            let host_loopback_probe = container_request(
+                config,
+                "read-only",
+                command_line(&config.shell.path, &["-NoLogo".into()]),
+                &config.project_root.path,
+                5,
+                environment(config, &HashMap::new())?,
+                Some(
+                    ShellNetworkRequestV1::host_only(ShellNetworkRole::ReadOnly, 1)
+                        .map_err(str::to_owned)?,
+                ),
+            )?;
+            let shell_network_v1 = if v1::probe(Some(&host_loopback_probe)).is_ok_and(|probe| {
+                probe.tier == Some("base-container")
+                    && probe.needs_dacl_augmentation == Some(false)
+                    && probe.error.is_none()
+                    && probe.warnings.is_empty()
+                    && probe
+                        .probes
+                        .base_container_supports_ingress_host_loopback_allow
+            }) {
+                vec![SHELL_NETWORK_V1_HOST_ONLY]
+            } else {
+                Vec::new()
+            };
             Ok(json!({
                 "verified":true, "backend":"mxc-process-v1", "network":"none",
-                "git_available":config.git.is_some() && config.git_metadata.kind==GitMetadataKind::Directory
+                "git_available":config.git.is_some() && config.git_metadata.kind==GitMetadataKind::Directory,
+                "shell_network_v1":shell_network_v1
             }))
         }
         Request::Shell {
             access,
             tool_setup,
             tool_bindings,
+            shell_network,
             command,
             cwd,
             timeout_seconds,
@@ -707,6 +753,11 @@ fn execute(config: &RuntimeConfig, request: Request) -> Result<Value, String> {
             let relative = powershell_relative(&cwd)?;
             if !matches!(access.as_str(), "read-only" | "workspace-write") {
                 return Err("Invalid Shell access role".into());
+            }
+            if let Some(network) = shell_network {
+                network
+                    .validate_for_access(&access)
+                    .map_err(str::to_owned)?;
             }
             let cwd = working_directory(config, &relative)?;
             let mut environment = HashMap::new();
@@ -746,11 +797,12 @@ fn execute(config: &RuntimeConfig, request: Request) -> Result<Value, String> {
                     timeout_seconds,
                     extra_environment: environment,
                     allow_git_capability: false,
+                    shell_network,
                 },
             )?)
             .map_err(|_| "sandbox command result could not be encoded".to_string())
         }
-        Request::GitStatus => git_status(config),
+        Request::GitStatus {} => git_status(config),
         Request::GitDiff { path, staged } => git_diff(config, path.as_deref(), staged),
         Request::GitStage {
             paths,

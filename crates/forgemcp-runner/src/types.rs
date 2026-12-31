@@ -1,3 +1,5 @@
+use forgemcp_protocol::shell_network::ShellNetworkRole;
+use forgemcp_protocol::shell_network_request::ShellNetworkRequestV1;
 use forgemcp_workspace::WorkspaceChange;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -52,6 +54,8 @@ pub struct ShellRequest {
     pub cwd: String,
     pub access: NativeShellAccess,
     pub timeout_seconds: u64,
+    /// Optional per-call network policy. `None` keeps the default offline `000` path.
+    pub network: Option<ShellNetworkRequestV1>,
 }
 
 impl NativeShellAccess {
@@ -59,6 +63,13 @@ impl NativeShellAccess {
         match self {
             Self::ReadOnly => "read-only",
             Self::WorkspaceWrite => "workspace-write",
+        }
+    }
+
+    pub const fn role(self) -> ShellNetworkRole {
+        match self {
+            Self::ReadOnly => ShellNetworkRole::ReadOnly,
+            Self::WorkspaceWrite => ShellNetworkRole::WorkspaceWrite,
         }
     }
 }

@@ -1,13 +1,15 @@
 use crate::config::WorkspaceMode;
+use crate::project_registry::shell_network::VERIFIED_EXECUTION_NETWORK_COMBINATIONS;
 use crate::project_registry::{
-    ProjectRecord, ProjectRegistrySnapshot, current_registry_marker, lease_after_idle_release,
-    normalize_project_alias,
+    ProjectRecord, ProjectRegistrySnapshot, ShellNetworkLaunchGrant, current_registry_marker,
+    lease_after_idle_release, normalize_project_alias,
 };
 use crate::read_limiter::{READ_BUSY_MESSAGE, ReadLimiter, ReadPermit};
-use crate::task_manager::ExecutionTaskManager;
+use crate::task_manager::{ExecutionTaskManager, NetworkLaunchVerifier};
 use anyhow::{Context, Result};
 use forgemcp_history::ProjectHistory;
-use forgemcp_runner::{IsolatedRunner, MxcRunner};
+use forgemcp_protocol::shell_network_request::ShellNetworkRequestV1;
+use forgemcp_runner::{IsolatedRunner, MxcRunner, NativeShellAccess, RunnerError};
 use forgemcp_workspace::SafeFs;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -22,15 +24,15 @@ const MAX_EXECUTION_SLOTS: usize = 5;
 const CONTEXT_CANCELLED: &str = "The project read was cancelled.";
 const GATEWAY_CLOSED: &str = "Project gateway is closed.";
 
-pub(crate) struct ProjectExecution {
-    pub(crate) runner: Arc<dyn IsolatedRunner>,
-    pub(crate) tasks: Arc<ExecutionTaskManager>,
+pub struct ProjectExecution {
+    pub runner: Arc<dyn IsolatedRunner>,
+    pub tasks: Arc<ExecutionTaskManager>,
 }
 
-pub(crate) struct ProjectContext {
-    pub(crate) record: ProjectRecord,
-    pub(crate) mode: WorkspaceMode,
-    pub(crate) workspace: Arc<SafeFs>,
+pub struct ProjectContext {
+    pub record: ProjectRecord,
+    pub mode: WorkspaceMode,
+    pub workspace: Arc<SafeFs>,
     pub(crate) history: Option<Arc<ProjectHistory>>,
     pub(crate) mutation_gate: Arc<AsyncMutex<()>>,
     execution: OnceCell<Arc<ProjectExecution>>,
@@ -108,7 +110,7 @@ enum InitializationPhase {
 #[cfg(test)]
 type InitializationHook = Arc<dyn Fn(&str, InitializationPhase) + Send + Sync>;
 
-pub(crate) struct ProjectGateway {
+pub struct ProjectGateway {
     max_access: WorkspaceMode,
     client: String,
     data_root: std::path::PathBuf,
@@ -127,15 +129,11 @@ impl ProjectGateway {
         Self::open_for_client(data_root, max_access, "local")
     }
 
-    pub(crate) fn open_for_client(
+    pub fn open_for_client(
         data_root: &Path,
         max_access: WorkspaceMode,
         client: &str,
     ) -> Result<Self> {
-        crate::config::validate_client(client)?;
-        let snapshot = ProjectRegistrySnapshot::load(data_root)
-            .context("ForgeMCP project registry could not be loaded")?;
-        let projects = project_map(&snapshot, client);
         let helper_path = std::env::current_exe()
             .context("ForgeMCP executable path is unavailable")?
             .with_file_name(if cfg!(windows) {
@@ -143,6 +141,19 @@ impl ProjectGateway {
             } else {
                 "forgemcp-native-sandbox"
             });
+        Self::open_for_client_with_helper(data_root, max_access, client, helper_path)
+    }
+
+    pub fn open_for_client_with_helper(
+        data_root: &Path,
+        max_access: WorkspaceMode,
+        client: &str,
+        helper_path: std::path::PathBuf,
+    ) -> Result<Self> {
+        crate::config::validate_client(client)?;
+        let snapshot = ProjectRegistrySnapshot::load(data_root)
+            .context("ForgeMCP project registry could not be loaded")?;
+        let projects = project_map(&snapshot, client);
         let execution_slots = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(MIN_EXECUTION_SLOTS)
@@ -178,7 +189,7 @@ impl ProjectGateway {
         ))
     }
 
-    pub(crate) async fn project_context(
+    pub async fn project_context(
         self: &Arc<Self>,
         alias: &str,
         reads: &ReadLimiter,
@@ -371,7 +382,7 @@ impl ProjectGateway {
         Ok(context)
     }
 
-    pub(crate) async fn project_execution(
+    pub async fn project_execution(
         &self,
         context: &Arc<ProjectContext>,
     ) -> Result<Arc<ProjectExecution>, &'static str> {
@@ -431,10 +442,72 @@ impl ProjectGateway {
                         )
                     })?;
                 drop(verification_phase);
-                let tasks = ExecutionTaskManager::new_gateway(
+                let verifier_data_root = self.data_root.clone();
+                let verifier_project_id = context.record.project_id;
+                let verifier_root_identity = context.record.root_identity;
+                let verifier_client = self.client.clone();
+                let verifier_max_access = self.max_access;
+                let verifier_runner = Arc::downgrade(&runner);
+                let verifier: NetworkLaunchVerifier = Arc::new(
+                    move |grant: &ShellNetworkLaunchGrant, access: NativeShellAccess| {
+                        if grant.project_id != verifier_project_id {
+                            return Err(RunnerError::denied(
+                                "Shell network grant does not belong to this project.",
+                            ));
+                        }
+                        if grant.client != verifier_client
+                            || grant.client_max_access != verifier_max_access
+                        {
+                            return Err(RunnerError::denied(
+                                "Shell network grant does not match this client session.",
+                            ));
+                        }
+                        if grant.role != access.role() {
+                            return Err(RunnerError::denied(
+                                "Shell network grant does not match this Shell role.",
+                            ));
+                        }
+                        if !verifier_runner
+                            .upgrade()
+                            .is_some_and(|runner| runner.host_loopback_available())
+                        {
+                            return Err(RunnerError::denied(
+                                "MXC host-loopback networking is unavailable on this runner.",
+                            ));
+                        }
+                        let snapshot = ProjectRegistrySnapshot::load(&verifier_data_root)
+                            .map_err(|_| RunnerError::denied("Project registry is unavailable."))?;
+                        let Some(project) = snapshot
+                            .projects()
+                            .iter()
+                            .find(|item| item.project_id == verifier_project_id)
+                        else {
+                            return Err(RunnerError::denied(
+                                "Project registration is no longer active.",
+                            ));
+                        };
+                        if project.root_identity != verifier_root_identity {
+                            return Err(RunnerError::denied("Project root identity changed."));
+                        }
+                        let authorized = project
+                            .authorize_shell_network(
+                                grant.check(),
+                                VERIFIED_EXECUTION_NETWORK_COMBINATIONS,
+                            )
+                            .map_err(|error| RunnerError::denied(error.to_string()))?;
+                        ShellNetworkRequestV1::from_verified_switches(
+                            authorized.switches(),
+                            authorized.role(),
+                            authorized.version(),
+                        )
+                        .map_err(RunnerError::denied)
+                    },
+                );
+                let tasks = ExecutionTaskManager::new_gateway_with_network(
                     context.workspace.clone(),
                     runner.clone(),
                     context.mutation_gate.clone(),
+                    verifier,
                 );
                 // Update within the OnceCell initializer so a failed caller
                 // cannot overwrite the state of a later successful retry.
@@ -446,7 +519,7 @@ impl ProjectGateway {
     }
 
     #[cfg(windows)]
-    pub(crate) fn release_requested_idle_project(&self) {
+    pub fn release_requested_idle_project(&self) {
         let Some(id) = crate::project_registry::idle_release_request(&self.data_root) else {
             return;
         };
@@ -466,7 +539,7 @@ impl ProjectGateway {
         });
     }
 
-    pub(crate) async fn close(&self) -> Result<(), String> {
+    pub async fn close(&self) -> Result<(), String> {
         self.lock_state().map_err(str::to_owned)?.closed = true;
         self.shutdown.cancel();
         let _lifecycle = self.lifecycle.write().await;
@@ -1274,5 +1347,118 @@ mod tests {
         assert_eq!(slot.switches, NetworkSwitches::DISABLED);
         assert_eq!(slot.grant_version, None);
         assert_eq!(slot.policy_version, 2);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pc4_initialized_execution_with_network_verifier_remains_idle_releasable() {
+        use forgemcp_runner::{
+            CommandResult, GitStatusResult, RunnerDescription, RunnerFuture, RunnerLimits,
+            ShellExecutionResult, ShellRequest,
+        };
+
+        struct DummyRunner;
+
+        impl IsolatedRunner for DummyRunner {
+            fn describe(&self) -> RunnerDescription {
+                RunnerDescription {
+                    kind: "test".to_owned(),
+                    engine: "test".to_owned(),
+                    available: true,
+                    control_plane: "test".to_owned(),
+                    production_separated: true,
+                    security_level: "test".to_owned(),
+                    warning: String::new(),
+                    network: "none".to_owned(),
+                    configured_images: Vec::new(),
+                    limits: RunnerLimits { workspace_bytes: 0 },
+                    revision_salt: "test".to_owned(),
+                    manifest_revision: None,
+                    identities: None,
+                }
+            }
+
+            fn host_loopback_available(&self) -> bool {
+                true
+            }
+
+            fn verify_available(&self, _: CancellationToken) -> RunnerFuture<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn git_status(
+                &self,
+                _: Arc<SafeFs>,
+                _: CancellationToken,
+            ) -> RunnerFuture<'_, GitStatusResult> {
+                Box::pin(async { Err(RunnerError::denied("unused")) })
+            }
+
+            fn git_diff(
+                &self,
+                _: Arc<SafeFs>,
+                _: Option<&str>,
+                _: bool,
+                _: CancellationToken,
+            ) -> RunnerFuture<'_, CommandResult> {
+                Box::pin(async { Err(RunnerError::denied("unused")) })
+            }
+
+            fn execute_shell(
+                &self,
+                _: Arc<SafeFs>,
+                _: ShellRequest,
+                _: CancellationToken,
+            ) -> RunnerFuture<'_, ShellExecutionResult> {
+                Box::pin(async { Err(RunnerError::denied("unused")) })
+            }
+        }
+
+        let tree = TestTree::new();
+        let gateway = tree.gateway(WorkspaceMode::SandboxedExec);
+        let alpha = context(&gateway, "alpha").await.unwrap();
+        let id = alpha.record.project_id;
+        let runner: Arc<dyn IsolatedRunner> = Arc::new(DummyRunner);
+        let weak_runner = Arc::downgrade(&runner);
+        let verifier: NetworkLaunchVerifier = Arc::new(move |_, _| {
+            assert!(
+                weak_runner
+                    .upgrade()
+                    .is_some_and(|r| r.host_loopback_available())
+            );
+            Err(RunnerError::denied("unused"))
+        });
+        let tasks = ExecutionTaskManager::new_gateway_with_network(
+            alpha.workspace.clone(),
+            runner.clone(),
+            alpha.mutation_gate.clone(),
+            verifier,
+        );
+        alpha
+            .execution
+            .set(Arc::new(ProjectExecution { runner, tasks }))
+            .ok()
+            .unwrap();
+        drop(alpha);
+
+        let data_root = tree.data_root();
+        let lease_task = tokio::task::spawn_blocking(move || {
+            let registry = ProjectRegistry::open(&data_root).unwrap();
+            registry.lease_for_update(id)
+        });
+        within(async {
+            while crate::project_registry::idle_release_request(&tree.data_root()) != Some(id) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        gateway.release_requested_idle_project();
+        drop(
+            within(lease_task)
+                .await
+                .unwrap()
+                .expect("initialized execution with network verifier must release when idle"),
+        );
+        assert_eq!(gateway.context_count(), 0);
     }
 }

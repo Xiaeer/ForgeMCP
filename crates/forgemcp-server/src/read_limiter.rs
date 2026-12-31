@@ -10,7 +10,7 @@ pub(crate) const READ_BUSY_MESSAGE: &str =
 
 /// Shared by every project served by this handler.
 #[derive(Clone)]
-pub(crate) struct ReadLimiter {
+pub struct ReadLimiter {
     active: Arc<Semaphore>,
     admitted: Arc<Semaphore>,
     shutdown: CancellationToken,
@@ -61,7 +61,7 @@ impl ReadLimiter {
 }
 
 #[derive(Clone)]
-pub(crate) struct ReadPermit {
+pub struct ReadPermit {
     _slots: Arc<ReadSlots>,
     cancellation: CancellationToken,
     shutdown: CancellationToken,

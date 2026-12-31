@@ -363,6 +363,7 @@ pub(crate) async fn check_tools(
                 cwd: ".".to_owned(),
                 access: NativeShellAccess::ReadOnly,
                 timeout_seconds: 20,
+                network: None,
             },
             CancellationToken::new(),
         )

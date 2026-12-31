@@ -324,6 +324,7 @@ pub(crate) struct CommandGuard {
     started: Instant,
     cwd: String,
     access: &'static str,
+    network: &'static str,
     timeout_seconds: u64,
     task_id: Option<uuid::Uuid>,
     finished: bool,
@@ -332,6 +333,7 @@ pub(crate) struct CommandGuard {
 pub(crate) fn start_command(
     cwd: &str,
     access: NativeShellAccess,
+    network: &'static str,
     timeout_seconds: u64,
     task_id: Option<uuid::Uuid>,
 ) -> Option<CommandGuard> {
@@ -344,6 +346,7 @@ pub(crate) fn start_command(
             NativeShellAccess::ReadOnly => "read-only",
             NativeShellAccess::WorkspaceWrite => "workspace-write",
         },
+        network,
         timeout_seconds,
         task_id,
         finished: false,
@@ -362,6 +365,7 @@ impl CommandGuard {
         let mut record = self.context.event(level, name);
         record["cwd"] = Value::from(self.cwd.clone());
         record["access"] = Value::from(self.access);
+        record["network"] = Value::from(self.network);
         record["timeoutSeconds"] = Value::from(self.timeout_seconds);
         record["executionMode"] = Value::from(if self.task_id.is_some() {
             "background"
@@ -956,7 +960,8 @@ mod tests {
                     &CancellationToken::new(),
                     async {
                         let mut command =
-                            start_command(".", NativeShellAccess::ReadOnly, 120, None).unwrap();
+                            start_command(".", NativeShellAccess::ReadOnly, "none", 120, None)
+                                .unwrap();
                         command.finish(
                             &result,
                             result.as_ref().err().is_some_and(RunnerError::is_cancelled),
@@ -1064,7 +1069,8 @@ mod tests {
                     &CancellationToken::new(),
                     async {
                         let _command =
-                            start_command(".", NativeShellAccess::ReadOnly, 120, None).unwrap();
+                            start_command(".", NativeShellAccess::ReadOnly, "none", 120, None)
+                                .unwrap();
                         std::future::pending().await
                     },
                 )

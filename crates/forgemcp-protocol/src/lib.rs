@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod shell_network;
+pub mod shell_network_request;
 pub mod tool_setup;
 
 use serde::{Deserialize, Serialize};

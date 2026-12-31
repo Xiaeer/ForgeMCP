@@ -1,6 +1,6 @@
 # Shell 网络权限设计
 
-**当前状态**　正式 Shell、受控 Git 和健康检查仍然禁网。[三开关模型](../crates/forgemcp-protocol/src/shell_network.rs)用于方向推导和[独立测试程序](../crates/forgemcp-native-sandbox/examples/pc2-network/main.rs)。[本机存储契约](../crates/forgemcp-server/src/project_registry/shell_network.rs)已覆盖 `000`/`001` 授权与版本管理，但尚未接通运行时执行，也没有可用的联网 CLI、MCP 参数或面板开关。实施与验证范围见[执行计划](shell-network-execution-plan.md#进度表)。
+**当前状态**　正式 MCP Shell、受控 Git、工具发现和健康检查仍然默认禁网。[三开关模型](../crates/forgemcp-protocol/src/shell_network.rs)用于方向推导和[独立测试程序](../crates/forgemcp-native-sandbox/examples/pc2-network/main.rs)。[本机存储契约](../crates/forgemcp-server/src/project_registry/shell_network.rs)已覆盖 `000`/`001` 授权与版本管理，PC4 已接通内部版本化单次调用契约 [`shellNetworkV1`](../crates/forgemcp-protocol/src/shell_network_request.rs)（仅支持 `001` 宿主回环）并在真实 MXC 中完成验收；正式 MCP 参数、CLI 与桌面面板开关留待 PC5。实施与验证范围见[执行计划](shell-network-execution-plan.md#进度表)。
 
 ## 设计决定
 
@@ -14,7 +14,7 @@ IP、端口和协议等精细控制以及代理模式均无开发计划。当前
 
 ## 一次调用如何执行
 
-下图描述后续拟接入的授权路径。当前 [Core](../crates/forgemcp-server/src/mxc.rs) 与 [Runner](../crates/forgemcp-runner/src/mxc.rs) 仍固定使用 `network=none`，[辅助程序](../crates/forgemcp-native-sandbox/src/mxc_runtime/policy.rs)显式拒绝全部三个开关。
+下图描述单次调用的授权执行路径。[Core](../crates/forgemcp-server/src/mxc.rs) 与 [Runner](../crates/forgemcp-runner/src/mxc.rs) 共享配置固定为 `network=none`，无单次请求时保持原禁网路径；仅当通过[网关](../crates/forgemcp-server/src/project_gateway.rs)与[任务管理器](../crates/forgemcp-server/src/task_manager.rs)两次复核后，才向单次[辅助程序](../crates/forgemcp-native-sandbox/src/mxc_runtime/policy.rs)发送版本化 `shellNetworkV1`（目前仅 `001`）。MCP 工具层尚未暴露该参数（PC5）。
 
 ```text
 本机面板或管理命令 ── 项目登记（UUID、客户端、目录、工具绑定、网络授权）
