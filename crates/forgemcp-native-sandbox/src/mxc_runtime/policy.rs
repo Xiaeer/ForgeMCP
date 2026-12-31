@@ -521,6 +521,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shell_requests_reject_network_overrides() {
+        for access in ["read-only", "workspace-write"] {
+            let shell = json!({
+                "operation":"shell", "access":access,
+                "command":"unused", "cwd":".", "timeoutSeconds":2
+            });
+            assert!(serde_json::from_value::<Request>(shell.clone()).is_ok());
+            for (field, value) in [
+                ("network", json!("internet")),
+                ("network", json!({"egress":{"default":"allow"}})),
+                ("hostLoopback", json!(true)),
+                ("networkProxy", json!("http://127.0.0.1:12345")),
+            ] {
+                let mut request = shell.clone();
+                request[field] = value;
+                assert!(
+                    serde_json::from_value::<Request>(request).is_err(),
+                    "{field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn container_requests_keep_all_roles_offline() {
+        // Exercise the production builder in memory, without preparing or launching MXC.
+        let config = RuntimeConfig {
+            project_root: Boundary {
+                path: "project".into(),
+                identity: Identity { device: 1, file: 1 },
+            },
+            scratch_root: "scratch".into(),
+            git_metadata: GitBoundary {
+                path: "project/.git".into(),
+                identity: Some(Identity { device: 1, file: 2 }),
+                kind: GitMetadataKind::Directory,
+            },
+            shell: Tool {
+                path: "shell".into(),
+                sha256: String::new(),
+            },
+            git: None,
+            tool_home: None,
+            tool_roots: vec![],
+            read_roots: vec![],
+            path: vec![],
+            compiler_environment: BTreeMap::new(),
+            _locks: vec![],
+        };
+        for access in ["read-only", "workspace-write", "git"] {
+            let request =
+                container_request(&config, access, "unused".into(), Path::new("."), 2, vec![])
+                    .unwrap();
+            let network = request.network.unwrap();
+            let egress = network.egress.unwrap();
+            let ingress = network.ingress.unwrap();
+            assert_eq!(egress.default, Some(NetworkAction::Deny), "{access}");
+            assert_eq!(ingress.default, Some(NetworkAction::Deny), "{access}");
+            assert_eq!(ingress.host_loopback, Some(NetworkAction::Deny), "{access}");
+            assert!(egress.allow.is_none() && egress.deny.is_none(), "{access}");
+            assert!(network.runtime_config.is_none(), "{access}");
+        }
+    }
+
+    #[test]
     fn setup_requires_a_versioned_write_request_and_matching_bindings() {
         let mut shell = json!({
             "operation":"shell", "access":"workspace-write",

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod shell_network;
 pub mod tool_setup;
 
 use serde::{Deserialize, Serialize};
@@ -90,7 +91,10 @@ mod tests {
         }
 
         for name in ["execute_project_shell", "execute_project_shell_write"] {
-            let mode = &catalog.tools[name].input_schema["properties"]["executionMode"];
+            let schema = &catalog.tools[name].input_schema;
+            assert_eq!(schema["additionalProperties"], false, "{name}");
+            assert!(schema["properties"].get("network").is_none(), "{name}");
+            let mode = &schema["properties"]["executionMode"];
             assert_eq!(mode["default"], "wait", "{name}");
             assert_eq!(mode["enum"], serde_json::json!(["wait", "background"]));
             assert!(

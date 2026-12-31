@@ -137,6 +137,8 @@ Get-Content -LiteralPath .\dist\ForgeMCP-Setup.exe.sha256
 
 两处 SHA-256 应一致（安装包未签名，外部获取请核对来源）。添加 `-TestOnly -TestPanel` 可保留 `dist` 并在临时目录运行面板与真实 MXC 验收。更多开发与验收命令见[参与开发](CONTRIBUTING.md)和[本地验收](docs/forgemcp-4.0-architecture.md#本地验收)。
 
+隔离命令仍然禁网。Shell 网络权限目前仅有[三开关模型](docs/shell-network-design.md#预设与自定义)和离线测试，尚未提供联网参数或面板设置。后续工作见[分阶段执行计划](docs/shell-network-execution-plan.md#进度表)。
+
 ## 维护与数据目录
 
 - **托盘与退出**：最小化留在任务栏，**收起到托盘**隐藏窗口并保持隧道与远程服务运行；首次点 **×** 可选收起或退出并记住选择（右键托盘图标可改）。退出会停止面板启动的远程/隧道服务，不影响独立客户端启动的本地 Core。
