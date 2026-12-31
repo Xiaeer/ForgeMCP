@@ -154,6 +154,19 @@ pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-source-local.ps1 -Grad
 pwsh -NoProfile -File scripts/windows/acceptance/test-v4-upgrade-local.ps1 -PreviousSetup 'D:\Temp\old-build\dist\ForgeMCP-Setup.exe'
 ```
 
+## PC2 本机网络取证
+
+用普通 Windows 账户运行[独立脚本](scripts/windows/acceptance/test-mxc-network-local.ps1)。它离线重建 release 版 Core、正式辅助程序和 [Cargo 示例](crates/forgemcp-native-sandbox/examples/pc2-network/main.rs)，先运行 `-DoctorOnly`。健康检查失败时不会启动网络测试。仅使用临时副本和合成目录，不需要安装软件、调整防火墙或授予目录权限。
+
+```powershell
+cargo test --locked --offline -p forgemcp-native-sandbox --example pc2-network
+pwsh -NoProfile -File scripts/windows/acceptance/test-mxc-network-local.ps1
+```
+
+第一条检查请求构造、证据判定和宿主回环夹具，不启动 MXC。第二条在真实 MXC 中逐组采样，默认只用 `127.0.0.1`。要单独检查其他本机地址，在受控测试网络上给第二条命令加 `-HostAddress` 并指定本机网卡已分配的单个 IPv4 单播地址。此时宿主和容器会在该地址短暂监听随机端口，记录对应 Windows 网络类别。不要指定第三方地址或开放防火墙。该样本不能作为独立私网节点。
+
+按行查看 JSON 中的 `eih`、`phase`、`role`、`protocol`、`guestToHost` 和 `hostToGuest`。核对两侧监听端口、对照、发送、接收和错误码。程序退出成功只表示采样完成，完整结论按[网络验收矩阵](docs/shell-network-execution-plan.md#网络验收矩阵)另行判定。保留原始输出时放在忽略的 `target` 下，提交记录只写脱敏摘要。
+
 ## 增加内置构建环境
 
 将初始化脚本放在 `scripts/windows/environments/`，在[环境清单](crates/forgemcp-server/src/project_registry/environments.rs)中增加一条定义，在[初始化协议](crates/forgemcp-protocol/src/tool_setup.rs)中登记同名标识并用 `include_str!` 嵌入脚本。标识使用小写字母开头的短名称，可含数字和连字符。标识会写入项目登记，发布后请保持稳定。用 `signals` 声明推荐环境的项目特征，用 `dependencies` 声明本机候选目录、文件标志和最小授权范围。目录标志以反斜杠结尾。不要从项目文件提取授权路径。桌面按定义生成表单和确认提示。

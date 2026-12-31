@@ -50,6 +50,8 @@ ForgeMCP 4.0 提供 28 个工具。客户端应读取 `tools/list` 的所有页�
 
 ## 隔离执行和 Git
 
+两种 Shell、其子进程和受控 Git 均在禁网的 MXC 中执行。Shell 工具不接受 `network` 参数，项目构建环境也不能开启网络。
+
 | 用途 | 工具 |
 | --- | --- |
 | 只读命令、允许写入工作区的命令 | `execute_project_shell`、`execute_project_shell_write` |

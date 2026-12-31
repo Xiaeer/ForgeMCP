@@ -18,3 +18,7 @@ windows-sys.workspace = true
 find-msvc-tools = "0.1.10"
 forgemcp-protocol.workspace = true
 mxc-sdk = "=1.2.0"
+
+[[example]]
+name = "pc2-network"
+test = true
