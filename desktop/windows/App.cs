@@ -122,6 +122,7 @@ namespace ForgeDesktop
         private bool checking;
         private bool busy;
         private bool cloudEditing;
+        private TunnelSettings savedTunnel;
         private bool cloudCallConfirmed;
         private System.Threading.CancellationTokenSource download;
         internal const string Version = "4.0.0";
@@ -503,11 +504,10 @@ namespace ForgeDesktop
                     DrawConnectionChecks();
                 }
             });
-            Click("EditCloud", () => {
-                cloudEditing = !cloudEditing;
-                Find<PasswordBox>("ApiKey").Clear();
-                RefreshCloud();
-            });
+            ClickAsync("EditCloud", EditCloud);
+            Click("CancelCloudEdit", () => SetCloudForm(null,false));
+            foreach (string name in new[] {"SystemProxy","DirectProxy","ManualProxy"})
+                Find<RadioButton>(name).Checked += delegate { DrawProxyMode(); };
             Click("CopyConfig", () => TryCopyText(Box("ConfigJson").Text,"已复制本地 MCP 配置。",Box("ConfigJson")));
             Find<ItemsControl>("Projects").AddHandler(System.Windows.Controls.Button.ClickEvent,
                 new RoutedEventHandler(async (sender,e) => {
@@ -931,42 +931,114 @@ namespace ForgeDesktop
                 "启动后可在 ChatGPT 中选择已配置的隧道。退出 ForgeMCP 会停止隧道。");
             Button("Connect").Content = running ? "停止隧道" : "启动隧道";
             Button("Connect").IsEnabled = running || (shell && saved && !cloudEditing);
-            Button("EditCloud").Content = cloudEditing ? "取消修改" : "修改配置";
             Button("SaveCloud").IsEnabled = shell;
-            Show("CloudState",saved || running || !shell);
-            Show("EditCloud",saved && !running);
+            Show("CloudState",!cloudEditing && (saved || running || !shell));
+            Show("EditCloud",saved && !running && shell);
+            Show("CancelCloudEdit",cloudEditing);
             Show("CloudSettings",(!saved || cloudEditing) && !running);
+        }
+
+        private string ProxyMode()
+        {
+            if (Find<RadioButton>("ManualProxy").IsChecked == true) return "manual";
+            return Find<RadioButton>("DirectProxy").IsChecked == true ? "direct" : "system";
+        }
+
+        private void DrawProxyMode()
+        {
+            string mode = ProxyMode();
+            Show("ManualProxyAddress",mode == "manual");
+            Text("ProxyHint",mode == "manual" ? "仅用于隧道连接。请填写 HTTP 或 HTTPS 地址，不要包含账号和密码。" :
+                mode == "direct" ? "隧道客户端忽略 Windows 代理设置和代理环境变量。" :
+                "启动隧道时读取 Windows 代理设置。未配置代理或命中例外规则时直连。");
+        }
+
+        private void SetCloudForm(TunnelSettings settings, bool editing)
+        {
+            savedTunnel = settings;
+            cloudEditing = editing;
+            Text("CloudFormTitle",!editing ? "配置云端隧道" : settings == null ? "重新配置云端隧道" : "修改云端隧道配置");
+            Show("CloudInstructions",!editing);
+            Button("SaveCloud").Content = editing ? "保存修改" : "保存配置";
+            Find<PasswordBox>("ApiKey").Clear();
+            Box("ClientPath").Clear();
+            Text("ClientLabel", settings == null ? "隧道客户端" : "隧道客户端  ·  当前版本 v" + settings.current);
+            Text("ClientPlaceholder",settings == null ? "选择或获取官方兼容版 tunnel-client.exe" :
+                "沿用已验证的 tunnel-client.exe，选择新文件可更换");
+            Text("ApiKeyPlaceholder", settings == null ? "粘贴隧道控制平面 API 密钥" : "已保存，留空保持不变");
+            Box("TunnelId").Text = settings == null ? "" : settings.tunnelId;
+            Box("Proxy").Text = settings == null ? "" : settings.proxyUrl;
+            string mode = settings == null ? "system" : settings.proxyMode;
+            Find<RadioButton>(mode == "manual" ? "ManualProxy" : mode == "direct" ? "DirectProxy" : "SystemProxy").IsChecked = true;
+            DrawProxyMode();
+            RefreshCloud();
+            Find<ScrollViewer>("ConnectionScroll").ScrollToTop();
+        }
+
+        private async Task EditCloud()
+        {
+            TunnelSettings settings = null;
+            Busy(true,"正在读取隧道配置…");
+            try
+            {
+                string data = await Task.Run(() => tunnel.Maintain("ConnectionSettings",""));
+                settings = json.Deserialize<TunnelSettings>(data);
+            }
+            catch (IOException) { /* Offer explicit repair without reusing unverified state. */ }
+            finally { Busy(false,""); }
+            if (settings == null && !ApproveDialog(CreateDialog(window,"无法读取现有隧道配置",
+                "请检查是否有其他隧道正在运行，或重新配置客户端、隧道 ID 和密钥。只有确认保存后才会替换原配置。",
+                "重新配置",symbol:"Warning"))) return;
+            SetCloudForm(settings,true);
         }
 
         private async Task Configure()
         {
             string path = Box("ClientPath").Text.Trim().Trim('"');
             string id = Box("TunnelId").Text.Trim();
-            string proxy;
-            try { proxy = Tunnel.ProxyOrigin(Box("Proxy").Text.Trim()); }
-            catch (ArgumentException)
+            string mode = ProxyMode();
+            string proxy = "";
+            if (mode == "manual")
             {
-                Find<PasswordBox>("ApiKey").Clear();
-                Box("Proxy").Clear();
-                Box("Proxy").Focus();
-                throw;
+                try { proxy = Tunnel.ProxyOrigin(Box("Proxy").Text.Trim()); }
+                catch (ArgumentException)
+                {
+                    Find<PasswordBox>("ApiKey").Clear();
+                    Box("Proxy").Clear();
+                    Box("Proxy").Focus();
+                    throw;
+                }
             }
-            bool replace = File.Exists(install.Config);
-            if (replace && !Confirm("替换现有隧道配置？","保存会覆盖已有的连接设置和加密密钥。请确认客户端文件来自可信来源。",
-                "替换配置",danger:true,symbol:"Lock")) return;
+            var saved = savedTunnel;
+            bool repair = cloudEditing && saved == null;
             var input = Find<PasswordBox>("ApiKey");
             using (var key = input.SecurePassword)
             {
-                Busy(true,"正在加密保存连接配置…");
+                Tunnel.ValidateSettings(path,id,mode,proxy,key,saved);
+                if (repair && !Confirm("替换现有隧道配置？","保存会覆盖已有的连接设置和加密密钥。请确认客户端文件来自可信来源。",
+                    "替换配置",danger:true,symbol:"Lock")) return;
+                if (saved != null)
+                {
+                    var changes = new List<string>();
+                    if (path.Length > 0) changes.Add("客户端");
+                    if (id != saved.tunnelId) changes.Add("隧道 ID");
+                    if (mode != saved.proxyMode || proxy != saved.proxyUrl) changes.Add("代理设置");
+                    if (key.Length > 0) changes.Add("API 密钥");
+                    if (changes.Count == 0) { SetCloudForm(null,false); Notify("隧道配置没有变化。",false); return; }
+                    if (!ApproveDialog(CreateDialog(window,"保存隧道配置？","将更新" + String.Join("、",changes) + "。" +
+                        (key.Length == 0 ? "保留已加密的 API 密钥。" : "新密钥将替换已保存的密钥。"),
+                        "保存修改",danger:key.Length > 0,symbol:"Lock"))) return;
+                }
+                Busy(true,"正在保存连接配置…");
                 input.Clear();
                 try
                 {
-                    await Task.Run(() => tunnel.Configure(path,id,proxy,key,replace));
+                    await Task.Run(() => tunnel.Configure(path,id,mode,proxy,key,saved,repair));
                     versions = null;
-                    cloudEditing = false;
+                    SetCloudForm(null,false);
                     Notify("连接信息已保存。点击「启动隧道」连接云端。",false);
                 }
-                finally { RefreshCloud(); Busy(false,""); }
+                finally { Busy(false,""); }
             }
         }
 

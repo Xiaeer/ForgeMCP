@@ -14,6 +14,9 @@ param(
   [Parameter(Mandatory = $true, ParameterSetName = "ClientStatus")]
   [switch]$ClientStatus,
 
+  [Parameter(Mandatory = $true, ParameterSetName = "ConnectionSettings")]
+  [switch]$ConnectionSettings,
+
   [Parameter(Mandatory = $true, ParameterSetName = "UpdateClient")]
   [switch]$UpdateClient,
 
@@ -24,7 +27,7 @@ param(
   [Parameter(Mandatory = $true, ParameterSetName = "RollbackClient")]
   [string]$ExpectedVersion,
 
-  [Parameter(Mandatory = $true, ParameterSetName = "ConfigureConnection")]
+  [Parameter(ParameterSetName = "ConfigureConnection")]
   [string]$TunnelClientPath,
 
   [Parameter(Mandatory = $true, ParameterSetName = "ConfigureConnection")]
@@ -32,6 +35,17 @@ param(
 
   [Parameter(ParameterSetName = "ConfigureConnection")]
   [string]$ProxyUrl = "",
+
+  [Parameter(ParameterSetName = "ConfigureConnection")]
+  [ValidateSet("system","direct","manual")]
+  [string]$ProxyMode,
+
+  [Parameter(ParameterSetName = "ConfigureConnection")]
+  [ValidatePattern('^[a-fA-F0-9]{64}$')]
+  [string]$ExpectedConfigHash,
+
+  [Parameter(ParameterSetName = "ConfigureConnection")]
+  [switch]$KeepApiKey,
 
   [Parameter(ParameterSetName = "ConfigureConnection")]
   [Parameter(ParameterSetName = "RotateApiKey")]
@@ -48,7 +62,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
-$ConfigVersion = 7
+$ConfigVersion = 8
 $CredentialVersion = 1
 $SystemSid = "S-1-5-18"
 $GatewayProfile = "forgemcp-gateway"
@@ -77,16 +91,18 @@ $ManagedEnvironmentNames = @(
   "MCP_DISCOVERY_EXTRA_HEADERS",
   "MCP_CLIENT_CERT",
   "MCP_CLIENT_KEY",
-  "http_proxy",
-  "https_proxy",
   "HTTP_PROXY",
   "HTTPS_PROXY",
   "ALL_PROXY",
-  "all_proxy",
+  "NO_PROXY",
+  "TUNNEL_CLIENT_HTTP_PROXY",
+  "CONTROL_PLANE_HTTP_PROXY",
+  "MCP_HTTP_PROXY",
+  "HARPOON_HTTP_PROXY",
   "NODE_OPTIONS"
 )
 $ExpectedConfigKeys = @("version", "connection")
-$ExpectedConnectionKeys = @(
+$LegacyConnectionKeys = @(
   "tunnelClientPath",
   "tunnelClientSha256",
   "tunnelId",
@@ -95,6 +111,7 @@ $ExpectedConnectionKeys = @(
   "profileDirectory",
   "gatewayProfile"
 )
+$ExpectedConnectionKeys = $LegacyConnectionKeys + "proxyMode"
 
 if (-not ("ForgeMcp.AdapterFileIdentity" -as [type])) {
   Add-Type -TypeDefinition @'
@@ -133,6 +150,76 @@ namespace ForgeMcp {
         }
         return information.NumberOfLinks;
       }
+    }
+  }
+
+  // Read the current user's Windows settings directly. HttpClient.DefaultProxy
+  // can already have cached a proxy from the parent process environment.
+  public static class TunnelSystemProxy {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Settings {
+      public int AutoDetect;
+      public IntPtr Script, Proxy, Bypass;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Options {
+      public uint Flags, Detection;
+      public IntPtr Script, Reserved;
+      public uint ReservedFlags, AutoLogon;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Result {
+      public uint Access;
+      public IntPtr Proxy, Bypass;
+    }
+    [DllImport("winhttp.dll", SetLastError=true)]
+    private static extern bool WinHttpGetIEProxyConfigForCurrentUser(out Settings settings);
+    [DllImport("winhttp.dll", SetLastError=true, CharSet=CharSet.Unicode, ExactSpelling=true)]
+    private static extern IntPtr WinHttpOpen(string agent, uint access, string proxy, string bypass, uint flags);
+    [DllImport("winhttp.dll", SetLastError=true, CharSet=CharSet.Unicode, ExactSpelling=true)]
+    private static extern bool WinHttpGetProxyForUrl(IntPtr session, string url, ref Options options, out Result result);
+    [DllImport("winhttp.dll")]
+    private static extern bool WinHttpCloseHandle(IntPtr session);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GlobalFree(IntPtr memory);
+
+    public static string[] Resolve(string url) {
+      const uint noProxy = 1, namedProxy = 3, autoDetect = 1, configUrl = 2, dhcpAndDns = 3;
+      const int settingsNotFound = 2, detectionFailed = 12180;
+      Settings settings;
+      if (!WinHttpGetIEProxyConfigForCurrentUser(out settings)) {
+        int error = Marshal.GetLastWin32Error();
+        if (error == settingsNotFound) return new string[] { "", "" };
+        throw new System.ComponentModel.Win32Exception(error);
+      }
+      try {
+        if (settings.Script != IntPtr.Zero || settings.AutoDetect != 0) {
+          var options = new Options { Script = settings.Script };
+          if (settings.Script != IntPtr.Zero) options.Flags = configUrl;
+          if (settings.AutoDetect != 0) {
+            options.Flags |= autoDetect;
+            options.Detection = dhcpAndDns;
+          }
+          var session = WinHttpOpen("ForgeMCP", noProxy, null, null, 0);
+          if (session == IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+          try {
+            Result result;
+            if (WinHttpGetProxyForUrl(session, url, ref options, out result)) {
+              try {
+                if (result.Access == noProxy) return new string[] { "", "" };
+                if (result.Access != namedProxy || result.Proxy == IntPtr.Zero)
+                  throw new InvalidOperationException("Unsupported proxy result.");
+                return new[] { Marshal.PtrToStringUni(result.Proxy), Marshal.PtrToStringUni(result.Bypass) };
+              } finally { GlobalFree(result.Proxy); GlobalFree(result.Bypass); }
+            }
+            // No WPAD service is common. An explicit PAC error must not turn into DIRECT.
+            int error = Marshal.GetLastWin32Error();
+            if (error != detectionFailed || settings.Script != IntPtr.Zero)
+              throw new System.ComponentModel.Win32Exception(error);
+          } finally { WinHttpCloseHandle(session); }
+        }
+        return new[] { Marshal.PtrToStringUni(settings.Proxy), Marshal.PtrToStringUni(settings.Bypass) };
+      } finally { GlobalFree(settings.Script); GlobalFree(settings.Proxy); GlobalFree(settings.Bypass); }
     }
   }
 }
@@ -238,7 +325,7 @@ function Get-CoreAdapterCommand {
 }
 
 function Assert-TunnelId([string]$Value) {
-  if ($Value -notmatch '^tunnel_[a-z0-9]{32}$') {
+  if ($Value -cnotmatch '\Atunnel_[a-z0-9]{32}\z') {
     throw "TunnelId must use tunnel_ followed by exactly 32 lowercase letters or digits."
   }
 }
@@ -715,7 +802,9 @@ function New-ForgeMcpCommand([string]$AdapterCommand) {
 function Normalize-ProxyUrl([string]$Value) {
   if ([string]::IsNullOrWhiteSpace($Value)) { return "" }
   $uri = $null
-  if (-not [Uri]::TryCreate($Value, [UriKind]::Absolute, [ref]$uri) -or
+  if ($Value -notmatch '\Ahttps?://[^/\\@?#\s]+/?\z' -or
+      -not [Uri]::TryCreate($Value, [UriKind]::Absolute, [ref]$uri) -or
+      $uri.Port -le 0 -or
       ($uri.Scheme -ne "http" -and $uri.Scheme -ne "https") -or
       -not [string]::IsNullOrEmpty($uri.UserInfo) -or
       $uri.AbsolutePath -ne "/" -or
@@ -724,6 +813,42 @@ function Normalize-ProxyUrl([string]$Value) {
     throw "ProxyUrl must be an exact HTTP(S) proxy origin without credentials, path, query, or fragment."
   }
   return $uri.GetLeftPart([UriPartial]::Authority)
+}
+
+function Resolve-WindowsProxy([uri]$Target, [string]$Servers, [string]$Bypass) {
+  if (!$Servers) { return "" }
+  foreach ($entry in $Bypass -split '[;\s]+') {
+    if (!$entry -or $entry -eq '<local>') { continue }
+    $pattern = $entry -replace '^https://',''
+    if ($Target.Host -like $pattern -or "$($Target.Host):$($Target.Port)" -like $pattern) { return "" }
+  }
+  # Windows can return a single host:port, or separate targets such as
+  # http=one:80;https=two:8080. The HTTPS target commonly uses HTTP CONNECT.
+  $server = ""
+  foreach ($entry in $Servers -split '[;\s]+') {
+    if ($entry -match '^https=(.+)$') { $server = $Matches[1]; break }
+    if ($entry -and !$entry.Contains('=') -and !$server) { $server = $entry }
+  }
+  if (!$server) {
+    if ($Servers -match '^(?:\s*(?:http|ftp)=[^;\s]+[;\s]*)+$') { return "" }
+    throw "Windows returned an unsupported proxy for HTTPS."
+  }
+  if (!$server.Contains('://')) { $server = "http://$server" }
+  return Normalize-ProxyUrl $server
+}
+
+function Resolve-TunnelProxy([Collections.IDictionary]$Connection) {
+  if ($Connection.proxyMode -eq 'manual') { return $Connection.proxyUrl }
+  if ($Connection.proxyMode -eq 'direct') { return "" }
+  $target = [uri]'https://api.openai.com/'
+  $settings = [ForgeMcp.TunnelSystemProxy]::Resolve($target.AbsoluteUri)
+  return Resolve-WindowsProxy $target $settings[0] $settings[1]
+}
+
+function Assert-ProxyMode([string]$Mode, [string]$Url) {
+  if ($Mode -cnotin @("system","direct","manual") -or (($Mode -eq 'manual') -ne [bool]$Url)) {
+    throw "A proxy address is required only in manual mode."
+  }
 }
 
 function Write-LauncherConfig([string]$Destination, [Collections.IDictionary]$Configuration) {
@@ -754,12 +879,17 @@ function ConvertFrom-LauncherConfig([string]$Content) {
   if ($configuration -isnot [Collections.IDictionary]) { throw "Tunnel launcher configuration is invalid." }
   if (-not $configuration.Contains("version") -or
       $configuration.version -isnot [long] -or
-      $configuration.version -ne $ConfigVersion) {
+      $configuration.version -notin @(7,$ConfigVersion)) {
     throw "Tunnel launcher configuration version is unsupported. Configure the single-gateway adapter once; older per-project configurations are not migrated."
   }
   Assert-ExactKeys $configuration $ExpectedConfigKeys "Tunnel launcher configuration"
   if ($configuration.connection -isnot [Collections.IDictionary]) {
     throw "Tunnel launcher connection is invalid."
+  }
+  if ($configuration.version -eq 7) {
+    Assert-ExactKeys $configuration.connection $LegacyConnectionKeys "Tunnel launcher connection"
+    $configuration.connection['proxyMode'] = if ($configuration.connection.proxyUrl) { "manual" } else { "direct" }
+    $configuration.version = $ConfigVersion
   }
   Assert-ExactKeys $configuration.connection $ExpectedConnectionKeys "Tunnel launcher connection"
   foreach ($field in $ExpectedConnectionKeys) {
@@ -806,6 +936,7 @@ function Resolve-ConfiguredConnection([Collections.IDictionary]$Configuration, [
   }
   Assert-TunnelId ([string]$connection.tunnelId)
   $proxy = Normalize-ProxyUrl ([string]$connection.proxyUrl)
+  Assert-ProxyMode $connection.proxyMode $proxy
   if ([string]$connection.gatewayProfile -cne $GatewayProfile) {
     throw "Tunnel launcher gateway profile is invalid."
   }
@@ -816,6 +947,7 @@ function Resolve-ConfiguredConnection([Collections.IDictionary]$Configuration, [
     profileDirectory = $expectedProfiles
     tunnelClient = $tunnelClient
     tunnelId = [string]$connection.tunnelId
+    proxyMode = $connection.proxyMode
     proxyUrl = $proxy
     gatewayProfile = $GatewayProfile
   }
@@ -956,6 +1088,32 @@ function Write-ManagedConfiguration(
   }
 }
 
+function Save-ConnectionEdit([Collections.IDictionary]$Config, [Collections.IDictionary]$Current) {
+  # Reuse the verified managed client. Only a new tunnel ID needs a new
+  # profile. A proxy-only edit never reads or rewrites the DPAPI envelope.
+  $changedProxy = $Current.proxyMode -cne $ProxyMode -or $Current.proxyUrl -cne $proxy
+  $Config.connection.proxyMode = $ProxyMode
+  $Config.connection.proxyUrl = $proxy
+  if ($Current.tunnelId -cne $TunnelId) {
+    $Config.connection.tunnelId = $TunnelId
+    Write-ManagedConfiguration $Current.configPath $Config $Current.tunnelClient $Current.profileDirectory {
+      if (!$KeepApiKey) { [void](Write-EncryptedApiKey $Current.credentialFile $ControlPlaneApiKey) }
+    }
+    return
+  }
+  if ($changedProxy) {
+    $previous = [IO.File]::ReadAllText($Current.configPath)
+    [void](Write-LauncherConfig $Current.configPath $Config)
+  }
+  if (!$KeepApiKey) {
+    try { [void](Write-EncryptedApiKey $Current.credentialFile $ControlPlaneApiKey) }
+    catch {
+      if ($changedProxy) { [void](Write-PrivateTextFile $Current.configPath $previous) }
+      throw
+    }
+  }
+}
+
 function Save-ManagedEnvironment {
   $saved = [ordered]@{}
   foreach ($name in $ManagedEnvironmentNames) {
@@ -1023,6 +1181,10 @@ $launcherStateDirectory = $canonicalTunnelRoot
 
 if ($PSCmdlet.ParameterSetName -eq "ConfigureConnection") {
   Assert-TunnelId $TunnelId
+  if ($KeepApiKey -and (!$ExpectedConfigHash -or $ReadKeyFromStdin -or $null -ne $ControlPlaneApiKey)) {
+    throw "Only an edit of the current connection may retain its credential."
+  }
+  if (!$ExpectedConfigHash -and !$TunnelClientPath) { throw "A verified client is required for setup." }
   if ($ReadKeyFromStdin) {
     if ($null -ne $ControlPlaneApiKey) { throw "Specify only one credential source." }
     $inputKey = [Console]::ReadLine()
@@ -1032,9 +1194,14 @@ if ($PSCmdlet.ParameterSetName -eq "ConfigureConnection") {
     } finally { $inputKey = $null }
   }
   $proxy = Normalize-ProxyUrl $ProxyUrl
-  $tunnelClientSource = Resolve-StrictFile $TunnelClientPath "tunnel-client source"
-  if (Test-PathWithin $tunnelClientSource $configDirectoryPath) {
-    throw "tunnel-client source must remain outside the Tunnel configuration root."
+  if (!$ProxyMode) { $ProxyMode = if ($proxy) { "manual" } else { "system" } }
+  $ProxyMode = $ProxyMode.ToLowerInvariant()
+  Assert-ProxyMode $ProxyMode $proxy
+  if ($TunnelClientPath) {
+    $tunnelClientSource = Resolve-StrictFile $TunnelClientPath "tunnel-client source"
+    if (Test-PathWithin $tunnelClientSource $configDirectoryPath) {
+      throw "tunnel-client source must remain outside the Tunnel configuration root."
+    }
   }
 
   $configExists = Test-Path -LiteralPath $configFullPath -PathType Leaf
@@ -1062,6 +1229,20 @@ if ($PSCmdlet.ParameterSetName -eq "ConfigureConnection") {
     }
     # Prepare the client and profiles before committing a replacement key.
     . (Join-Path $PSScriptRoot 'client-updates.ps1')
+    if ($ExpectedConfigHash) {
+      if (!$configExists -or (Get-FileHash -LiteralPath $configFullPath).Hash -ine $ExpectedConfigHash) {
+        throw "The connection changed. Reload the settings before saving."
+      }
+      $existing = Read-LauncherConfig $configFullPath
+      $current = Resolve-ConfiguredConnection $existing $configFullPath
+      $lease = Open-ApprovedClient $existing $current
+      try {
+        if (!$TunnelClientPath) {
+          Save-ConnectionEdit $existing $current
+          return
+        }
+      } finally { $lease.Dispose() }
+    }
     $policy = Read-ClientPolicy
     $expectedHash = $policy.baseline.clientSha256
     if ($configExists) {
@@ -1085,6 +1266,7 @@ if ($PSCmdlet.ParameterSetName -eq "ConfigureConnection") {
         tunnelClientPath = [string]$clientChange.Path
         tunnelClientSha256 = [string]$clientChange.Sha256
         tunnelId = $TunnelId
+        proxyMode = $ProxyMode
         proxyUrl = $proxy
         credentialFile = [IO.Path]::GetFullPath($credentialFile)
         profileDirectory = [IO.Path]::GetFullPath($profileDirectory)
@@ -1094,7 +1276,7 @@ if ($PSCmdlet.ParameterSetName -eq "ConfigureConnection") {
     try {
       if ($clientChange.Sha256 -ine $expectedHash) { throw 'The managed client changed during configuration.' }
       Write-ManagedConfiguration $configFullPath $configuration ([string]$clientChange.Path) $profileDirectory {
-        [void](Write-EncryptedApiKey $credentialFile $ControlPlaneApiKey)
+        if (!$KeepApiKey) { [void](Write-EncryptedApiKey $credentialFile $ControlPlaneApiKey) }
       }
     } catch {
       $configurationError = $_
@@ -1120,7 +1302,7 @@ $operation = $PSCmdlet.ParameterSetName.ToLowerInvariant()
 $lock = Open-LauncherLock $launcherStateDirectory $operation
 $clientLease = $null
 try {
-  $maintenance = $PSCmdlet.ParameterSetName -in @("CheckClientUpdate","ClientStatus","UpdateClient","RollbackClient")
+  $maintenance = $PSCmdlet.ParameterSetName -in @("CheckClientUpdate","ClientStatus","ConnectionSettings","UpdateClient","RollbackClient")
   try {
     $configuration = Read-LauncherConfig $configFullPath
     $connection = Resolve-ConfiguredConnection $configuration $configFullPath
@@ -1141,6 +1323,11 @@ try {
     return
   }
 
+  try { $effectiveProxy = Resolve-TunnelProxy $connection }
+  catch {
+    [Console]::Out.WriteLine('FORGEMCP_TUNNEL_PROXY_REJECTED')
+    throw "Unable to resolve the Windows HTTPS proxy. Check system settings or select a manual HTTP(S) proxy."
+  }
   $apiKey = Read-EncryptedApiKey ([string]$connection.credentialFile)
   $savedEnvironment = $null
   try {
@@ -1150,27 +1337,17 @@ try {
 
     $profile = [string]$connection.gatewayProfile
     Write-Host "Starting the ForgeMCP multi-project gateway."
-    $doctorArguments = [Collections.Generic.List[string]]::new()
-    foreach ($argument in @("doctor", "--profile-dir", [string]$connection.profileDirectory, "--profile", $profile, "--explain")) {
-      $doctorArguments.Add($argument)
+    $clientArguments = @("--profile-dir", $connection.profileDirectory, "--profile", $profile)
+    if ($effectiveProxy) { $clientArguments += @("--control-plane.http-proxy",$effectiveProxy) }
+    try {
+      Invoke-TunnelClient -Executable $connection.tunnelClient -Arguments (@("doctor","--explain") + $clientArguments) -Operation "tunnel-client doctor"
+      # Fixed signals only. The panel does not retain raw client diagnostics.
+      [Console]::Out.WriteLine('FORGEMCP_TUNNEL_PREFLIGHT_OK')
+      Invoke-TunnelClient -Executable $connection.tunnelClient -Arguments (@("run") + $clientArguments) -Operation "tunnel-client run"
+    } catch {
+      if ($effectiveProxy) { [Console]::Out.WriteLine('FORGEMCP_TUNNEL_PROXY_CONNECTION_FAILED') }
+      throw
     }
-    if ([string]$connection.proxyUrl) {
-      $doctorArguments.Add("--control-plane.http-proxy")
-      $doctorArguments.Add([string]$connection.proxyUrl)
-    }
-    Invoke-TunnelClient -Executable ([string]$connection.tunnelClient) -Arguments @($doctorArguments) -Operation "tunnel-client doctor"
-
-    # Fixed signal only. The panel does not retain raw client diagnostics.
-    [Console]::Out.WriteLine('FORGEMCP_TUNNEL_PREFLIGHT_OK')
-    $runArguments = [Collections.Generic.List[string]]::new()
-    foreach ($argument in @("run", "--profile-dir", [string]$connection.profileDirectory, "--profile", $profile)) {
-      $runArguments.Add($argument)
-    }
-    if ([string]$connection.proxyUrl) {
-      $runArguments.Add("--control-plane.http-proxy")
-      $runArguments.Add([string]$connection.proxyUrl)
-    }
-    Invoke-TunnelClient -Executable ([string]$connection.tunnelClient) -Arguments @($runArguments) -Operation "tunnel-client run"
   } finally {
     $apiKey = $null
     if ($null -ne $savedEnvironment) {

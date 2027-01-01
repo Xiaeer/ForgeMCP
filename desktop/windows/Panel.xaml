@@ -1919,21 +1919,21 @@
                       <DockPanel>
                         <Button x:Name="OpenTunnels" DockPanel.Dock="Right" Style="{StaticResource ToolAction}"
                                 ToolTip="在浏览器打开 OpenAI 平台的隧道设置" Content="打开隧道设置"/>
-                        <TextBlock Text="配置云端隧道" Style="{StaticResource H2}"/>
+                        <TextBlock x:Name="CloudFormTitle" Text="配置云端隧道" Style="{StaticResource H2}"/>
                       </DockPanel>
-                      <TextBlock Style="{StaticResource Caption}" Margin="0,5,0,2" Text="在 OpenAI 平台创建或选择隧道，再填入下方信息。收起到托盘后隧道继续运行。"/>
+                      <TextBlock x:Name="CloudInstructions" Style="{StaticResource Caption}" Margin="0,5,0,2" Text="在 OpenAI 平台创建或选择隧道，再填入下方信息。收起到托盘后隧道继续运行。"/>
                       <Grid>
                         <Grid.ColumnDefinitions>
                           <ColumnDefinition Width="*" MaxWidth="740"/>
                         </Grid.ColumnDefinitions>
                         <StackPanel>
-                          <TextBlock Text="隧道客户端" Style="{StaticResource Field}"/>
+                          <TextBlock x:Name="ClientLabel" Text="隧道客户端" Style="{StaticResource Field}"/>
                           <DockPanel>
                             <Button x:Name="GetClient" DockPanel.Dock="Right" Content="获取官方版" Style="{StaticResource SubtleAccentButton}" ToolTip="从 OpenAI 的 GitHub 发行页下载并校验 Windows x64 客户端" Margin="8,0,0,0"/>
                             <Button x:Name="PickClient" DockPanel.Dock="Right" Content="浏览" Margin="8,0,0,0"/>
                             <Grid>
-                              <TextBox x:Name="ClientPath" FontFamily="Consolas, Microsoft YaHei UI" ToolTip="仅支持校验通过的兼容客户端" AutomationProperties.Name="隧道客户端路径"/>
-                              <TextBlock Style="{StaticResource Watermark}" Tag="{Binding Text,ElementName=ClientPath}" Text="选择或获取官方兼容版 tunnel-client.exe"/>
+                              <TextBox x:Name="ClientPath" IsUndoEnabled="False" FontFamily="Consolas, Microsoft YaHei UI" ToolTip="仅支持校验通过的兼容客户端" AutomationProperties.Name="隧道客户端路径"/>
+                              <TextBlock x:Name="ClientPlaceholder" Style="{StaticResource Watermark}" Tag="{Binding Text,ElementName=ClientPath}" Text="选择或获取官方兼容版 tunnel-client.exe"/>
                             </Grid>
                           </DockPanel>
                           <TextBlock Text="隧道 ID" Style="{StaticResource Field}"/>
@@ -1949,14 +1949,20 @@
                                        Text="粘贴隧道控制平面 API 密钥"/>
                           </Grid>
                           <TextBlock Margin="0,5,0,0" Style="{StaticResource Caption}" Text="密钥由 Windows 加密保存在当前账户下。"/>
-                          <Expander Header="HTTP 代理（可选）" Margin="0,11,0,0">
-                            <Grid Margin="0,7,0,0">
-                              <TextBox x:Name="Proxy" FontFamily="Consolas, Microsoft YaHei UI" IsUndoEnabled="False" ToolTip="仅用于隧道客户端，请勿填写账号或密码" AutomationProperties.Name="HTTP 代理地址"/>
-                              <TextBlock Style="{StaticResource Watermark}" Tag="{Binding Text,ElementName=Proxy}" Text="例如 http://127.0.0.1:7890"/>
-                            </Grid>
-                          </Expander>
+                          <TextBlock Text="隧道代理" Style="{StaticResource Field}"/>
+                          <WrapPanel>
+                            <RadioButton x:Name="SystemProxy" Content="系统代理" GroupName="TunnelProxy" IsChecked="True" Margin="0,3,24,3" VerticalContentAlignment="Center"/>
+                            <RadioButton x:Name="DirectProxy" Content="不使用代理（直连）" GroupName="TunnelProxy" Margin="0,3,24,3" VerticalContentAlignment="Center"/>
+                            <RadioButton x:Name="ManualProxy" Content="手动代理" GroupName="TunnelProxy" Margin="0,3,0,3" VerticalContentAlignment="Center"/>
+                          </WrapPanel>
+                          <Grid x:Name="ManualProxyAddress" Visibility="Collapsed" Margin="0,7,0,0">
+                            <TextBox x:Name="Proxy" FontFamily="Consolas, Microsoft YaHei UI" IsUndoEnabled="False" ToolTip="仅用于隧道客户端，请勿填写账号或密码" AutomationProperties.Name="HTTP 或 HTTPS 代理地址"/>
+                            <TextBlock Style="{StaticResource Watermark}" Tag="{Binding Text,ElementName=Proxy}" Text="例如 http://127.0.0.1:7890"/>
+                          </Grid>
+                          <TextBlock x:Name="ProxyHint" Style="{StaticResource Caption}" Margin="0,5,0,0" Text="启动隧道时读取 Windows 代理设置。未配置代理或命中例外规则时直连。"/>
                           <WrapPanel Margin="0,14,0,0">
                             <Button x:Name="SaveCloud" Content="保存配置" Style="{StaticResource Primary}"/>
+                            <Button x:Name="CancelCloudEdit" Margin="8,0,0,0" Content="取消修改" Visibility="Collapsed"/>
                             <Button x:Name="OpenGuide" Margin="8,0,0,0" Content="查看官方接入指南"/>
                           </WrapPanel>
                         </StackPanel>

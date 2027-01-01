@@ -181,6 +181,15 @@ namespace ForgeDesktop
         }
     }
 
+    internal sealed class TunnelSettings
+    {
+        public string current { get; set; }
+        public string tunnelId { get; set; }
+        public string proxyMode { get; set; }
+        public string proxyUrl { get; set; }
+        public string configHash { get; set; }
+    }
+
     // The adapter runs only on explicit request. A job owns exactly the
     // launcher we created and its descendants, never an unrelated client.
     internal sealed class Tunnel : IDisposable
@@ -188,14 +197,16 @@ namespace ForgeDesktop
         private readonly Installation install;
         private Process process;
         private volatile bool preflight;
-        private volatile bool clientRejected;
+        private volatile bool clientRejected, proxyRejected, proxyConnectionFailed;
         internal string FailureHint
         {
             get
             {
+                if (proxyRejected) return "无法解析 Windows 系统代理。请检查代理设置或改用手动 HTTP/HTTPS 代理。";
+                if (proxyConnectionFailed) return "隧道通过代理连接失败，未切换为直连。请检查代理、隧道 ID 和密钥。";
                 return clientRejected ?
                     "本机连接配置或隧道客户端未通过校验，未读取密钥。请点「修改配置」，选择已验证的官方版本并重新保存。" :
-                    "隧道进程已退出。请检查网络、隧道 ID 和密钥，再尝试连接。";
+                    "隧道进程已退出。请检查网络、代理设置、隧道 ID 和密钥，再尝试连接。";
             }
         }
         internal bool PreflightPassed { get { return Running && preflight; } }
@@ -219,33 +230,52 @@ namespace ForgeDesktop
         {
             if (String.IsNullOrWhiteSpace(value)) return "";
             Uri uri;
-            if (!Uri.TryCreate(value,UriKind.Absolute,out uri) || (uri.Scheme != "http" && uri.Scheme != "https") ||
+            if (!Regex.IsMatch(value,@"\Ahttps?://[^/\\@?#\s]+/?\z",RegexOptions.IgnoreCase) ||
+                !Uri.TryCreate(value,UriKind.Absolute,out uri) || uri.Port <= 0 ||
                 !String.IsNullOrEmpty(uri.UserInfo) || uri.PathAndQuery != "/" || !String.IsNullOrEmpty(uri.Fragment) ||
-                value.Contains("@") || value.Contains("\\") || value.Any(Char.IsWhiteSpace))
+                (uri.Scheme != "http" && uri.Scheme != "https"))
                 throw new ArgumentException("请只填写 HTTP 或 HTTPS 代理地址和端口，不能包含账号、密码、路径或参数。");
             return uri.GetLeftPart(UriPartial.Authority);
         }
 
-        public void Configure(string client, string id, string proxy, SecureString key, bool replace)
+        internal static void ValidateSettings(string client, string id, string mode, string proxy,
+            SecureString key, TunnelSettings saved)
+        {
+            if ((saved == null || client.Length != 0) &&
+                (!File.Exists(client) || !Path.GetExtension(client).Equals(".exe", StringComparison.OrdinalIgnoreCase)))
+                throw new IOException("请选择可信的 tunnel-client.exe 文件。");
+            if (!Regex.IsMatch(id, @"\Atunnel_[a-z0-9]{32}\z"))
+                throw new ArgumentException("隧道 ID 应为 tunnel_ 加 32 位小写字母或数字。");
+            if (saved == null && key.Length == 0) throw new ArgumentException("请输入控制平面 API 密钥。");
+            if (mode != "system" && mode != "direct" && mode != "manual")
+                throw new ArgumentException("请选择隧道代理模式。");
+            if ((mode == "manual") != (ProxyOrigin(proxy).Length != 0))
+                throw new ArgumentException("手动代理需要填写 HTTP 或 HTTPS 代理地址。");
+        }
+
+        public void Configure(string client, string id, string mode, string proxy, SecureString key,
+            TunnelSettings saved, bool repair = false)
         {
             if (Running) throw new IOException("请先停止连接。");
-            if (!File.Exists(client) || !Path.GetExtension(client).Equals(".exe", StringComparison.OrdinalIgnoreCase))
-                throw new IOException("请选择可信的 tunnel-client.exe 文件。");
-            if (!System.Text.RegularExpressions.Regex.IsMatch(id, @"^tunnel_[a-z0-9]{32}$"))
-                throw new IOException("隧道 ID 应为 tunnel_ 加 32 位小写字母或数字。");
-            // Only pass a validated proxy origin on the child command line.
-            proxy = ProxyOrigin(proxy);
+            ValidateSettings(client,id,mode,proxy,key,saved);
             install.InstallAdapter();
             var args = new System.Collections.Generic.List<string> {
-                "-ConfigureConnection", "-TunnelClientPath", Path.GetFullPath(client),
-                "-TunnelId", id, "-ReadKeyFromStdin"
+                "-ConfigureConnection", "-TunnelId", id, "-ProxyMode", mode
             };
-            if (proxy.Length > 0) { args.Add("-ProxyUrl"); args.Add(proxy); }
-            if (replace) args.Add("-Force");
-            using (File.Open(client, FileMode.Open, FileAccess.Read, FileShare.Read))
+            if (client.Length != 0) { args.Add("-TunnelClientPath"); args.Add(Path.GetFullPath(client)); }
+            if (mode == "manual") { args.Add("-ProxyUrl"); args.Add(ProxyOrigin(proxy)); }
+            if (saved != null) { args.Add("-ExpectedConfigHash"); args.Add(saved.configHash); }
+            if (saved != null || repair) args.Add("-Force");
+            bool retain = key.Length == 0;
+            args.Add(retain ? "-KeepApiKey" : "-ReadKeyFromStdin");
+            using (client.Length == 0 ? null : File.Open(client, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
-                TunnelDownload.VerifyBaseline(client);
-                Commands.RunWithInput(Launcher(args.ToArray()), key);
+                if (client.Length != 0) TunnelDownload.VerifyBaseline(client);
+                try { Commands.RunWithInput(Launcher(args.ToArray()), retain ? null : key); }
+                catch (IOException)
+                {
+                    throw new IOException("未能保存隧道配置。请确认隧道已停止，重新打开配置后再试。");
+                }
             }
         }
 
@@ -253,7 +283,7 @@ namespace ForgeDesktop
         {
             if (Running) throw new IOException("请先停止隧道，更新不会中断连接。");
             install.InstallAdapter();
-            string[] args = operation == "CheckClientUpdate" || operation == "ClientStatus" ? new[] {"-" + operation} :
+            string[] args = operation == "CheckClientUpdate" || operation == "ClientStatus" || operation == "ConnectionSettings" ? new[] {"-" + operation} :
                 new[] {operation == "RollbackClient" ? "-RollbackClient" : "-UpdateClient", "-ExpectedVersion", expectedVersion};
             try { return Commands.RunWithInput(Launcher(args),null); }
             catch (IOException)
@@ -295,11 +325,15 @@ namespace ForgeDesktop
             if (!ReferenceEquals(sender,process)) return;
             if (args.Data == "FORGEMCP_TUNNEL_PREFLIGHT_OK") preflight = true;
             if (args.Data == "FORGEMCP_TUNNEL_CLIENT_REJECTED") clientRejected = true;
+            if (args.Data == "FORGEMCP_TUNNEL_PROXY_REJECTED") proxyRejected = true;
+            if (args.Data == "FORGEMCP_TUNNEL_PROXY_CONNECTION_FAILED") proxyConnectionFailed = true;
         }
 
         public void Dispose()
         {
             clientRejected = false;
+            proxyRejected = false;
+            proxyConnectionFailed = false;
             preflight = false;
             if (process != null) process.OutputDataReceived -= ObservePreflight;
             if (job != null) { job.Dispose(); job = null; }

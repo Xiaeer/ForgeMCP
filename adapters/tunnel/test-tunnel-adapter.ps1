@@ -28,7 +28,7 @@ $publisherText = [IO.File]::ReadAllText($publisher)
 foreach ($required in @(
     'ForgeMCP-TunnelAdapter-v4\state',
     'invoke-core.ps1',
-    '$ConfigVersion = 7',
+    '$ConfigVersion = 8',
     '$GatewayProfile = "forgemcp-gateway"',
     'public static class AdapterFileIdentity',
     '$ReadKeyFromStdin',

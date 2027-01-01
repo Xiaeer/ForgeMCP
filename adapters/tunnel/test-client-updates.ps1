@@ -29,6 +29,15 @@ class Fixture {
   static int Main(string[] args) {
     if (args[0] == "profiles") { Console.WriteLine("[{\"name\":\"PROFILE\"}]"); return 0; }
     if (args[0] == "init") { Console.WriteLine("VERSION"); return 0; }
+    if (args[0] == "doctor" || args[0] == "run") {
+      foreach (var name in new string[] {"HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","NO_PROXY","CONTROL_PLANE_HTTP_PROXY",
+              "TUNNEL_CLIENT_HTTP_PROXY","MCP_HTTP_PROXY","HARPOON_HTTP_PROXY"})
+        if (!String.IsNullOrEmpty(Environment.GetEnvironmentVariable(name))) return 50;
+      int index = Array.IndexOf(args,"--control-plane.http-proxy");
+      Console.WriteLine(args[0] + "=" + (index < 0 ? "DIRECT" : args[index+1]));
+      if (index >= 0 && args[index+1] == "http://fail.invalid") return 51;
+      return 0;
+    }
     return 49;
   }
 }
@@ -65,13 +74,95 @@ function Invoke-UpdateFixture([string[]]$Arguments, [switch]$Reject) {
   }
   if (!$Reject) {return $result}
 }
+function Test-ProxyLaunch([string]$Servers, [string]$Bypass, [string]$Expected) {
+  # Only run the synthetic executable. Replace the OS query in a private
+  # launcher copy so the test never looks at a real proxy or PAC URL.
+  if ($PriorArchive -or (Get-FileHash -LiteralPath $client).Hash -ine $base.clientSha256) { throw 'Expected test client' }
+  $probe = Join-Path $lab 'proxy-probe.ps1'
+  $lookup = '[ForgeMcp.TunnelSystemProxy]::Resolve($target.AbsoluteUri)'
+  Assert-Result ($isolated.Split($lookup,[StringSplitOptions]::None).Count -eq 2) 'proxy lookup boundary'
+  $fixture = $isolated.Replace($lookup,"@('$Servers','$Bypass')")
+  $inject = @'
+  foreach ($name in @('http_proxy','HTTPS_PROXY','all_proxy','NO_PROXY','CONTROL_PLANE_HTTP_PROXY',
+      'TUNNEL_CLIENT_HTTP_PROXY','MCP_HTTP_PROXY','HARPOON_HTTP_PROXY')) {
+    [Environment]::SetEnvironmentVariable($name,'http://ignored.invalid:81')
+  }
+'@
+  [IO.File]::WriteAllText($probe,$fixture.Replace($gate,$inject+[Environment]::NewLine+$gate),$utf8)
+  $result = & pwsh -NoProfile -NonInteractive -File $probe 2>&1
+  if (!$Expected) {
+    Assert-Result ($LASTEXITCODE -ne 0 -and $result -contains 'FORGEMCP_TUNNEL_PROXY_REJECTED' -and
+        !($result -match '^(doctor|run)=')) 'unsupported proxy stops before client startup'
+  } elseif ($Expected -eq 'http://fail.invalid') {
+    Assert-Result ($LASTEXITCODE -ne 0 -and $result -contains "doctor=$Expected" -and
+        $result -contains 'FORGEMCP_TUNNEL_PROXY_CONNECTION_FAILED' -and
+        !($result -match '^(doctor=DIRECT|run=)')) 'proxy failure stops without retrying directly'
+  } else {
+    Assert-Result ($LASTEXITCODE -eq 0 -and $result -contains "doctor=$Expected" -and
+        $result -contains "run=$Expected") "same proxy for doctor and run ($Expected)"
+  }
+}
+function Test-ConnectionEdit {
+  $original = [IO.File]::ReadAllText($config)
+  $view = Invoke-UpdateFixture @('-ConnectionSettings') | ConvertFrom-Json -AsHashtable
+  Assert-Result ($view.Count -eq 5 -and $view.tunnelId -ceq $fakeId -and $view.current -ceq '1.0.0' -and
+    $view.proxyMode -ceq 'system' -and !$view.proxyUrl -and $view.configHash -eq (Get-FileHash $config).Hash) 'safe edit fields'
+  Test-ProxyLaunch 'http=one:80;https=two:7890' '' 'http://two:7890'
+  Test-ProxyLaunch 'fail.invalid:80' '' 'http://fail.invalid'
+  Test-ProxyLaunch '127.0.0.1:8888' '<local>;*.openai.com:443' 'DIRECT'
+  Test-ProxyLaunch '' '' 'DIRECT'
+  Test-ProxyLaunch 'socks5://unsupported:8080' '' ''
+  $edit = @('-ConfigureConnection','-Force','-TunnelId',$fakeId,'-KeepApiKey','-ExpectedConfigHash',$view.configHash)
+  Invoke-UpdateFixture ($edit + @('-ProxyMode','manual')) -Reject
+  Invoke-UpdateFixture ($edit + @('-ProxyMode','direct','-ProxyUrl','http://ignored.invalid')) -Reject
+  Assert-Result ([IO.File]::ReadAllText($config) -ceq $original) 'rejected proxy edits are not committed'
+  $profiles = Join-Path $state 'profiles'
+  $sentinel = Join-Path $profiles 'test.marker'
+  [IO.File]::WriteAllText($sentinel,'unchanged')
+  $null = Invoke-UpdateFixture ($edit + @('-ProxyMode','manual','-ProxyUrl','https://manual.invalid:7890'))
+  Test-ProxyLaunch 'socks5://unused:8080' '' 'https://manual.invalid:7890'
+  Invoke-UpdateFixture ($edit + @('-ProxyMode','direct')) -Reject
+  $edit[-1] = (Get-FileHash $config).Hash
+  $null = Invoke-UpdateFixture ($edit + @('-ProxyMode','direct'))
+  Test-ProxyLaunch 'socks5://unused:8080' '' 'DIRECT'
+  Assert-Result ((Test-Path -LiteralPath $sentinel) -and (Get-FileHash $key).Hash -eq $before) 'proxy edit preserved profile and credential'
+  $direct = (Get-FileHash $config).Hash
+  $lockedKey = [IO.File]::Open($key,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+  try {
+    $null = ('fixture-' + [Guid]::NewGuid().ToString('N')) | & pwsh -NoProfile -NonInteractive -File $entry -ConfigureConnection -TunnelId $fakeId -ExpectedConfigHash $direct -Force -ProxyMode system -ReadKeyFromStdin 2>&1
+    Assert-Result ($LASTEXITCODE -ne 0 -and (Get-FileHash $config).Hash -eq $direct -and
+      (Get-FileHash $key).Hash -eq $before) 'failed credential replacement restores prior proxy and credential'
+  } finally { $lockedKey.Dispose() }
+  $legacy = $original | ConvertFrom-Json -AsHashtable
+  $legacy.version = 7
+  $legacy.connection.Remove('proxyMode')
+  foreach ($mode in 'direct','manual') {
+    $legacy.connection.proxyUrl = if ($mode -eq 'manual') { 'http://localhost:3128' } else { '' }
+    [IO.File]::WriteAllText($config,($legacy | ConvertTo-Json -Depth 5),$utf8)
+    $digest = (Get-FileHash $config).Hash
+    $view = Invoke-UpdateFixture @('-ConnectionSettings') | ConvertFrom-Json
+    Assert-Result ($view.proxyMode -ceq $mode -and $view.proxyUrl -ceq $legacy.connection.proxyUrl -and
+        (Get-FileHash $config).Hash -eq $digest) 'read old configuration without changing it'
+  }
+  $edit[-1] = $digest
+  $edit[3] = 'tunnel_' + ('1'*32)
+  $null = Invoke-UpdateFixture ($edit + @('-ProxyMode','system'))
+  $new = [IO.File]::ReadAllText($config) | ConvertFrom-Json
+  Assert-Result ($new.version -eq 8 -and $new.connection.tunnelId -eq $edit[3] -and
+    !(Test-Path -LiteralPath $sentinel) -and (Get-FileHash $key).Hash -eq $before) 'new ID regenerates profile and retains encrypted key'
+  $edit[-1] = (Get-FileHash $config).Hash
+  $edit[3] = $fakeId
+  $null = Invoke-UpdateFixture ($edit + @('-ProxyMode','system'))
+  Write-Host 'PASS proxy selection, clean client environment, stale edits, profile reuse, retained key and version 7 migration'
+}
 try {
   $entry = Join-Path $lab 'start-forgemcp-tunnel.ps1'
   $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'start-forgemcp-tunnel.ps1'))
   $location = '[Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)'
   Assert-Result ($source.Split($location,[StringSplitOptions]::None).Count -eq 5) 'isolated state locations'
-  $gate = '  $apiKey = Read-EncryptedApiKey ([string]$connection.credentialFile)'
+  $gate = '  try { $effectiveProxy = Resolve-TunnelProxy $connection }'
   Assert-Result ($source.Split($gate,[StringSplitOptions]::None).Count -eq 2) 'secret gate'
+  $isolated = $source.Replace($location,'$PSScriptRoot')
   $source = $source.Substring(0,$source.IndexOf($gate,[StringComparison]::Ordinal)) + @'
   if (!$clientLease.CanRead) { throw 'Client was not held open before the secret gate.' }
   Write-Output 'TEST_REACHED_SECRET_GATE'
@@ -141,6 +232,7 @@ function Receive-ClientBytes([uri]$Uri,[int]$Limit) {
     Write-Host "PASS official $($base.version) to $($next.version) and back with the original local profile and unchanged DPAPI credential"
     return
   }
+  Test-ConnectionEdit
   # Older launchers could pin an arbitrary executable in their own config.
   # Simulate that legacy state by changing the test trust list only.
   $policyFile = Join-Path $lab 'client-compatibility.json'

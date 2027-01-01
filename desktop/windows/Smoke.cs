@@ -116,7 +116,8 @@ namespace ForgeDesktop
                 "cache picker shows the full directory without a version placeholder");
             Check(Tunnel.ProxyOrigin("http://127.0.0.1:7890/") == "http://127.0.0.1:7890","proxy origin");
             foreach (string proxy in new[] {"http://user:synthetic-value@proxy.example", "https://proxy.example/?token=synthetic-value",
-                "https://proxy.example/private", "http://proxy.example/#synthetic-value"})
+                "https://proxy.example/private", "http://proxy.example/#synthetic-value", "https://proxy.example/path/..",
+                "socks5://proxy.example:1080","http://proxy.example:0"})
             {
                 bool refused = false;
                 try { Tunnel.ProxyOrigin(proxy); }
@@ -2453,7 +2454,7 @@ namespace ForgeDesktop
                 foreach (var c in sentinel) value.AppendChar(c);
                 value.MakeReadOnly();
                 string id = "tunnel_" + new string('0',32);
-                panel.tunnel.Configure(client,id,"",value,false);
+                panel.tunnel.Configure(client,id,"system","",value,null);
                 string settings = File.ReadAllText(paths.Config);
                 Check(!settings.Contains(sentinel) && settings.Contains(id),"no secret in profile configuration");
                 var data = panel.json.Deserialize<dynamic>(settings);
@@ -2462,10 +2463,63 @@ namespace ForgeDesktop
                     "credential path outside the private fixture");
                 string envelope = File.ReadAllText(credential);
                 Check(envelope.Contains("dpapi-current-user") && !envelope.Contains(sentinel),"DPAPI write");
-                panel.tunnel.Configure(client,id,"",value,true);
+                panel.tunnel.Configure(client,id,"manual","http://127.0.0.1:7890",value,null,true);
                 Check(File.ReadAllText(credential) != envelope,"profile and key replacement");
             }
             Console.WriteLine("PASS verified client, isolated official profile, encrypted test credential and replacement");
+        }
+
+        private async Task TestTunnelEdit()
+        {
+            var id = "tunnel_" + new string('0',32);
+            string original = File.ReadAllText(install.Config);
+            var data = json.Deserialize<dynamic>(original);
+            string keyPath = (string)data["connection"]["credentialFile"];
+            string key = File.ReadAllText(keyPath);
+            SwitchConnection(ConnectionPage.Cloud);
+            Check(ProxyMode() == "system" && !Visible("ManualProxyAddress"),"new connection uses Windows settings");
+            await EditCloud();
+            Check(cloudEditing && savedTunnel != null && Box("TunnelId").Text == id &&
+                Find<TextBlock>("ClientLabel").Text.Contains(TunnelDownload.Version) && Box("ClientPath").Text == "" &&
+                Find<PasswordBox>("ApiKey").Password.Length == 0 && Find<TextBlock>("ApiKeyPlaceholder").Text.Contains("留空") &&
+                Visible("ManualProxyAddress") && Box("Proxy").Text == "http://127.0.0.1:7890","pre-fill safe tunnel settings");
+            Render("cloud-edit");
+            Box("TunnelId").Clear();
+            Box("ClientPath").Text = "unused.exe";
+            Find<PasswordBox>("ApiKey").Password = "discard";
+            Find<RadioButton>("DirectProxy").IsChecked = true;
+            Check(!Visible("ManualProxyAddress"),"hide inactive address");
+            PressConnectionButton("CancelCloudEdit");
+            Check(!cloudEditing && savedTunnel == null && Box("Proxy").Text == "" &&
+                Find<PasswordBox>("ApiKey").Password == "" && File.ReadAllText(install.Config) == original,"cancel discards draft");
+            await EditCloud();
+            Check(ProxyMode() == "manual" && Box("TunnelId").Text == id && Box("ClientPath").Text == "","reload saved values");
+            Box("Proxy").Clear();
+            bool refused = false;
+            try { await Configure(); } catch (ArgumentException) { refused = true; }
+            Check(refused && File.ReadAllText(install.Config) == original,"reject empty manual proxy");
+            Box("Proxy").Text = "https://proxy.invalid:8443";
+            accessDialogChoice = "Cancel";
+            await Configure();
+            Check(cloudEditing && File.ReadAllText(install.Config) == original,"cancel confirmation preserves original");
+            try
+            {
+                accessDialogChoice = "Accept";
+                await Configure();
+                await EditCloud();
+                Check(ProxyMode() == "manual" && Box("Proxy").Text == "https://proxy.invalid:8443","manual proxy saved");
+                Find<RadioButton>("SystemProxy").IsChecked = true;
+                await Configure();
+                await EditCloud();
+                Check(ProxyMode() == "system" && Box("Proxy").Text == "","system mode clears manual address");
+                Find<RadioButton>("DirectProxy").IsChecked = true;
+                await Configure();
+                await EditCloud();
+                Check(ProxyMode() == "direct" && File.ReadAllText(keyPath) == key,"retain original credential across edits");
+                PressConnectionButton("CancelCloudEdit");
+            }
+            finally { accessDialogChoice = "Cancel"; }
+            Console.WriteLine("PASS tunnel edit, cancellation, all proxy modes, blank key and verified client reuse");
         }
 
         private async Task TestProfileConnection()
@@ -2559,6 +2613,17 @@ namespace ForgeDesktop
                 var paths = new Installation(local,programs,
                     args.Length == 2 ? Path.Combine(lab, "absent-pwsh.exe") : null);
                 var preview = new AppWindow(paths,false);
+                if (args.Length == 1 && args[0].StartsWith("--tunnel-settings=",StringComparison.Ordinal))
+                {
+                    paths.Install(false);
+                    var isolated = new AppWindow(paths,false);
+                    isolated.Navigate("Connections");
+                    isolated.SwitchConnection(ConnectionPage.Cloud);
+                    isolated.Render("cloud");
+                    await Task.Run(() => TestTunnelConfiguration(isolated,args[0].Substring("--tunnel-settings=".Length)));
+                    await isolated.TestTunnelEdit();
+                    return;
+                }
                 await preview.TestToolViews();
                 preview.TestDialogs();
                 if (args.Length == 1 && args[0] == "--preview-tools") return;
@@ -2793,7 +2858,7 @@ namespace ForgeDesktop
                     Check(File.Exists(panel.Box("ClientPath").Text), panel.Find<TextBlock>("NoticeText").Text);
                     panel.Show("Notice",false);
                     await Task.Run(() => TestTunnelConfiguration(panel,args[0]));
-                    panel.RefreshCloud();
+                    await panel.TestTunnelEdit();
                     await panel.MaintainClient("CheckClientUpdate");
                     Check(panel.versions != null && panel.versions.current == TunnelDownload.Version &&
                         !panel.Visible("RollbackClient"), "pinned client detected without changing credentials");

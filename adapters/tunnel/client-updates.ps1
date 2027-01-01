@@ -197,10 +197,17 @@ function Invoke-ClientMaintenance([string]$Action, [Collections.IDictionary]$Con
   $policy = Read-ClientPolicy
   $cache = New-PrivateDirectory (Join-Path $Connection.configDirectory 'client-cache')
   $currentHash = $Configuration.connection.tunnelClientSha256
-  $offlineHash = if ($Action -in @('ClientStatus','RollbackClient')) { $currentHash } else { '' }
+  $offlineHash = if ($Action -in @('ClientStatus','ConnectionSettings','RollbackClient')) { $currentHash } else { '' }
   $releases = Get-ClientReleases $policy $cache -Refresh:($Action -eq 'CheckClientUpdate') -InstalledHash $offlineHash
   $current = $releases | Where-Object clientSha256 -EQ $currentHash | Select-Object -First 1
   if (!$current) { throw 'Installed client is outside the compatibility list. Reconfigure with a supported package.' }
+  if ($Action -eq 'ConnectionSettings') {
+    # Only the editable fields and an optimistic concurrency check. No local
+    # paths, profile contents or credentials cross the adapter boundary.
+    return ([ordered]@{ current=$current.version; tunnelId=$Connection.tunnelId
+      proxyMode=$Connection.proxyMode; proxyUrl=$Connection.proxyUrl
+      configHash=(Get-FileHash -LiteralPath $Connection.configPath).Hash } | ConvertTo-Json -Compress)
+  }
   $latest = $releases[0]
   $marker = Join-Path $cache 'previous.json'
   $previous = $null

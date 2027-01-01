@@ -5,6 +5,7 @@ param(
   [switch]$TestOnly,
   [switch]$TestPanel,
   [switch]$TestPanelBindings,
+  [switch]$TestTunnelSettings,
   [string]$TestClientArchive,
   [switch]$TestClientDownload,
   [string]$TestPowerShellArchive,
@@ -16,6 +17,9 @@ $ErrorActionPreference = "Stop"
 if (-not $IsWindows -or -not [Environment]::Is64BitOperatingSystem) { throw 'ForgeMCP Desktop requires Windows x64.' }
 if ($TestClientArchive -and $TestClientDownload) { throw 'Choose one source for the client test.' }
 if ($TestClientArchive -or $TestClientDownload -or $TestPanelBindings) { $TestPanel = $true }
+if ($TestTunnelSettings -and (!$TestClientArchive -or $TestPowerShellArchive -or $TestPowerShellDownload)) {
+  throw 'Use -TestTunnelSettings with a local -TestClientArchive and PowerShell 7.'
+}
 if ($TestPanelBindings -and ($TestClientArchive -or $TestClientDownload -or $TestPowerShellArchive -or $TestPowerShellDownload)) { throw 'Run the focused binding test separately from client archive tests.' }
 if ($TestPowerShellArchive -and $TestPowerShellDownload) { throw 'Choose one PowerShell source.' }
 if (($TestPowerShellArchive -or $TestPowerShellDownload) -and -not ($TestClientArchive -or $TestClientDownload)) {
@@ -247,7 +251,7 @@ if ($TestPanel) {
   $fixture = $original.Replace($folderCall,$fixtureRoot)
   # Feed the profile produced by the normal setup path to the official
   # in-memory control plane. Never run a hosted connection in the fixture.
-  $begin = $fixture.IndexOf('    $doctorArguments = ',[StringComparison]::Ordinal)
+  $begin = $fixture.IndexOf('    $clientArguments = ',[StringComparison]::Ordinal)
   $end = $fixture.LastIndexOf('  } finally {',[StringComparison]::Ordinal)
   if ($begin -lt 0 -or $end -le $begin -or -not $fixture.Substring($begin,$end-$begin).Contains('tunnel-client run')) {
     throw 'Review the adapter commands before starting the panel proxy.'
@@ -276,7 +280,8 @@ if ($TestPanel) {
   if ($LASTEXITCODE) { throw 'Desktop test compilation failed.' }
   $testArguments = @()
   if ($TestPanelBindings) { $testArguments += '--binding-management' }
-  if ($TestClientArchive) { $testArguments += (Resolve-Path -LiteralPath $TestClientArchive).Path }
+  if ($TestTunnelSettings) { $testArguments += '--tunnel-settings=' + (Resolve-Path -LiteralPath $TestClientArchive).Path }
+  elseif ($TestClientArchive) { $testArguments += (Resolve-Path -LiteralPath $TestClientArchive).Path }
   elseif ($TestClientDownload) { $testArguments += '--download' }
   if ($TestPowerShellArchive) { $testArguments += (Resolve-Path -LiteralPath $TestPowerShellArchive).Path }
   elseif ($TestPowerShellDownload) { $testArguments += '--download' }
